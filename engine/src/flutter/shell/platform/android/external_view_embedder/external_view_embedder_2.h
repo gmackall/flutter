@@ -5,6 +5,8 @@
 #ifndef FLUTTER_SHELL_PLATFORM_ANDROID_EXTERNAL_VIEW_EMBEDDER_EXTERNAL_VIEW_EMBEDDER_2_H_
 #define FLUTTER_SHELL_PLATFORM_ANDROID_EXTERNAL_VIEW_EMBEDDER_EXTERNAL_VIEW_EMBEDDER_2_H_
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
 
@@ -37,7 +39,10 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
       const AndroidContext& android_context,
       std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
       std::shared_ptr<AndroidSurfaceFactory> surface_factory,
-      const TaskRunners& task_runners);
+      const TaskRunners& task_runners,
+      fml::closure on_schedule_frame = nullptr);
+
+  ~AndroidExternalViewEmbedder2() override;
 
   // |ExternalViewEmbedder|
   void PrerollCompositeEmbeddedView(
@@ -114,19 +119,20 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   // The task runners.
   const TaskRunners task_runners_;
 
-  enum class OverlayLayerState {
-    kHidden,
-    kShown,
-    kDestroyed,
+  // Lightweight state shared with end-of-frame tasks posted to the platform
+  // thread so those tasks never capture `this` (avoiding use-after-free if the
+  // embedder is destroyed while platform tasks are queued).
+  struct FrameState {
+    explicit FrameState(fml::closure on_schedule_frame)
+        : on_schedule_frame(std::move(on_schedule_frame)) {}
+
+    const fml::closure on_schedule_frame;
+    std::atomic<uint64_t> surface_generation{0};
+    std::atomic_bool destroyed{false};
+    std::atomic_bool overlay_layer_is_shown{false};
   };
 
-  // Visibility state of the current overlay layer generation on the platform
-  // thread. Shared with tasks posted to the platform thread so they do not
-  // dereference `this` if the embedder is destroyed before they run, and
-  // marked `kDestroyed` in `DestroySurfaces` so stale tasks do not show or
-  // hide an already-destroyed overlay surface.
-  std::shared_ptr<OverlayLayerState> overlay_layer_state_ =
-      std::make_shared<OverlayLayerState>(OverlayLayerState::kHidden);
+  const std::shared_ptr<FrameState> state_;
 
   // The size of the root canvas.
   DlISize frame_size_;
@@ -152,8 +158,6 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   absl::flat_hash_set<int64_t> views_visible_last_frame_;
 
   // Destroys the surfaces created from the surface factory.
-  // This method schedules a task on the platform thread, and waits for
-  // the task until it completes.
   void DestroySurfaces();
 
   // Resets the state.
@@ -161,14 +165,6 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
 
   // Whether the layer tree in the current frame has platform layers.
   bool FrameHasPlatformLayers();
-
-  // Shows the overlay layer if it is currently hidden.
-  static void ShowOverlayLayerIfNeeded(PlatformViewAndroidJNI* jni_facade,
-                                       OverlayLayerState* state);
-
-  // Hides the overlay layer if it is currently shown.
-  static void HideOverlayLayerIfNeeded(PlatformViewAndroidJNI* jni_facade,
-                                       OverlayLayerState* state);
 };
 
 }  // namespace flutter
