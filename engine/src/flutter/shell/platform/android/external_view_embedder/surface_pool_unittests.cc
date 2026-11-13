@@ -211,7 +211,7 @@ TEST(SurfacePool, DestroyLayersNew) {
         EXPECT_CALL(*android_surface_mock, IsValid()).WillOnce(Return(true));
         return android_surface_mock;
       });
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory));
 
   EXPECT_CALL(*jni_mock, destroyOverlaySurface2());
 
@@ -248,7 +248,7 @@ TEST(SurfacePool, DestroyLayers) {
         EXPECT_CALL(*android_surface_mock, IsValid()).WillOnce(Return(true));
         return android_surface_mock;
       });
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory));
 
   EXPECT_CALL(*jni_mock, FlutterViewDestroyOverlaySurfaces());
 
@@ -314,7 +314,8 @@ TEST(SurfacePool, TakeLayers) {
       .WillOnce(Return(
           ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
               kFirstOverlayId, window))));
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context,
+                                    jni_mock, surface_factory));
   ASSERT_EQ(1UL, pool->TakeLayers().size());
   ASSERT_TRUE(pool->HasPendingDestroy());
 
@@ -326,7 +327,8 @@ TEST(SurfacePool, TakeLayers) {
             ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
                 kSecondOverlayId, window))));
   }
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context,
+                                    jni_mock, surface_factory));
   EXPECT_FALSE(pool->HasPendingDestroy());
   pool->DestroyPendingLayers(jni_mock);
   ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
@@ -376,7 +378,8 @@ TEST(SurfacePool,
       .WillOnce(Return(
           ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
               kStaleOverlayId, window))));
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context,
+                                    jni_mock, surface_factory));
   ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
 
   pool->SetFrameSize(DlISize(kResizedSizePx, kResizedSizePx));
@@ -443,7 +446,8 @@ TEST(SurfacePool,
       .WillOnce(Return(
           ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
               kStaleOverlayId, window))));
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context,
+                                    jni_mock, surface_factory));
   ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
 
   // First unmerged resize empties layers_ and marks pending_java_destroy_.
@@ -502,7 +506,7 @@ TEST(SurfacePool, DestroyLayersFrameSizeChanged) {
 
   ASSERT_FALSE(pool->HasLayers());
 
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory));
 
   ASSERT_TRUE(pool->HasLayers());
 
@@ -513,7 +517,7 @@ TEST(SurfacePool, DestroyLayersFrameSizeChanged) {
       .WillOnce(Return(
           ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
               1, window))));
-  pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory);
+  ASSERT_NE(nullptr, pool->GetLayer(gr_context.get(), *android_context, jni_mock, surface_factory));
 
   ASSERT_TRUE(pool->GetUnusedLayers().empty());
   ASSERT_TRUE(pool->HasLayers());
