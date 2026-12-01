@@ -182,16 +182,13 @@ class DefaultSpellCheckService implements SpellCheckService {
 
   @override
   Future<List<SuggestionSpan>?> fetchSpellCheckSuggestions(Locale locale, String text) async {
-    final List<dynamic> rawResults;
     final String languageTag = locale.toLanguageTag();
 
-    try {
-      rawResults = await spellCheckChannel.invokeMethod('SpellCheck.initiateSpellCheck', <String>[
-        languageTag,
-        text,
-      ]) as List<dynamic>;
-    } catch (e) {
-      // Spell check request canceled due to pending request.
+    final List<Object?>? rawResults = await spellCheckChannel.invokeListMethod<Object?>(
+      'SpellCheck.initiateSpellCheck',
+      <String>[languageTag, text],
+    );
+    if (rawResults == null) {
       return null;
     }
 

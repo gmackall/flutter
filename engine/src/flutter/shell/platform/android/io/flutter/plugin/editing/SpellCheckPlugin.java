@@ -4,12 +4,14 @@
 
 package io.flutter.plugin.editing;
 
+import android.os.SystemClock;
 import android.view.textservice.SentenceSuggestionsInfo;
 import android.view.textservice.SpellCheckerSession;
 import android.view.textservice.SuggestionsInfo;
 import android.view.textservice.TextInfo;
 import android.view.textservice.TextServicesManager;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import io.flutter.embedding.engine.systemchannels.SpellCheckChannel;
 import io.flutter.plugin.common.MethodChannel;
@@ -33,17 +35,23 @@ public class SpellCheckPlugin
 
   private final SpellCheckChannel mSpellCheckChannel;
   private final TextServicesManager mTextServicesManager;
-  private SpellCheckerSession mSpellCheckerSession;
+  @Nullable private SpellCheckerSession mSpellCheckerSession;
+  @Nullable private Locale mCurrentLocale;
 
   public static final String START_INDEX_KEY = "startIndex";
   public static final String END_INDEX_KEY = "endIndex";
   public static final String SUGGESTIONS_KEY = "suggestions";
 
-  @VisibleForTesting MethodChannel.Result pendingResult;
+  @VisibleForTesting @Nullable MethodChannel.Result pendingResult;
+  private long mPendingRequestTimeMs = -1;
 
   // The maximum number of suggestions that the Android spell check service is allowed to provide
   // per word. Same number that is used by default for Android's TextViews.
   private static final int MAX_SPELL_CHECK_SUGGESTIONS = 5;
+
+  // How long an unanswered spell check request may hold pendingResult before the session is
+  // treated as stuck, reset, and replaced on the next request.
+  @VisibleForTesting static final long PENDING_REQUEST_TIMEOUT_MS = 5_000L;
 
   public SpellCheckPlugin(
       @NonNull TextServicesManager textServicesManager,
@@ -52,6 +60,27 @@ public class SpellCheckPlugin
     mSpellCheckChannel = spellCheckChannel;
 
     mSpellCheckChannel.setSpellCheckMethodHandler(this);
+  }
+
+  @VisibleForTesting
+  long currentTimeMs() {
+    return SystemClock.elapsedRealtime();
+  }
+
+  private void closeSession() {
+    if (mSpellCheckerSession != null) {
+      mSpellCheckerSession.close();
+      mSpellCheckerSession = null;
+    }
+    mCurrentLocale = null;
+  }
+
+  private void finishPendingResult(@Nullable Object value) {
+    if (pendingResult != null) {
+      pendingResult.success(value);
+      pendingResult = null;
+    }
+    mPendingRequestTimeMs = -1;
   }
 
   /**
@@ -64,10 +93,8 @@ public class SpellCheckPlugin
    */
   public void destroy() {
     mSpellCheckChannel.setSpellCheckMethodHandler(null);
-
-    if (mSpellCheckerSession != null) {
-      mSpellCheckerSession.close();
-    }
+    closeSession();
+    finishPendingResult(null);
   }
 
   /**
@@ -77,19 +104,43 @@ public class SpellCheckPlugin
   @Override
   public void initiateSpellCheck(
       @NonNull String locale, @NonNull String text, @NonNull MethodChannel.Result result) {
+    final long nowMs = currentTimeMs();
     if (pendingResult != null) {
-      result.error("error", "Previous spell check request still pending.", null);
-      return;
+      final boolean timedOut =
+          mPendingRequestTimeMs != -1
+              && (nowMs - mPendingRequestTimeMs) >= PENDING_REQUEST_TIMEOUT_MS;
+      final boolean disconnected =
+          mSpellCheckerSession != null && mSpellCheckerSession.isSessionDisconnected();
+      if (!timedOut && !disconnected) {
+        result.success(null);
+        return;
+      }
+      // Previous request timed out or its session disconnected; release it and reset session.
+      finishPendingResult(null);
+      closeSession();
     }
 
     pendingResult = result;
+    mPendingRequestTimeMs = nowMs;
 
-    performSpellCheck(locale, text);
+    try {
+      performSpellCheck(locale, text);
+    } catch (RuntimeException e) {
+      pendingResult = null;
+      mPendingRequestTimeMs = -1;
+      throw e;
+    }
   }
 
   /** Calls on the Android spell check API to spell check specified text. */
   public void performSpellCheck(@NonNull String locale, @NonNull String text) {
     Locale localeFromString = LocalizationPlugin.localeFromString(locale);
+
+    if (mSpellCheckerSession != null
+        && (mSpellCheckerSession.isSessionDisconnected()
+            || !localeFromString.equals(mCurrentLocale))) {
+      closeSession();
+    }
 
     if (mSpellCheckerSession == null) {
       mSpellCheckerSession =
@@ -99,6 +150,12 @@ public class SpellCheckPlugin
               this,
               /** referToSpellCheckerLanguageSettings= */
               true);
+      mCurrentLocale = mSpellCheckerSession != null ? localeFromString : null;
+    }
+
+    if (mSpellCheckerSession == null) {
+      finishPendingResult(null);
+      return;
     }
 
     TextInfo[] textInfos = new TextInfo[] {new TextInfo(text)};
@@ -122,10 +179,12 @@ public class SpellCheckPlugin
    * where there may be up to 5 suggestions.
    */
   @Override
-  public void onGetSentenceSuggestions(SentenceSuggestionsInfo[] results) {
-    if (results.length == 0) {
-      pendingResult.success(new ArrayList<HashMap<String, Object>>());
-      pendingResult = null;
+  public void onGetSentenceSuggestions(@Nullable SentenceSuggestionsInfo[] results) {
+    if (pendingResult == null) {
+      return;
+    }
+    if (results == null || results.length == 0) {
+      finishPendingResult(new ArrayList<HashMap<String, Object>>());
       return;
     }
 
@@ -133,8 +192,7 @@ public class SpellCheckPlugin
         new ArrayList<HashMap<String, Object>>();
     SentenceSuggestionsInfo spellCheckResults = results[0];
     if (spellCheckResults == null) {
-      pendingResult.success(new ArrayList<HashMap<String, Object>>());
-      pendingResult = null;
+      finishPendingResult(new ArrayList<HashMap<String, Object>>());
       return;
     }
 
@@ -172,8 +230,7 @@ public class SpellCheckPlugin
       spellCheckerSuggestionSpans.add(spellCheckerSuggestionSpan);
     }
 
-    pendingResult.success(spellCheckerSuggestionSpans);
-    pendingResult = null;
+    finishPendingResult(spellCheckerSuggestionSpans);
   }
 
   @Override

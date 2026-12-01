@@ -89,8 +89,8 @@ public class SpellCheckChannel {
   public interface SpellCheckMethodHandler {
     /**
      * Requests that spell check is initiated for the specified text, which will respond to the
-     * {@code result} with either success if spell check results are received or error if the
-     * request is skipped.
+     * {@code result} with spell check results if received, or {@code null} if the request is
+     * skipped or unavailable.
      */
     void initiateSpellCheck(
         @NonNull String locale, @NonNull String text, @NonNull MethodChannel.Result result);
