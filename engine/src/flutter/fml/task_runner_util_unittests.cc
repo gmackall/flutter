@@ -5,6 +5,7 @@
 #define FML_USED_ON_EMBEDDER
 
 #include <atomic>
+#include <future>
 #include <memory>
 #include <thread>
 
@@ -464,6 +465,283 @@ TEST(TaskRunnerPreemptionTests,
 
   unblock_platform_task.Signal();
   platform_task_finished.Wait();
+}
+
+namespace {
+
+bool WaitUntil(const std::function<bool()>& predicate,
+               fml::TimeDelta timeout = fml::TimeDelta::FromSeconds(5)) {
+  const auto deadline = fml::TimePoint::Now() + timeout;
+  while (!predicate()) {
+    if (fml::TimePoint::Now() >= deadline) {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionReturnsImmediatelyWhenPredicateAlreadyTrue) {
+  fml::Thread platform_thread("platform");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+
+  const PreemptibleWaitResult result =
+      TaskRunner::WaitWithPreemption(platform_runner, []() { return true; });
+  EXPECT_EQ(result, PreemptibleWaitResult::kCompleted);
+}
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionReturnsPreemptedWhenCalledOnTargetThread) {
+  fml::Thread platform_thread("platform");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+
+  fml::AutoResetWaitableEvent done;
+  PreemptibleWaitResult result = PreemptibleWaitResult::kCompleted;
+  platform_runner->PostTask([&]() {
+    result =
+        TaskRunner::WaitWithPreemption(platform_runner, []() { return false; });
+    done.Signal();
+  });
+  done.Wait();
+
+  EXPECT_EQ(result, PreemptibleWaitResult::kPreempted);
+}
+
+TEST(TaskRunnerPreemptionTests, WaitWithPreemptionUnblocksOnNotifyWaiters) {
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+  const auto raster_runner = raster_thread.GetTaskRunner();
+
+  std::atomic_bool ready{false};
+  fml::AutoResetWaitableEvent done;
+  PreemptibleWaitResult result = PreemptibleWaitResult::kPreempted;
+
+  raster_runner->PostTask([&]() {
+    result = TaskRunner::WaitWithPreemption(platform_runner, [&]() {
+      return ready.load(std::memory_order_acquire);
+    });
+    done.Signal();
+  });
+
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return platform_runner->GetWaitPreemptor()->HasWaiters(); }));
+
+  ready.store(true, std::memory_order_release);
+  platform_runner->GetWaitPreemptor()->NotifyWaiters();
+
+  done.Wait();
+  EXPECT_EQ(result, PreemptibleWaitResult::kCompleted);
+}
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionPreemptsWhenTargetAlreadyBlockedInWaitableEvent) {
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+  const auto raster_runner = raster_thread.GetTaskRunner();
+
+  fml::AutoResetWaitableEvent raster_ready;
+  fml::AutoResetWaitableEvent release_raster;
+  fml::AutoResetWaitableEvent all_done;
+  PreemptibleWaitResult result = PreemptibleWaitResult::kCompleted;
+
+  raster_runner->PostTask([&]() {
+    raster_ready.Signal();
+    release_raster.Wait();
+    result =
+        TaskRunner::WaitWithPreemption(platform_runner, []() { return false; });
+  });
+  raster_ready.Wait();
+
+  platform_runner->PostTask([&]() {
+    fml::AutoResetWaitableEvent raster_latch;
+    raster_runner->PostTask([&]() { raster_latch.Signal(); });
+    raster_latch.Wait();
+    all_done.Signal();
+  });
+
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return platform_runner->GetWaitPreemptor()->IsPreempted(); }));
+  release_raster.Signal();
+  all_done.Wait();
+
+  EXPECT_EQ(result, PreemptibleWaitResult::kPreempted);
+}
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionPreemptsInFlightWaitWhenTargetBlocksInWaitableEvent) {
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+  const auto raster_runner = raster_thread.GetTaskRunner();
+
+  fml::AutoResetWaitableEvent platform_occupied;
+  fml::AutoResetWaitableEvent all_done;
+  PreemptibleWaitResult result = PreemptibleWaitResult::kCompleted;
+
+  platform_runner->PostTask([&]() {
+    platform_occupied.Signal();
+    ASSERT_TRUE(WaitUntil(
+        [&]() { return platform_runner->GetWaitPreemptor()->HasWaiters(); }));
+
+    fml::AutoResetWaitableEvent raster_latch;
+    raster_runner->PostTask([&]() { raster_latch.Signal(); });
+    raster_latch.Wait();
+    all_done.Signal();
+  });
+  platform_occupied.Wait();
+
+  raster_runner->PostTask([&]() {
+    result =
+        TaskRunner::WaitWithPreemption(platform_runner, []() { return false; });
+  });
+
+  all_done.Wait();
+  EXPECT_EQ(result, PreemptibleWaitResult::kPreempted);
+}
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionMarksCallerPreemptorForTransitiveDeadlockFreedom) {
+  fml::Thread thread_1("thread_1");
+  fml::Thread thread_2("thread_2");
+  fml::Thread thread_3("thread_3");
+  const auto runner_1 = thread_1.GetTaskRunner();
+  const auto runner_2 = thread_2.GetTaskRunner();
+  const auto runner_3 = thread_3.GetTaskRunner();
+
+  std::atomic_bool t1_ready{false};
+  fml::AutoResetWaitableEvent t2_done;
+  std::atomic_bool t3_done{false};
+  PreemptibleWaitResult t2_result = PreemptibleWaitResult::kPreempted;
+  PreemptibleWaitResult t3_result = PreemptibleWaitResult::kCompleted;
+
+  runner_2->PostTask([&]() {
+    t2_result = TaskRunner::WaitWithPreemption(
+        runner_1, [&]() { return t1_ready.load(std::memory_order_acquire); });
+    t2_done.Signal();
+  });
+
+  ASSERT_TRUE(
+      WaitUntil([&]() { return runner_1->GetWaitPreemptor()->HasWaiters(); }));
+  EXPECT_TRUE(runner_2->GetWaitPreemptor()->IsPreempted());
+
+  runner_3->PostTask([&]() {
+    t3_result =
+        TaskRunner::WaitWithPreemption(runner_2, []() { return false; });
+    t3_done.store(true, std::memory_order_release);
+  });
+
+  ASSERT_TRUE(
+      WaitUntil([&]() { return t3_done.load(std::memory_order_acquire); }));
+  EXPECT_EQ(t3_result, PreemptibleWaitResult::kPreempted);
+
+  t1_ready.store(true, std::memory_order_release);
+  runner_1->GetWaitPreemptor()->NotifyWaiters();
+  t2_done.Wait();
+
+  EXPECT_EQ(t2_result, PreemptibleWaitResult::kCompleted);
+}
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionReturnsTimedOutWhenDeadlineExpires) {
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+  const auto raster_runner = raster_thread.GetTaskRunner();
+
+  fml::AutoResetWaitableEvent done;
+  PreemptibleWaitResult result = PreemptibleWaitResult::kCompleted;
+  raster_runner->PostTask([&]() {
+    result = TaskRunner::WaitWithPreemption(
+        platform_runner, []() { return false; },
+        fml::TimeDelta::FromMilliseconds(10));
+    done.Signal();
+  });
+  done.Wait();
+
+  EXPECT_EQ(result, PreemptibleWaitResult::kTimedOut);
+}
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionHandlesZeroAndMaxTimeoutsWithoutOverflow) {
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+  const auto raster_runner = raster_thread.GetTaskRunner();
+
+  // Zero timeout returns kTimedOut immediately when predicate is false.
+  fml::AutoResetWaitableEvent zero_done;
+  PreemptibleWaitResult zero_result = PreemptibleWaitResult::kCompleted;
+  raster_runner->PostTask([&]() {
+    zero_result = TaskRunner::WaitWithPreemption(
+        platform_runner, []() { return false; }, fml::TimeDelta::Zero());
+    zero_done.Signal();
+  });
+  zero_done.Wait();
+  EXPECT_EQ(zero_result, PreemptibleWaitResult::kTimedOut);
+
+  // TimeDelta::Max() must not overflow steady_clock::time_point or time out
+  // immediately; it parks until NotifyWaiters().
+  std::atomic_bool ready{false};
+  fml::AutoResetWaitableEvent max_done;
+  PreemptibleWaitResult max_result = PreemptibleWaitResult::kTimedOut;
+  raster_runner->PostTask([&]() {
+    max_result = TaskRunner::WaitWithPreemption(
+        platform_runner,
+        [&]() { return ready.load(std::memory_order_acquire); },
+        fml::TimeDelta::Max());
+    max_done.Signal();
+  });
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return platform_runner->GetWaitPreemptor()->HasWaiters(); }));
+  ready.store(true, std::memory_order_release);
+  platform_runner->GetWaitPreemptor()->NotifyWaiters();
+  max_done.Wait();
+  EXPECT_EQ(max_result, PreemptibleWaitResult::kCompleted);
+}
+
+TEST(TaskRunnerPreemptionTests,
+     WaitWithPreemptionPreemptsWhenTargetBlocksInScopedPreemption) {
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+  const auto platform_runner = platform_thread.GetTaskRunner();
+  const auto raster_runner = raster_thread.GetTaskRunner();
+
+  fml::AutoResetWaitableEvent platform_occupied;
+  fml::AutoResetWaitableEvent all_done;
+  PreemptibleWaitResult result = PreemptibleWaitResult::kCompleted;
+  int received_value = 0;
+
+  platform_runner->PostTask([&]() {
+    platform_occupied.Signal();
+    ASSERT_TRUE(WaitUntil(
+        [&]() { return platform_runner->GetWaitPreemptor()->HasWaiters(); }));
+
+    // Simulate a non-fml wait (std::future::get) wrapped in
+    // ScopedTaskRunnerWaitPreemption waiting on a task on the raster thread.
+    std::promise<int> promise;
+    auto future = promise.get_future();
+    raster_runner->PostTask([&promise]() { promise.set_value(123); });
+    {
+      ScopedTaskRunnerWaitPreemption preempt_guard;
+      received_value = future.get();
+    }
+    all_done.Signal();
+  });
+  platform_occupied.Wait();
+
+  raster_runner->PostTask([&]() {
+    result =
+        TaskRunner::WaitWithPreemption(platform_runner, []() { return false; });
+  });
+
+  all_done.Wait();
+  EXPECT_EQ(received_value, 123);
+  EXPECT_EQ(result, PreemptibleWaitResult::kPreempted);
 }
 
 }  // namespace testing

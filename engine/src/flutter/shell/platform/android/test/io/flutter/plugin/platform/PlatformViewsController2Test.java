@@ -1027,12 +1027,13 @@ public class PlatformViewsController2Test {
         ShadowPlatformTaskQueue.class,
         ShadowRecordingTransaction.class
       })
-  public void onEndFrame_defersSecondFrameUntilChoreographerTraversalCompletes() {
+  public void onEndFrame_stagesTraversalAndNotifiesJniAfterChoreographerCompletes() {
     ShadowRecordingTransaction.reset();
+    ShadowFlutterJNI.resetTraversalCompleteCount();
     PlatformViewsController2 controller =
         new PlatformViewsController2() {
           @Override
-          boolean shouldDeferUntilNextTraversal() {
+          boolean shouldWaitForNextTraversal() {
             return true;
           }
         };
@@ -1050,6 +1051,8 @@ public class PlatformViewsController2Test {
 
     FlutterJNI jni = new FlutterJNI();
     jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    jni.setPlatformViewsController2(controller);
     FlutterView flutterView = spy(attach(jni, controller));
     AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
     doReturn(rootSurfaceControl).when(flutterView).getRootSurfaceControl();
@@ -1057,65 +1060,188 @@ public class PlatformViewsController2Test {
 
     createPlatformView(jni, controller, 1, "testType");
 
-    // Frame 1 stages y = 10 and rasterTx1 immediately for the upcoming Choreographer traversal.
+    // Staging a frame applies its transaction on draw and reports staged = true via endFrame2().
     FlutterMutatorsStack stack1 = new FlutterMutatorsStack();
     stack1.pushTransform(new float[] {1, 0, 0, 0, 1, 10, 0, 0, 1});
     SurfaceControl.Transaction rasterTx1 = createAndPublishRasterTransaction(controller);
     controller.sealFrameTransactions();
     controller.onDisplayPlatformView(1, 0, 10, 50, 50, 50, 50, stack1);
     controller.swapTransactions();
-    controller.onEndFrame();
+    boolean staged = jni.endFrame2();
 
+    assertTrue(staged);
+    assertTrue(controller.isFrameStagedForTraversal());
+    assertEquals(0, ShadowFlutterJNI.getTraversalCompleteCount());
     FlutterMutatorView parent = controller.getPlatformViewParent(1);
     assertEquals(10, ((FrameLayout.LayoutParams) parent.getLayoutParams()).topMargin);
     verify(rootSurfaceControl, times(1))
         .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
     assertEquals(Arrays.asList(rasterTx1), ShadowRecordingTransaction.merged);
 
-    // Frame 2 arrives on the UI thread before Choreographer.doFrame() draws Frame 1.
-    // It must be held in queuedFrame so Frame 1 is not overwritten before being drawn.
-    ShadowRecordingTransaction.reset();
-    FlutterMutatorsStack stack2 = new FlutterMutatorsStack();
-    stack2.pushTransform(new float[] {1, 0, 0, 0, 1, 30, 0, 0, 1});
-    SurfaceControl.Transaction rasterTx2 = createAndPublishRasterTransaction(controller);
-    controller.sealFrameTransactions();
-    controller.onDisplayPlatformView(1, 0, 30, 50, 50, 50, 50, stack2);
-    controller.swapTransactions();
-    controller.onEndFrame();
-
-    assertEquals(10, ((FrameLayout.LayoutParams) parent.getLayoutParams()).topMargin);
-    verify(rootSurfaceControl, times(1))
-        .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
-    assertTrue(ShadowRecordingTransaction.merged.isEmpty());
-
-    // Once the Choreographer frame and post-traversal callback run, Frame 2 is staged for the
-    // next VSync.
+    // Once Choreographer runs and the front-of-queue post-traversal runnable executes, native is
+    // notified of callback-fired and traversal-complete exactly once and the staged flag clears.
     ShadowLooper.idleMainLooper();
 
-    assertEquals(30, ((FrameLayout.LayoutParams) parent.getLayoutParams()).topMargin);
-    verify(rootSurfaceControl, times(2))
-        .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
-    assertEquals(Arrays.asList(rasterTx2), ShadowRecordingTransaction.merged);
+    assertFalse(controller.isFrameStagedForTraversal());
+    assertEquals(1, ShadowFlutterJNI.getTraversalCallbackFiredCount());
+    assertEquals(1, ShadowFlutterJNI.getTraversalCompleteCount());
+
+    // Subsequent idle passes do not fire duplicate notifications.
+    ShadowLooper.idleMainLooper();
+    assertEquals(1, ShadowFlutterJNI.getTraversalCallbackFiredCount());
+    assertEquals(1, ShadowFlutterJNI.getTraversalCompleteCount());
   }
 
   @Test
-  @Config(
-      shadows = {
-        ShadowFlutterJNI.class,
-        ShadowPlatformTaskQueue.class,
-        ShadowRecordingTransaction.class
-      })
-  public void onEndFrame_stagesNextFrameImmediatelyWhenNativePollRunsAfterChoreographerCallback() {
-    ShadowRecordingTransaction.reset();
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void onEndFrame_doesNotStageWhenUnattachedOrMissingRootSurfaceControl() {
+    ShadowFlutterJNI.resetTraversalCompleteCount();
     PlatformViewsController2 controller =
         new PlatformViewsController2() {
           @Override
-          boolean shouldDeferUntilNextTraversal() {
+          boolean shouldWaitForNextTraversal() {
             return true;
           }
         };
     controller.setRegistry(new PlatformViewRegistryImpl());
+    FlutterJNI jni = new FlutterJNI();
+    controller.setFlutterJNI(jni);
+    jni.setPlatformViewsController2(controller);
 
+    FlutterView flutterView = mock(FlutterView.class);
+    AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
+    when(flutterView.getRootSurfaceControl()).thenReturn(rootSurfaceControl);
+    controller.attachToView(flutterView);
+
+    // FlutterJNI is not attached to native yet: endFrame2() must not claim a traversal callback
+    // will reach native.
+    assertFalse(jni.endFrame2());
+    assertFalse(controller.isFrameStagedForTraversal());
+
+    // Attach FlutterJNI, but remove rootSurfaceControl: endFrame2() must return false.
+    jni.attachToNative();
+    when(flutterView.getRootSurfaceControl()).thenReturn(null);
+    assertFalse(jni.endFrame2());
+    assertFalse(controller.isFrameStagedForTraversal());
+    assertEquals(0, ShadowFlutterJNI.getTraversalCompleteCount());
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void detachFromView_clearsStagedTraversalAndNotifiesJniOnce() {
+    ShadowFlutterJNI.resetTraversalCompleteCount();
+    PlatformViewsController2 controller =
+        new PlatformViewsController2() {
+          @Override
+          boolean shouldWaitForNextTraversal() {
+            return true;
+          }
+        };
+    controller.setRegistry(new PlatformViewRegistryImpl());
+    FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    jni.setPlatformViewsController2(controller);
+
+    FlutterView flutterView = mock(FlutterView.class);
+    AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
+    when(flutterView.getRootSurfaceControl()).thenReturn(rootSurfaceControl);
+    controller.attachToView(flutterView);
+
+    assertTrue(jni.endFrame2());
+    assertTrue(controller.isFrameStagedForTraversal());
+    assertEquals(0, ShadowFlutterJNI.getTraversalCompleteCount());
+
+    // Detaching the view cancels pending Choreographer callbacks and notifies native immediately.
+    controller.detachFromView();
+    assertFalse(controller.isFrameStagedForTraversal());
+    assertEquals(0, ShadowFlutterJNI.getTraversalCallbackFiredCount());
+    assertEquals(1, ShadowFlutterJNI.getTraversalCompleteCount());
+
+    // Running the looper afterwards must not emit a duplicate notification.
+    ShadowLooper.idleMainLooper();
+    assertEquals(0, ShadowFlutterJNI.getTraversalCallbackFiredCount());
+    assertEquals(1, ShadowFlutterJNI.getTraversalCompleteCount());
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void detachAndOnDetachedFromJNI_clearStagedTraversalAndNotifyJniOnce() {
+    ShadowFlutterJNI.resetTraversalCompleteCount();
+    PlatformViewsController2 controller =
+        new PlatformViewsController2() {
+          @Override
+          boolean shouldWaitForNextTraversal() {
+            return true;
+          }
+        };
+    controller.setRegistry(new PlatformViewRegistryImpl());
+    FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    jni.setPlatformViewsController2(controller);
+
+    FlutterView flutterView = mock(FlutterView.class);
+    AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
+    when(flutterView.getRootSurfaceControl()).thenReturn(rootSurfaceControl);
+    controller.attachToView(flutterView);
+
+    // detach() clears a staged traversal and notifies once.
+    assertTrue(jni.endFrame2());
+    controller.detach();
+    assertFalse(controller.isFrameStagedForTraversal());
+    assertEquals(1, ShadowFlutterJNI.getTraversalCompleteCount());
+    ShadowLooper.idleMainLooper();
+    assertEquals(1, ShadowFlutterJNI.getTraversalCompleteCount());
+
+    // onDetachedFromJNI() also clears a staged traversal and notifies once.
+    assertTrue(jni.endFrame2());
+    controller.onDetachedFromJNI();
+    assertFalse(controller.isFrameStagedForTraversal());
+    assertEquals(2, ShadowFlutterJNI.getTraversalCompleteCount());
+    ShadowLooper.idleMainLooper();
+    assertEquals(2, ShadowFlutterJNI.getTraversalCompleteCount());
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void onEndFrame_restagingWhileAlreadyStagedEmitsSingleNotification() {
+    ShadowFlutterJNI.resetTraversalCompleteCount();
+    PlatformViewsController2 controller =
+        new PlatformViewsController2() {
+          @Override
+          boolean shouldWaitForNextTraversal() {
+            return true;
+          }
+        };
+    controller.setRegistry(new PlatformViewRegistryImpl());
+    FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    jni.setPlatformViewsController2(controller);
+
+    FlutterView flutterView = mock(FlutterView.class);
+    AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
+    when(flutterView.getRootSurfaceControl()).thenReturn(rootSurfaceControl);
+    controller.attachToView(flutterView);
+
+    // Stage once, then stage again before the first Choreographer callback completes (e.g. after a
+    // native Reset() without detachFromView()).
+    assertTrue(jni.endFrame2());
+    assertTrue(jni.endFrame2());
+    assertTrue(controller.isFrameStagedForTraversal());
+    assertEquals(0, ShadowFlutterJNI.getTraversalCompleteCount());
+
+    ShadowLooper.idleMainLooper();
+    assertFalse(controller.isFrameStagedForTraversal());
+    assertEquals(1, ShadowFlutterJNI.getTraversalCompleteCount());
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void displayAndHidePlatformView_noOpSafelyAfterDetachFromView() {
+    PlatformViewsController2 controller = new PlatformViewsController2();
+    controller.setRegistry(new PlatformViewRegistryImpl());
     PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
     when(viewFactory.create(any(), anyInt(), any()))
         .thenAnswer(
@@ -1128,45 +1254,20 @@ public class PlatformViewsController2Test {
 
     FlutterJNI jni = new FlutterJNI();
     jni.attachToNative();
-    FlutterView flutterView = spy(attach(jni, controller));
-    AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
-    doReturn(rootSurfaceControl).when(flutterView).getRootSurfaceControl();
-    controller.attachToView(flutterView);
+    controller.setFlutterJNI(jni);
+    jni.setPlatformViewsController2(controller);
+    attach(jni, controller);
 
+    // Create a platform view without initializing its FlutterMutatorView parent, then detach the
+    // FlutterView before a late raster frame task runs onDisplayPlatformView / hidePlatformView.
     createPlatformView(jni, controller, 1, "testType");
+    controller.detachFromView();
 
-    // Frame 1 stages y = 10 and registers traversalFrameCallback on Choreographer.
-    FlutterMutatorsStack stack1 = new FlutterMutatorsStack();
-    stack1.pushTransform(new float[] {1, 0, 0, 0, 1, 10, 0, 0, 1});
-    SurfaceControl.Transaction rasterTx1 = createAndPublishRasterTransaction(controller);
-    controller.sealFrameTransactions();
-    controller.onDisplayPlatformView(1, 0, 10, 50, 50, 50, 50, stack1);
-    controller.swapTransactions();
-    controller.onEndFrame();
-
-    // Run only the scheduled Choreographer frame callback (traversalFrameCallback) without
-    // draining the newly-posted Handler message (traversalCompleteRunnable) yet, simulating
-    // MessageLoopAndroid running inside MessageQueue.nativePollOnce() right after doFrame().
-    ShadowLooper.shadowMainLooper().runOneTask();
-
-    // Now simulate Frame 2 arriving from nativePollOnce() BEFORE traversalCompleteRunnable runs.
-    ShadowRecordingTransaction.reset();
-    FlutterMutatorsStack stack2 = new FlutterMutatorsStack();
-    stack2.pushTransform(new float[] {1, 0, 0, 0, 1, 25, 0, 0, 1});
-    SurfaceControl.Transaction rasterTx2 = createAndPublishRasterTransaction(controller);
-    controller.sealFrameTransactions();
-    controller.onDisplayPlatformView(1, 0, 25, 50, 50, 50, 50, stack2);
-    controller.swapTransactions();
-    controller.onEndFrame();
-
-    // Frame 2 must be staged immediately rather than trapped in queuedFrame.
-    FlutterMutatorView parent = controller.getPlatformViewParent(1);
-    assertEquals(25, ((FrameLayout.LayoutParams) parent.getLayoutParams()).topMargin);
-    verify(rootSurfaceControl, times(2))
-        .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
-    assertEquals(Arrays.asList(rasterTx2), ShadowRecordingTransaction.merged);
-
-    ShadowLooper.idleMainLooper();
+    FlutterMutatorsStack stack = new FlutterMutatorsStack();
+    assertFalse(controller.initializePlatformViewIfNeeded(1));
+    controller.onDisplayPlatformView(1, 0, 10, 50, 50, 50, 50, stack);
+    controller.hidePlatformView(1);
+    assertNull(controller.getPlatformViewParent(1));
   }
 
   private static ByteBuffer encodeMethodCall(MethodCall call) {
@@ -1446,8 +1547,33 @@ public class PlatformViewsController2Test {
   @Implements(FlutterJNI.class)
   public static class ShadowFlutterJNI {
     private static SparseArray<ByteBuffer> replies = new SparseArray<>();
+    private static int traversalCallbackFiredCount = 0;
+    private static int traversalCompleteCount = 0;
 
     public ShadowFlutterJNI() {}
+
+    @Implementation
+    public void onHcppTraversalCallbackFired() {
+      traversalCallbackFiredCount++;
+    }
+
+    @Implementation
+    public void onHcppTraversalComplete() {
+      traversalCompleteCount++;
+    }
+
+    public static int getTraversalCallbackFiredCount() {
+      return traversalCallbackFiredCount;
+    }
+
+    public static int getTraversalCompleteCount() {
+      return traversalCompleteCount;
+    }
+
+    public static void resetTraversalCompleteCount() {
+      traversalCallbackFiredCount = 0;
+      traversalCompleteCount = 0;
+    }
 
     @Implementation
     public boolean getIsSoftwareRenderingEnabled() {

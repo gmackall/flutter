@@ -2,12 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "flutter/shell/platform/android/external_view_embedder/external_view_embedder_2.h"
 #include "flutter/shell/platform/android/platform_view_android.h"
 
 #include <android/api-level.h>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "flutter/common/settings.h"
 #include "flutter/common/task_runners.h"
@@ -17,6 +21,7 @@
 #include "flutter/shell/platform/android/context/android_context.h"
 #include "flutter/shell/platform/android/jni/jni_mock.h"
 #include "flutter/shell/platform/android/jni/platform_view_android_jni.h"
+#include "flutter/shell/platform/android/vsync_waiter_android.h"
 #include "flutter/testing/post_task_sync.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -157,7 +162,7 @@ class MockPlatformViewAndroidJNI : public PlatformViewAndroidJNI {
                MutatorsStack mutators_stack),
               (override));
   MOCK_METHOD(void, hidePlatformView2, (int32_t view_id), (override));
-  MOCK_METHOD(void, onEndFrame2, (), (override));
+  MOCK_METHOD(bool, onEndFrame2, (), (override));
   MOCK_METHOD(void, showOverlaySurface2, (), (override));
   MOCK_METHOD(void, hideOverlaySurface2, (), (override));
   MOCK_METHOD(std::unique_ptr<std::vector<std::string>>,
@@ -554,6 +559,185 @@ TEST_F(DefaultPipelineWarmUpTest, DoesNotWarmDefaultPipelinesForVulkan) {
 
   android_context.StartWarmingDefaultPipelines(GetRasterTaskRunner());
   FlushRasterThread();
+}
+
+namespace {
+
+bool WaitUntil(const std::function<bool()>& predicate,
+               fml::TimeDelta timeout = fml::TimeDelta::FromSeconds(5)) {
+  const auto deadline = fml::TimePoint::Now() + timeout;
+  while (!predicate()) {
+    if (fml::TimePoint::Now() >= deadline) {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST(PlatformViewAndroidTraversalGateTest,
+     OnHcppTraversalCompleteNotifyDestroyedAndDestructorWireGate) {
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+  TaskRunners task_runners("PlatformViewAndroidTraversalGateTest",
+                           platform_thread.GetTaskRunner(),
+                           raster_thread.GetTaskRunner(), nullptr, nullptr);
+  Settings settings;
+  NiceMock<MockPlatformViewDelegate> delegate;
+  ON_CALL(delegate, OnPlatformViewGetSettings())
+      .WillByDefault(ReturnRef(settings));
+
+  auto jni = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  auto platform_view = std::make_unique<PlatformViewAndroid>(
+      delegate, task_runners, jni, android_context);
+  auto gate = platform_view->GetHcppTraversalGateForTesting();
+  ASSERT_NE(gate, nullptr);
+  gate->SetWaitTimeoutForTesting(std::nullopt);
+
+  // 1. OnHcppTraversalComplete() unblocks a parked raster waiter with
+  // kCompleted once max_frames_in_flight (2) frames are submitted.
+  const uint64_t frame1 = gate->MarkFrameSubmitted();
+  const uint64_t frame1b = gate->MarkFrameSubmitted();
+  PostTaskSync(platform_thread.GetTaskRunner(), [&]() {
+    gate->OnFrameEndOnPlatformThread(frame1, /*staged_for_traversal=*/true);
+    gate->RunOrDeferPlatformStage(
+        [weak_gate = std::weak_ptr<HcppTraversalGate>(gate), frame1b]() {
+          if (auto g = weak_gate.lock()) {
+            g->OnFrameEndOnPlatformThread(frame1b,
+                                          /*staged_for_traversal=*/false);
+          }
+        });
+  });
+
+  fml::AutoResetWaitableEvent wait1_done;
+  HcppTraversalGate::WaitResult wait1_result =
+      HcppTraversalGate::WaitResult::kPreempted;
+  raster_thread.GetTaskRunner()->PostTask([&]() {
+    wait1_result = gate->WaitForPreviousFrame();
+    wait1_done.Signal();
+  });
+  ASSERT_TRUE(WaitUntil([&]() {
+    return platform_thread.GetTaskRunner()->GetWaitPreemptor()->HasWaiters();
+  }));
+  PostTaskSync(platform_thread.GetTaskRunner(),
+               [&]() { platform_view->OnHcppTraversalComplete(); });
+  ASSERT_FALSE(wait1_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  EXPECT_EQ(wait1_result, HcppTraversalGate::WaitResult::kCompleted);
+
+  // 2. OnHcppTraversalCallbackFired() + CreateVSyncWaiter() flushes a staged
+  // traversal on the platform thread before dispatching the vsync callback.
+  const uint64_t frame_flush1 = gate->MarkFrameSubmitted();
+  const uint64_t frame_flush2 = gate->MarkFrameSubmitted();
+  auto deferred_stage_ran = std::make_shared<std::atomic_bool>(false);
+  PostTaskSync(platform_thread.GetTaskRunner(), [&]() {
+    gate->OnFrameEndOnPlatformThread(frame_flush1,
+                                     /*staged_for_traversal=*/true);
+    gate->RunOrDeferPlatformStage(
+        [weak_gate = std::weak_ptr<HcppTraversalGate>(gate), deferred_stage_ran,
+         frame_flush2]() {
+          deferred_stage_ran->store(true);
+          if (auto g = weak_gate.lock()) {
+            g->OnFrameEndOnPlatformThread(frame_flush2,
+                                          /*staged_for_traversal=*/false);
+          }
+        });
+  });
+  EXPECT_FALSE(deferred_stage_ran->load());
+  fml::AutoResetWaitableEvent wait_flush_done;
+  HcppTraversalGate::WaitResult wait_flush_result =
+      HcppTraversalGate::WaitResult::kPreempted;
+  raster_thread.GetTaskRunner()->PostTask([&]() {
+    wait_flush_result = gate->WaitForPreviousFrame();
+    wait_flush_done.Signal();
+  });
+  ASSERT_TRUE(WaitUntil([&]() {
+    return platform_thread.GetTaskRunner()->GetWaitPreemptor()->HasWaiters();
+  }));
+  PostTaskSync(platform_thread.GetTaskRunner(), [&]() {
+    platform_view->OnHcppTraversalCallbackFired();
+    auto vsync_waiter =
+        static_cast<PlatformView*>(platform_view.get())->CreateVSyncWaiter();
+    ASSERT_NE(vsync_waiter, nullptr);
+    // Simulate VsyncWaiter::FireCallback's UI-thread task invoking the
+    // OnBeforeVsyncCallback hook on the merged platform/UI thread.
+    static_cast<VsyncWaiterAndroid*>(vsync_waiter.get())
+        ->OnBeforeVsyncCallback();
+  });
+  ASSERT_FALSE(wait_flush_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  EXPECT_EQ(wait_flush_result, HcppTraversalGate::WaitResult::kCompleted);
+  EXPECT_TRUE(deferred_stage_ran->load());
+
+  // 3. NotifyDestroyed() runs PlatformView::NotifyDestroyed() BEFORE resetting
+  // the gate, so a delegate blocking on the raster thread preempts a parked
+  // waiter (kPreempted) rather than waking it early with kCompleted.
+  const uint64_t frame2 = gate->MarkFrameSubmitted();
+  const uint64_t frame2b = gate->MarkFrameSubmitted();
+  PostTaskSync(platform_thread.GetTaskRunner(), [&]() {
+    gate->OnFrameEndOnPlatformThread(frame2, /*staged_for_traversal=*/true);
+    gate->RunOrDeferPlatformStage(
+        [weak_gate = std::weak_ptr<HcppTraversalGate>(gate), frame2b]() {
+          if (auto g = weak_gate.lock()) {
+            g->OnFrameEndOnPlatformThread(frame2b,
+                                          /*staged_for_traversal=*/false);
+          }
+        });
+  });
+  EXPECT_CALL(delegate, OnPlatformViewDestroyed()).WillOnce([&]() {
+    fml::AutoResetWaitableEvent raster_latch;
+    raster_thread.GetTaskRunner()->PostTask([&]() { raster_latch.Signal(); });
+    ASSERT_FALSE(raster_latch.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  });
+
+  fml::AutoResetWaitableEvent wait2_done;
+  HcppTraversalGate::WaitResult wait2_result =
+      HcppTraversalGate::WaitResult::kCompleted;
+  raster_thread.GetTaskRunner()->PostTask([&]() {
+    wait2_result = gate->WaitForPreviousFrame();
+    wait2_done.Signal();
+  });
+  ASSERT_TRUE(WaitUntil([&]() {
+    return platform_thread.GetTaskRunner()->GetWaitPreemptor()->HasWaiters();
+  }));
+  PostTaskSync(platform_thread.GetTaskRunner(),
+               [&]() { platform_view->NotifyDestroyed(); });
+  ASSERT_FALSE(wait2_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  EXPECT_EQ(wait2_result, HcppTraversalGate::WaitResult::kPreempted);
+
+  // 4. ~PlatformViewAndroid() resets the gate (waking a parked waiter with
+  // kReset).
+  const uint64_t frame3 = gate->MarkFrameSubmitted();
+  const uint64_t frame3b = gate->MarkFrameSubmitted();
+  PostTaskSync(platform_thread.GetTaskRunner(), [&]() {
+    gate->OnFrameEndOnPlatformThread(frame3, /*staged_for_traversal=*/true);
+    gate->RunOrDeferPlatformStage(
+        [weak_gate = std::weak_ptr<HcppTraversalGate>(gate), frame3b]() {
+          if (auto g = weak_gate.lock()) {
+            g->OnFrameEndOnPlatformThread(frame3b,
+                                          /*staged_for_traversal=*/false);
+          }
+        });
+  });
+  fml::AutoResetWaitableEvent wait3_done;
+  HcppTraversalGate::WaitResult wait3_result =
+      HcppTraversalGate::WaitResult::kCompleted;
+  raster_thread.GetTaskRunner()->PostTask([&]() {
+    wait3_result = gate->WaitForPreviousFrame();
+    wait3_done.Signal();
+  });
+  ASSERT_TRUE(WaitUntil([&]() {
+    return platform_thread.GetTaskRunner()->GetWaitPreemptor()->HasWaiters();
+  }));
+  PostTaskSync(platform_thread.GetTaskRunner(),
+               [&]() { platform_view.reset(); });
+  ASSERT_FALSE(wait3_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  EXPECT_EQ(wait3_result, HcppTraversalGate::WaitResult::kReset);
+  // Drain the asynchronous DrainPendingStagesOnPlatformThread() task posted by
+  // Reset() before tearing down local variables and threads.
+  PostTaskSync(platform_thread.GetTaskRunner(), []() {});
 }
 #endif  // !SLIMPELLER
 

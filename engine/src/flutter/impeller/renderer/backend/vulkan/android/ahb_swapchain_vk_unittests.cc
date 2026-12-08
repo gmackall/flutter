@@ -214,6 +214,85 @@ TEST(AndroidAHBSwapchainTest, TracesOnscreenCommandBufferStartAndEnd) {
     EXPECT_EQ(count, 2u);
   }
 }
+
+TEST(AndroidAHBSwapchainTest,
+     DiscardedEncodedDrawableBalancesGPUTracerAndAllowsNextPresent) {
+  ScopedFakeSurfaceTransactions transactions(/*complete_on_apply=*/true);
+
+  auto const context =
+      MockVulkanContextBuilder()
+          .SetDeviceExtensions(kAndroidDeviceExtensions)
+          .SetSettingsCallback([](ContextVK::Settings& settings) {
+            settings.enable_gpu_tracing = true;
+          })
+          .Build();
+  ASSERT_TRUE(context->GetGPUTracer()->IsEnabled());
+
+  auto surface_control = std::make_shared<FakeSurfaceControl>();
+  auto ahb_swapchain = AHBSwapchainImplVK::Create(
+      context, surface_control, {}, {100, 100}, /*enable_msaa=*/false);
+  ASSERT_NE(ahb_swapchain, nullptr);
+  ASSERT_TRUE(ahb_swapchain->IsValid());
+
+  // Acquire and encode a frame, then discard the drawable via explicit
+  // Discard() without calling Present() (as happens when a raster submission
+  // is preempted after encode).
+  {
+    auto drawable = ahb_swapchain->AcquireNextDrawable();
+    ASSERT_NE(drawable, nullptr);
+
+    auto command_buffer = context->CreateCommandBuffer();
+    ASSERT_NE(command_buffer, nullptr);
+    auto render_pass =
+        command_buffer->CreateRenderPass(drawable->GetRenderTarget());
+    ASSERT_NE(render_pass, nullptr);
+    ASSERT_TRUE(render_pass->EncodeCommands());
+
+    std::weak_ptr<CommandBuffer> weak_cmd_buffer = command_buffer;
+    render_pass.reset();
+    ahb_swapchain->AddFinalCommandBuffer(std::move(command_buffer));
+    drawable->Discard();
+    EXPECT_TRUE(weak_cmd_buffer.expired());
+  }
+
+  // Also test implicit destruction without Discard() or Present().
+  {
+    auto drawable = ahb_swapchain->AcquireNextDrawable();
+    ASSERT_NE(drawable, nullptr);
+    auto command_buffer = context->CreateCommandBuffer();
+    ASSERT_NE(command_buffer, nullptr);
+    auto render_pass =
+        command_buffer->CreateRenderPass(drawable->GetRenderTarget());
+    ASSERT_NE(render_pass, nullptr);
+    ASSERT_TRUE(render_pass->EncodeCommands());
+    std::weak_ptr<CommandBuffer> weak_cmd_buffer = command_buffer;
+    render_pass.reset();
+    ahb_swapchain->AddFinalCommandBuffer(std::move(command_buffer));
+    drawable.reset();
+    EXPECT_TRUE(weak_cmd_buffer.expired());
+  }
+
+  // Render enough frames to wrap GPUTracerVK's ring buffer
+  // (kTraceStatesSize == 16) and verify MarkFrameStart/MarkFrameEnd and
+  // pending_buffers remain completely balanced.
+  for (size_t i = 0; i < 20u; ++i) {
+    auto drawable = ahb_swapchain->AcquireNextDrawable();
+    ASSERT_NE(drawable, nullptr);
+
+    auto command_buffer = context->CreateCommandBuffer();
+    ASSERT_NE(command_buffer, nullptr);
+    auto render_pass =
+        command_buffer->CreateRenderPass(drawable->GetRenderTarget());
+    ASSERT_NE(render_pass, nullptr);
+    ASSERT_TRUE(render_pass->EncodeCommands());
+
+    ahb_swapchain->AddFinalCommandBuffer(command_buffer);
+    command_buffer.reset();
+    ASSERT_TRUE(drawable->Present());
+  }
+
+  ahb_swapchain.reset();
+}
 #endif  // IMPELLER_DEBUG
 
 // Renders an empty frame into the next drawable of the swapchain and presents
@@ -274,6 +353,40 @@ TEST(AndroidAHBSwapchainTest, KeepsAcquiringWhilePresentsComplete) {
   for (size_t i = 0; i < 2 * kMaxOutstandingPresents; ++i) {
     ASSERT_TRUE(RenderAndPresentFrame(context, *swapchain));
   }
+}
+
+TEST(AndroidAHBSwapchainTest, DiscardedEncodedDrawableDoesNotCountAsPresent) {
+  ScopedFakeSurfaceTransactions transactions(/*complete_on_apply=*/false);
+
+  auto const context = MockVulkanContextBuilder()
+                           .SetDeviceExtensions(kAndroidDeviceExtensions)
+                           .Build();
+  auto surface_control = std::make_shared<FakeSurfaceControl>();
+  auto swapchain = AHBSwapchainImplVK::Create(
+      context, surface_control, {}, {100, 100}, /*enable_msaa=*/false);
+  ASSERT_NE(swapchain, nullptr);
+
+  // Acquire, encode, and discard more than kMaxOutstandingPresents drawables
+  // without calling Present(). Each discard must release its recorded
+  // final_cmd_buffer immediately and must not count toward outstanding
+  // presents.
+  for (size_t i = 0; i < kMaxOutstandingPresents + 2; ++i) {
+    auto drawable = swapchain->AcquireNextDrawable();
+    ASSERT_NE(drawable, nullptr);
+    auto command_buffer = context->CreateCommandBuffer();
+    auto render_pass =
+        command_buffer->CreateRenderPass(drawable->GetRenderTarget());
+    ASSERT_TRUE(render_pass->EncodeCommands());
+    std::weak_ptr<CommandBuffer> weak_cmd_buffer = command_buffer;
+    render_pass.reset();
+    swapchain->AddFinalCommandBuffer(std::move(command_buffer));
+    drawable->Discard();
+    EXPECT_TRUE(weak_cmd_buffer.expired());
+  }
+
+  // Subsequent presents still succeed cleanly.
+  EXPECT_TRUE(RenderAndPresentFrame(context, *swapchain));
+  transactions.CompletePendingTransactions();
 }
 
 }  // namespace impeller::android::testing

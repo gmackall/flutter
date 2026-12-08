@@ -6112,6 +6112,81 @@ TEST_F(ShellTest, SpawnedShellSharesThreadMergerWhenParentSetupIsDeferred) {
 #endif  // OS_FUCHSIA
 }
 
+TEST_F(ShellTest, SpawnPreemptsWaitOnSharedRasterThread) {
+#if !defined(OS_FUCHSIA)
+  for (bool merge_platform_ui : {false, true}) {
+    auto settings = CreateSettingsForFixture();
+    settings.merged_platform_ui_thread =
+        merge_platform_ui ? Settings::MergedPlatformUIThread::kEnabled
+                          : Settings::MergedPlatformUIThread::kDisabled;
+
+    ThreadHost thread_host("io.flutter.test." + GetCurrentTestName() +
+                               (merge_platform_ui ? ".merged." : ".unmerged."),
+                           ThreadHost::Type::kPlatform |
+                               ThreadHost::Type::kRaster |
+                               ThreadHost::Type::kUi | ThreadHost::Type::kIo);
+    const auto platform_runner = thread_host.platform_thread->GetTaskRunner();
+    const auto raster_runner = thread_host.raster_thread->GetTaskRunner();
+    const auto ui_runner = merge_platform_ui
+                               ? platform_runner
+                               : thread_host.ui_thread->GetTaskRunner();
+    const auto io_runner = thread_host.io_thread->GetTaskRunner();
+    TaskRunners task_runners("test", platform_runner, raster_runner, ui_runner,
+                             io_runner);
+
+    auto parent_shell = CreateShell({
+        .settings = settings,
+        .task_runners = task_runners,
+    });
+    ASSERT_TRUE(ValidateShell(parent_shell.get()));
+
+    auto parent_config = RunConfiguration::InferFromSettings(settings);
+    parent_config.SetEntrypoint("emptyMain");
+    RunEngine(parent_shell.get(), std::move(parent_config));
+
+    // Park the shared raster thread inside an unbounded WaitWithPreemption
+    // targeting the platform thread (modeling HcppTraversalGate).
+    fml::AutoResetWaitableEvent wait_done;
+    fml::PreemptibleWaitResult wait_result =
+        fml::PreemptibleWaitResult::kCompleted;
+    raster_runner->PostTask([&]() {
+      wait_result = fml::TaskRunner::WaitWithPreemption(platform_runner,
+                                                        []() { return false; });
+      wait_done.Signal();
+    });
+    const auto deadline =
+        fml::TimePoint::Now() + fml::TimeDelta::FromSeconds(5);
+    while (!platform_runner->GetWaitPreemptor()->HasWaiters()) {
+      ASSERT_LT(fml::TimePoint::Now(), deadline);
+      std::this_thread::yield();
+    }
+
+    // Spawning a sibling shell on the platform thread blocks on std::future
+    // fulfilled by the shared raster thread; CreateShellOnPlatformThread must
+    // mark preemption so the parked raster wait yields instead of deadlocking.
+    std::unique_ptr<Shell> child_shell;
+    PostSync(platform_runner, [&]() {
+      auto child_config = RunConfiguration::InferFromSettings(settings);
+      child_config.SetEntrypoint("emptyMain");
+      child_shell = parent_shell->Spawn(
+          std::move(child_config), "",
+          [&task_runners](Shell& shell) {
+            return std::make_unique<TestPlatformView>(shell, task_runners);
+          },
+          [](Shell& shell) { return std::make_unique<Rasterizer>(shell); });
+    });
+
+    ASSERT_NE(child_shell, nullptr);
+    EXPECT_TRUE(ValidateShell(child_shell.get()));
+    ASSERT_FALSE(wait_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+    EXPECT_EQ(wait_result, fml::PreemptibleWaitResult::kPreempted);
+
+    DestroyShell(std::move(child_shell), task_runners);
+    DestroyShell(std::move(parent_shell), task_runners);
+  }
+#endif  // !defined(OS_FUCHSIA)
+}
+
 }  // namespace testing
 }  // namespace flutter
 

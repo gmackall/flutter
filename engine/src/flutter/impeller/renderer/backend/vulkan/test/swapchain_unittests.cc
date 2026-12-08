@@ -254,7 +254,115 @@ TEST(SwapchainTest, TracesOnscreenCommandBufferStartAndEnd) {
     EXPECT_EQ(count, 2u);
   }
 }
+
+TEST(SwapchainTest,
+     DiscardedEncodedDrawableRecreatesSwapchainAndBalancesGPUTracer) {
+  std::vector<VkSwapchainKHR> acquired_swapchains;
+  uint32_t next_image = 0;
+  auto const context =
+      MockVulkanContextBuilder()
+          .SetSettingsCallback([](ContextVK::Settings& settings) {
+            settings.enable_gpu_tracing = true;
+          })
+          .SetAcquireNextImageCallback([&](VkDevice, VkSwapchainKHR swapchain,
+                                           uint64_t, VkSemaphore, VkFence,
+                                           uint32_t* pImageIndex) -> VkResult {
+            acquired_swapchains.push_back(swapchain);
+            *pImageIndex = (next_image++) % 3u;
+            return VK_SUCCESS;
+          })
+          .Build();
+  ASSERT_TRUE(context->GetGPUTracer()->IsEnabled());
+
+  auto surface = CreateSurface(*context);
+  SetSwapchainImageSize(ISize{10, 10});
+  auto swapchain =
+      KHRSwapchainVK::Create(context, std::move(surface), ISize{10, 10},
+                             /*enable_msaa=*/false);
+  ASSERT_TRUE(swapchain->IsValid());
+
+  // Acquire and encode a drawable, then discard it without presenting.
+  {
+    auto drawable = swapchain->AcquireNextDrawable();
+    ASSERT_NE(drawable, nullptr);
+    auto command_buffer = context->CreateCommandBuffer();
+    ASSERT_NE(command_buffer, nullptr);
+    auto render_pass =
+        command_buffer->CreateRenderPass(drawable->GetRenderTarget());
+    ASSERT_NE(render_pass, nullptr);
+    ASSERT_TRUE(render_pass->EncodeCommands());
+
+    std::weak_ptr<CommandBuffer> weak_cmd_buffer = command_buffer;
+    render_pass.reset();
+    swapchain->AddFinalCommandBuffer(std::move(command_buffer));
+    drawable->Discard();
+    EXPECT_TRUE(weak_cmd_buffer.expired());
+  }
+  ASSERT_EQ(acquired_swapchains.size(), 1u);
+
+  // The next AcquireNextDrawable() must recreate the swapchain (releasing the
+  // unpresented image and signaled acquire semaphore), and rendering > 16
+  // frames must wrap GPUTracerVK's ring buffer cleanly without tripping
+  // MarkFrameStart or pending_buffers DCHECKs.
+  for (size_t i = 0; i < 20u; ++i) {
+    auto drawable = swapchain->AcquireNextDrawable();
+    ASSERT_NE(drawable, nullptr);
+    if (i == 0u) {
+      ASSERT_EQ(acquired_swapchains.size(), 2u);
+      EXPECT_NE(acquired_swapchains[1], acquired_swapchains[0]);
+    }
+
+    auto command_buffer = context->CreateCommandBuffer();
+    ASSERT_NE(command_buffer, nullptr);
+    auto render_pass =
+        command_buffer->CreateRenderPass(drawable->GetRenderTarget());
+    ASSERT_NE(render_pass, nullptr);
+    ASSERT_TRUE(render_pass->EncodeCommands());
+
+    swapchain->AddFinalCommandBuffer(std::move(command_buffer));
+    ASSERT_TRUE(drawable->Present());
+  }
+
+  swapchain.reset();
+}
 #endif  // IMPELLER_DEBUG
+
+TEST(SwapchainTest, DiscardedDrawableTriggersSwapchainRecreation) {
+  std::vector<VkSwapchainKHR> acquired_swapchains;
+  auto const context =
+      MockVulkanContextBuilder()
+          .SetAcquireNextImageCallback([&](VkDevice, VkSwapchainKHR swapchain,
+                                           uint64_t, VkSemaphore, VkFence,
+                                           uint32_t* pImageIndex) -> VkResult {
+            acquired_swapchains.push_back(swapchain);
+            *pImageIndex = 0;
+            return VK_SUCCESS;
+          })
+          .Build();
+  auto surface = CreateSurface(*context);
+  SetSwapchainImageSize(ISize{10, 10});
+  auto swapchain =
+      KHRSwapchainVK::Create(context, std::move(surface), ISize{10, 10},
+                             /*enable_msaa=*/false);
+  ASSERT_TRUE(swapchain->IsValid());
+
+  {
+    auto drawable = swapchain->AcquireNextDrawable();
+    ASSERT_NE(drawable, nullptr);
+    auto command_buffer = context->CreateCommandBuffer();
+    std::weak_ptr<CommandBuffer> weak_cmd_buffer = command_buffer;
+    swapchain->AddFinalCommandBuffer(std::move(command_buffer));
+    drawable->Discard();
+    EXPECT_TRUE(weak_cmd_buffer.expired());
+  }
+  ASSERT_EQ(acquired_swapchains.size(), 1u);
+
+  auto next = swapchain->AcquireNextDrawable();
+  ASSERT_NE(next, nullptr);
+  ASSERT_EQ(acquired_swapchains.size(), 2u);
+  EXPECT_NE(acquired_swapchains[1], acquired_swapchains[0]);
+  EXPECT_TRUE(next->Present());
+}
 
 }  // namespace testing
 }  // namespace impeller

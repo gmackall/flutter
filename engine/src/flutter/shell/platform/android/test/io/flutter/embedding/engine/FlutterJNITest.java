@@ -387,6 +387,28 @@ public class FlutterJNITest {
     }
   }
 
+  @Test
+  public void onHcppTraversalComplete_onlyInvokesNativeWhenAttached() {
+    FlutterJNITester detached = new FlutterJNITester(/*attached=*/ false);
+    detached.onHcppTraversalComplete();
+    assertEquals(0, detached.hcppTraversalCompleteCount);
+
+    FlutterJNITester attached = new FlutterJNITester(/*attached=*/ true);
+    attached.onHcppTraversalComplete();
+    assertEquals(1, attached.hcppTraversalCompleteCount);
+  }
+
+  @Test
+  public void onHcppTraversalCallbackFired_onlyInvokesNativeWhenAttached() {
+    FlutterJNITester detached = new FlutterJNITester(/*attached=*/ false);
+    detached.onHcppTraversalCallbackFired();
+    assertEquals(0, detached.hcppTraversalCallbackFiredCount);
+
+    FlutterJNITester attached = new FlutterJNITester(/*attached=*/ true);
+    attached.onHcppTraversalCallbackFired();
+    assertEquals(1, attached.hcppTraversalCallbackFiredCount);
+  }
+
   static class FlutterJNITester extends FlutterJNI {
     FlutterJNITester(boolean attached) {
       this.isAttached = attached;
@@ -395,6 +417,8 @@ public class FlutterJNITest {
     final boolean isAttached;
     boolean semanticsEnabled = false;
     int flags = 0;
+    int hcppTraversalCallbackFiredCount = 0;
+    int hcppTraversalCompleteCount = 0;
 
     @Override
     public boolean isAttached() {
@@ -409,6 +433,16 @@ public class FlutterJNITest {
     @Override
     public void setAccessibilityFeaturesInNative(int flags) {
       this.flags = flags;
+    }
+
+    @Override
+    public void onHcppTraversalCallbackFiredInNative() {
+      hcppTraversalCallbackFiredCount++;
+    }
+
+    @Override
+    public void onHcppTraversalCompleteInNative() {
+      hcppTraversalCompleteCount++;
     }
   }
 }
