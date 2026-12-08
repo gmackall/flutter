@@ -38,4 +38,6 @@ bool Surface::Present() const {
   return false;
 };
 
+void Surface::Discard() const {}
+
 }  // namespace impeller

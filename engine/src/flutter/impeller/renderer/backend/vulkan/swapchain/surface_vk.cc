@@ -13,7 +13,8 @@ namespace impeller {
 std::unique_ptr<SurfaceVK> SurfaceVK::WrapSwapchainImage(
     const std::shared_ptr<SwapchainTransientsVK>& transients,
     const std::shared_ptr<TextureSourceVK>& swapchain_image,
-    SwapCallback swap_callback) {
+    SwapCallback swap_callback,
+    DiscardCallback discard_callback) {
   if (!transients || !swapchain_image || !swap_callback) {
     return nullptr;
   }
@@ -71,17 +72,28 @@ std::unique_ptr<SurfaceVK> SurfaceVK::WrapSwapchainImage(
   );
 
   // The constructor is private. So make_unique may not be used.
-  return std::unique_ptr<SurfaceVK>(
-      new SurfaceVK(render_target_desc, std::move(swap_callback)));
+  return std::unique_ptr<SurfaceVK>(new SurfaceVK(render_target_desc,
+                                                  std::move(swap_callback),
+                                                  std::move(discard_callback)));
 }
 
-SurfaceVK::SurfaceVK(const RenderTarget& target, SwapCallback swap_callback)
-    : Surface(target), swap_callback_(std::move(swap_callback)) {}
+SurfaceVK::SurfaceVK(const RenderTarget& target,
+                     SwapCallback swap_callback,
+                     DiscardCallback discard_callback)
+    : Surface(target),
+      swap_callback_(std::move(swap_callback)),
+      discard_callback_(std::move(discard_callback)) {}
 
 SurfaceVK::~SurfaceVK() = default;
 
 bool SurfaceVK::Present() const {
   return swap_callback_ ? swap_callback_() : false;
+}
+
+void SurfaceVK::Discard() const {
+  if (discard_callback_) {
+    discard_callback_();
+  }
 }
 
 }  // namespace impeller

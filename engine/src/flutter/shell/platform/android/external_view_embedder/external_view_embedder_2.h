@@ -7,11 +7,18 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "flutter/common/task_runners.h"
 #include "flutter/flow/embedded_views.h"
+#include "flutter/fml/closure.h"
+#include "flutter/fml/macros.h"
+#include "flutter/fml/task_runner.h"
+#include "flutter/fml/time/time_delta.h"
 #include "flutter/shell/platform/android/context/android_context.h"
 #include "flutter/shell/platform/android/external_view_embedder/surface_pool.h"
 #include "flutter/shell/platform/android/jni/platform_view_android_jni.h"
@@ -19,6 +26,157 @@
 #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 
 namespace flutter {
+
+//------------------------------------------------------------------------------
+/// Coordinates upstream FIFO backpressure between the HCPP raster thread and
+/// Android's Choreographer traversal on the platform thread.
+///
+/// By default (|kDefaultMaxFramesInFlight| = 2), at most two frames are in
+/// flight between |SubmitFlutterView| (raster thread) and the completion of the
+/// Choreographer traversal staged by |PlatformViewsController2.onEndFrame()|
+/// (platform thread): one frame currently staged in
+/// |ViewRootImpl.applyTransactionOnDraw()|, and at most one pre-submitted frame
+/// whose platform-thread view mutations and |onEndFrame2()| are deferred in
+/// |pending_stages_| so they never mutate Android views before the staged
+/// traversal finishes and can be staged immediately after |doFrame()| returns
+/// (before the next |Animator::BeginFrame()| on merged platform/UI threads).
+///
+/// When |max_frames_in_flight_| frames are in flight, the raster thread blocks
+/// in |EndFrame()| (after |FrameTimingsRecorder::RecordRasterEnd()| and
+/// releasing |IsGpuDisabledSyncSwitch| and the |FramePipeline| slot), with a
+/// fallback guard in |SubmitFlutterView()| if |EndFrame()| was preempted. Under
+/// sustained backpressure this allows up to 2 frames in the gate plus 2 in
+/// |FramePipeline|. Waits are automatically preempted via
+/// |fml::TaskRunner::WaitWithPreemption| whenever the platform thread enters a
+/// blocking synchronization wait (with a bounded liveness timeout as a safety
+/// valve against non-fml waits).
+///
+/// Deferred stage closures capture the gate weakly so |pending_stages_| never
+/// forms a reference cycle with |HcppTraversalGate|.
+///
+/// Note: Android HCPP never merges the raster and platform threads. If
+/// |WaitForPreviousFrame| were ever called on the platform thread while the
+/// in-flight limit is reached, |WaitWithPreemption| returns |kPreempted|
+/// immediately rather than deadlocking.
+class HcppTraversalGate
+    : public std::enable_shared_from_this<HcppTraversalGate> {
+ public:
+  /// Result of waiting for the previous frame's Choreographer traversal.
+  enum class WaitResult {
+    /// No previous frame was staged, or the previous frame's traversal
+    /// completed normally.
+    kCompleted,
+    /// The wait was preempted by a blocking wait on the platform thread (or
+    /// exceeded the liveness safety-valve timeout). The caller should drop the
+    /// current frame and schedule a follow-up frame.
+    kPreempted,
+    /// |Reset()| was invoked during the wait (surface destruction or embedder
+    /// teardown). The caller should drop the current frame without scheduling a
+    /// follow-up frame.
+    kReset,
+  };
+
+  /// Upper bound on a single traversal wait so an uninstrumented
+  /// platform-thread wait (e.g. a Java monitor or third-party mutex) degrades
+  /// to a dropped frame instead of a permanent ANR, while remaining well above
+  /// legitimate slow main-thread work (GC, layout inflation, debug builds) and
+  /// well below Android's 5-second ANR threshold.
+  static constexpr fml::TimeDelta kDefaultMaxWaitTimeout =
+      fml::TimeDelta::FromMilliseconds(1500);
+
+  static constexpr uint64_t kDefaultMaxFramesInFlight = 2;
+
+  explicit HcppTraversalGate(
+      fml::RefPtr<fml::TaskRunner> platform_task_runner,
+      std::optional<fml::TimeDelta> wait_timeout = kDefaultMaxWaitTimeout,
+      uint64_t max_frames_in_flight = kDefaultMaxFramesInFlight);
+
+  ~HcppTraversalGate() = default;
+
+  /// Overrides the wait timeout for tests (e.g. |std::nullopt| to disable
+  /// wall-clock timeouts in synchronization tests).
+  void SetWaitTimeoutForTesting(std::optional<fml::TimeDelta> wait_timeout);
+
+  /// Called on the raster thread to enforce upstream backpressure. Returns
+  /// |kCompleted| immediately if fewer than |max_frames_in_flight_| submitted
+  /// frames are still awaiting Choreographer traversal completion; otherwise
+  /// blocks until a traversal completes, |Reset()| runs (|kReset|), or the wait
+  /// is preempted / times out (|kPreempted|).
+  [[nodiscard]] WaitResult WaitForPreviousFrame();
+
+  /// Called on the raster thread immediately before posting a submitted frame's
+  /// platform task. Returns the monotonic frame ID to pass to
+  /// |OnFrameEndOnPlatformThread|.
+  uint64_t MarkFrameSubmitted();
+
+  /// Called on the platform thread to stage a frame's Android View mutations
+  /// and |onEndFrame2()|. If no earlier frame is currently staged in
+  /// |ViewRootImpl|, invokes |stage_fn| immediately; otherwise queues it to run
+  /// immediately after the staged traversal finishes (before the next
+  /// |Animator::BeginFrame|).
+  void RunOrDeferPlatformStage(fml::closure stage_fn);
+
+  /// Called on the platform thread right after |onEndFrame2()| returns. If
+  /// |staged_for_traversal| is true, records |frame_id| as waiting for
+  /// |OnTraversalComplete()|; otherwise completes |frame_id| immediately and
+  /// wakes any waiting raster thread.
+  void OnFrameEndOnPlatformThread(uint64_t frame_id, bool staged_for_traversal);
+
+  /// Called on the platform thread from Choreographer's CALLBACK_ANIMATION
+  /// frame callback (just before ViewRootImpl's CALLBACK_TRAVERSAL in the same
+  /// doFrame()). Records that the staged traversal is executing in this
+  /// doFrame() without waking waiters yet, so
+  /// |VsyncWaiter::OnBeforeVsyncCallback| running immediately after doFrame()
+  /// returns can flush completion and stage the next pending frame before
+  /// |Animator::BeginFrame()|.
+  void OnTraversalCallbackFired();
+
+  /// Called on the platform thread from an fml task (such as
+  /// |VsyncWaiter::OnBeforeVsyncCallback| when platform and UI threads are
+  /// merged) before |Animator::BeginFrame()|. Must only be called from an fml
+  /// task and never from inside a Java Choreographer callback, because its
+  /// correctness depends on running after |doFrame()|'s CALLBACK_TRAVERSAL has
+  /// completed. If |OnTraversalCallbackFired()| already ran for the staged
+  /// frame, completes it immediately, wakes any waiting raster thread, and
+  /// stages the next pending frame before Dart build work starts. No-op if not
+  /// called on |platform_task_runner_|.
+  void FlushCompletedTraversalIfFired();
+
+  /// Called on the platform thread when the staged Choreographer traversal
+  /// completes (or when staged transactions are dropped on detach). Completes
+  /// any staged frame, wakes any waiting raster thread, and drains the next
+  /// pending platform stage if one is queued.
+  void OnTraversalComplete();
+
+  /// Unblocks any waiting raster thread (with |WaitResult::kReset|) and
+  /// advances |completed_frame_id_| to |submitted_frame_id_| during teardown
+  /// or surface destruction. |staged_frame_id_| is intentionally left
+  /// untouched: it is always <= |submitted_frame_id_|, so any stale
+  /// |OnTraversalComplete()| afterwards is a no-op.
+  void Reset();
+
+ private:
+  void DrainPendingStagesOnPlatformThread();
+
+  const fml::RefPtr<fml::TaskRunner> platform_task_runner_;
+  const uint64_t max_frames_in_flight_;
+
+  // Leaf mutex guarding the counters, pending stage queue, and timeout below.
+  // To preserve strict lock ordering (TaskRunnerWaitPreemptor::mutex_ ->
+  // gate_mutex_), never call NotifyWaiters(), WaitWithPreemption(), or invoke a
+  // stage closure while holding gate_mutex_.
+  mutable std::mutex gate_mutex_;
+  std::optional<fml::TimeDelta> wait_timeout_;
+  uint64_t submitted_frame_id_ = 0;
+  uint64_t staged_frame_id_ = 0;
+  uint64_t completed_frame_id_ = 0;
+  uint64_t reset_generation_ = 0;
+  bool traversal_callback_fired_ = false;
+  bool draining_pending_stages_ = false;
+  std::deque<fml::closure> pending_stages_;
+
+  FML_DISALLOW_COPY_AND_ASSIGN(HcppTraversalGate);
+};
 
 //------------------------------------------------------------------------------
 /// Allows to embed Android views into a Flutter application.
@@ -40,9 +198,15 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
       std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
       std::shared_ptr<AndroidSurfaceFactory> surface_factory,
       const TaskRunners& task_runners,
-      fml::closure on_schedule_frame = nullptr);
+      fml::closure on_schedule_frame = nullptr,
+      std::shared_ptr<HcppTraversalGate> traversal_gate = nullptr);
 
   ~AndroidExternalViewEmbedder2() override;
+
+  // Visible for testing.
+  const std::shared_ptr<HcppTraversalGate>& GetTraversalGate() const {
+    return traversal_gate_;
+  }
 
   // |ExternalViewEmbedder|
   void PrerollCompositeEmbeddedView(
@@ -133,6 +297,13 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   };
 
   const std::shared_ptr<FrameState> state_;
+  const std::shared_ptr<HcppTraversalGate> traversal_gate_;
+
+  // Raster-thread only: true only when |SubmitFlutterView| actually submitted
+  // a frame during this draw cycle, so |EndFrame| does not wait on dropped or
+  // skipped frames (e.g. display-off acquire failures or SubmitFlutterView
+  // timeouts/preemptions).
+  bool submitted_this_frame_ = false;
 
   // The size of the root canvas.
   DlISize frame_size_;
@@ -165,6 +336,10 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
 
   // Whether the layer tree in the current frame has platform layers.
   bool FrameHasPlatformLayers();
+
+  // Posts |state_->on_schedule_frame| to the platform task runner if the
+  // embedder is still alive and in |generation|.
+  void ScheduleFollowUpFrameIfValid(uint64_t generation);
 };
 
 }  // namespace flutter

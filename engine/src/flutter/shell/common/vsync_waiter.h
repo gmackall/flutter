@@ -57,6 +57,10 @@ class VsyncWaiter : public std::enable_shared_from_this<VsyncWaiter> {
   void FireCallback(fml::TimePoint frame_start_time,
                     fml::TimePoint frame_target_time);
 
+  // Optional hook invoked on the UI task runner immediately before dispatching
+  // the vsync callback (Animator::BeginFrame).
+  virtual void OnBeforeVsyncCallback() {}
+
  private:
   void PauseDartEventLoopTasks();
   static void ResumeDartEventLoopTasks(fml::TaskQueueId ui_task_queue_id);

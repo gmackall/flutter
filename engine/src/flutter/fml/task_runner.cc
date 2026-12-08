@@ -7,6 +7,8 @@
 #include "flutter/fml/task_runner.h"
 #include "flutter/fml/memory/task_runner_checker.h"
 
+#include <algorithm>
+#include <chrono>
 #include <utility>
 
 #include "flutter/fml/logging.h"
@@ -41,6 +43,18 @@ class ScopedCancelablePreemptibleTaskDebugCheck {
  private:
   const bool active_;
 };
+
+// Returns the calling thread's wait preemptor if distinct from
+// |target_preemptor|, or nullptr otherwise (preventing nested preemptor locks).
+TaskRunnerWaitPreemptor* GetCallerWaitPreemptor(
+    const TaskRunnerWaitPreemptor* target_preemptor) {
+  TaskRunnerWaitPreemptor* caller_preemptor =
+      TaskRunnerWaitPreemptor::GetCurrentThreadPreemptor();
+  if (caller_preemptor == target_preemptor) {
+    return nullptr;
+  }
+  return caller_preemptor;
+}
 
 // Single-writer-per-transition state machine for
 // RunNowOrPostTaskAndWaitWithPreemption:
@@ -81,6 +95,17 @@ void TaskRunnerWaitPreemptor::EndPreemption() {
   std::lock_guard lock(mutex_);
   FML_DCHECK(preempt_count_ > 0);
   --preempt_count_;
+}
+
+void TaskRunnerWaitPreemptor::NotifyWaiters() {
+  bool should_notify = false;
+  {
+    std::lock_guard lock(mutex_);
+    should_notify = (waiting_count_ > 0);
+  }
+  if (should_notify) {
+    cv_.notify_all();
+  }
 }
 
 TaskRunnerWaitPreemptor* TaskRunnerWaitPreemptor::GetCurrentThreadPreemptor() {
@@ -200,12 +225,8 @@ PreemptibleWaitResult TaskRunner::RunNowOrPostTaskAndWaitWithPreemption(
   // Mark the calling thread's own preemptor (if distinct from the target) as
   // preempted while waiting on target_preemptor, without ever nesting two
   // TaskRunnerWaitPreemptor mutexes.
-  TaskRunnerWaitPreemptor* caller_preemptor =
-      TaskRunnerWaitPreemptor::GetCurrentThreadPreemptor();
-  if (caller_preemptor == target_preemptor.get()) {
-    caller_preemptor = nullptr;
-  }
-  ScopedTaskRunnerWaitPreemption caller_preempt_guard(caller_preemptor);
+  ScopedTaskRunnerWaitPreemption caller_preempt_guard(
+      GetCallerWaitPreemptor(target_preemptor.get()));
 
   std::unique_lock lock(target_preemptor->mutex_);
   ++target_preemptor->waiting_count_;
@@ -235,6 +256,74 @@ PreemptibleWaitResult TaskRunner::RunNowOrPostTaskAndWaitWithPreemption(
   lock.unlock();
   cancelled = nullptr;
   return PreemptibleWaitResult::kPreempted;
+}
+
+PreemptibleWaitResult TaskRunner::WaitWithPreemption(
+    const fml::RefPtr<fml::TaskRunner>& target_task_runner,
+    const std::function<bool()>& predicate,
+    std::optional<fml::TimeDelta> timeout) {
+  FML_DCHECK(target_task_runner);
+  FML_DCHECK(target_task_runner->loop_)
+      << "WaitWithPreemption requires a TaskRunner backed by a MessageLoopImpl "
+         "so blocking waits on the target thread share the same preemptor.";
+  FML_DCHECK(predicate);
+  if (predicate()) {
+    return PreemptibleWaitResult::kCompleted;
+  }
+  if (target_task_runner->RunsTasksOnCurrentThread()) {
+    return PreemptibleWaitResult::kPreempted;
+  }
+
+  const auto& target_preemptor = target_task_runner->wait_preemptor_;
+
+  // Mark the calling thread's own preemptor (if distinct from the target) as
+  // preempted while waiting on target_preemptor, without ever nesting two
+  // TaskRunnerWaitPreemptor mutexes.
+  ScopedTaskRunnerWaitPreemption caller_preempt_guard(
+      GetCallerWaitPreemptor(target_preemptor.get()));
+
+  std::unique_lock lock(target_preemptor->mutex_);
+  ++target_preemptor->waiting_count_;
+  auto wait_predicate = [&]() {
+    return predicate() || target_preemptor->IsPreemptedLocked();
+  };
+  bool timed_out = false;
+  if (timeout.has_value() && *timeout != fml::TimeDelta::Max()) {
+    const int64_t timeout_ns = timeout->ToNanoseconds();
+    if (timeout_ns <= 0) {
+      timed_out = !wait_predicate();
+    } else {
+      const auto now = std::chrono::steady_clock::now();
+      const auto remaining = std::chrono::steady_clock::time_point::max() - now;
+      const auto max_finite_ns = std::chrono::duration_cast<
+          std::chrono::nanoseconds>(
+          std::min<std::chrono::steady_clock::duration>(
+              remaining,
+              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                  std::chrono::hours(24 * 365))));
+      if (timeout_ns >= max_finite_ns.count()) {
+        // Treat timeouts >= 1 year (or exceeding steady_clock range) as
+        // unbounded to avoid signed time_point overflow.
+        target_preemptor->cv_.wait(lock, wait_predicate);
+      } else {
+        const auto deadline = now + std::chrono::nanoseconds(timeout_ns);
+        timed_out =
+            !target_preemptor->cv_.wait_until(lock, deadline, wait_predicate);
+      }
+    }
+  } else {
+    target_preemptor->cv_.wait(lock, wait_predicate);
+  }
+  --target_preemptor->waiting_count_;
+
+  if (predicate()) {
+    return PreemptibleWaitResult::kCompleted;
+  }
+  if (target_preemptor->IsPreemptedLocked()) {
+    return PreemptibleWaitResult::kPreempted;
+  }
+  return timed_out ? PreemptibleWaitResult::kTimedOut
+                   : PreemptibleWaitResult::kPreempted;
 }
 
 }  // namespace fml

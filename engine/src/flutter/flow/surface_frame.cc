@@ -51,7 +51,7 @@ SurfaceFrame::SurfaceFrame(sk_sp<SkSurface> surface,
 
 bool SurfaceFrame::Encode() {
   TRACE_EVENT0("flutter", "SurfaceFrame::Encode");
-  if (encoded_) {
+  if (encoded_ || discarded_) {
     return false;
   }
 
@@ -62,6 +62,10 @@ bool SurfaceFrame::Encode() {
 
 bool SurfaceFrame::Submit() {
   TRACE_EVENT0("flutter", "SurfaceFrame::Submit");
+  if (discarded_) {
+    return false;
+  }
+
   if (!encoded_ && !Encode()) {
     return false;
   }
@@ -73,6 +77,16 @@ bool SurfaceFrame::Submit() {
   submitted_ = PerformSubmit();
 
   return submitted_;
+}
+
+void SurfaceFrame::Discard() {
+  if (submitted_ || discarded_) {
+    return;
+  }
+  discarded_ = true;
+  if (discard_callback_) {
+    discard_callback_(*this);
+  }
 }
 
 bool SurfaceFrame::IsSubmitted() const {

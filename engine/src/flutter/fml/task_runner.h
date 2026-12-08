@@ -6,8 +6,10 @@
 #define FLUTTER_FML_TASK_RUNNER_H_
 
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "flutter/fml/closure.h"
 #include "flutter/fml/logging.h"
@@ -15,6 +17,7 @@
 #include "flutter/fml/memory/ref_counted.h"
 #include "flutter/fml/memory/ref_ptr.h"
 #include "flutter/fml/message_loop_task_queues.h"
+#include "flutter/fml/time/time_delta.h"
 #include "flutter/fml/time/time_point.h"
 
 namespace fml {
@@ -24,11 +27,15 @@ class TaskRunner;
 
 /// Result of a preemptible synchronous task wait on a target \p TaskRunner.
 enum class PreemptibleWaitResult {
-  /// The task ran to completion on the target task runner.
+  /// The task ran to completion on the target task runner, or the predicate
+  /// became true.
   kCompleted,
   /// The wait was preempted because the target task runner's thread was in (or
   /// entered) a blocking synchronization wait.
   kPreempted,
+  /// The optional timeout expired before the predicate became true or the
+  /// target thread entered preemption.
+  kTimedOut,
 };
 
 /// Behavior when a synchronous wait on a target \p TaskRunner is preempted.
@@ -67,6 +74,11 @@ class TaskRunnerWaitPreemptor {
   void BeginPreemption();
 
   void EndPreemption();
+
+  /// Wakes any thread currently blocked in |TaskRunner::WaitWithPreemption| on
+  /// this preemptor. Callers MUST publish the state change observed by the
+  /// waiter's predicate before calling |NotifyWaiters|.
+  void NotifyWaiters();
 
   bool IsPreempted() const {
     std::lock_guard lock(mutex_);
@@ -173,6 +185,28 @@ class TaskRunner : public fml::RefCountedThreadSafe<TaskRunner>,
       const fml::closure& task,
       PreemptionAction action = PreemptionAction::kCancelTask);
 
+  /// Waits until |predicate()| returns true, UNLESS |target_task_runner|'s
+  /// thread is currently in (or enters) a blocking synchronization wait (in
+  /// which case returns |PreemptibleWaitResult::kPreempted|), or |timeout|
+  /// expires first (in which case returns |PreemptibleWaitResult::kTimedOut|).
+  ///
+  /// If |predicate()| is already true, returns |kCompleted| immediately without
+  /// acquiring the preemptor mutex or waiting. If called on
+  /// |target_task_runner|'s own thread while |predicate()| is false, returns
+  /// |kPreempted| immediately rather than deadlocking.
+  ///
+  /// Threads signaling the waited-on condition MUST call
+  /// `target_task_runner->GetWaitPreemptor()->NotifyWaiters()` after publishing
+  /// the state observed by |predicate|.
+  ///
+  /// CONTRACT: |predicate| is invoked while holding |target_task_runner|'s
+  /// preemptor mutex; it MUST be fast, non-blocking, and MUST NOT acquire locks
+  /// that can wrap |NotifyWaiters| or |BeginPreemption|.
+  [[nodiscard]] static PreemptibleWaitResult WaitWithPreemption(
+      const fml::RefPtr<fml::TaskRunner>& target_task_runner,
+      const std::function<bool()>& predicate,
+      std::optional<fml::TimeDelta> timeout = std::nullopt);
+
   const std::shared_ptr<TaskRunnerWaitPreemptor>& GetWaitPreemptor() const {
     return wait_preemptor_;
   }
@@ -192,7 +226,8 @@ class TaskRunner : public fml::RefCountedThreadSafe<TaskRunner>,
 /// RAII scope guard that marks the current thread's (or a specified)
 /// |TaskRunnerWaitPreemptor| as currently in a blocking synchronization wait,
 /// preempting any synchronous wait targeting that task runner via
-/// |TaskRunner::RunNowOrPostTaskAndWaitWithPreemption|.
+/// |TaskRunner::RunNowOrPostTaskAndWaitWithPreemption| or
+/// |TaskRunner::WaitWithPreemption|.
 class ScopedTaskRunnerWaitPreemption {
  public:
   ScopedTaskRunnerWaitPreemption()

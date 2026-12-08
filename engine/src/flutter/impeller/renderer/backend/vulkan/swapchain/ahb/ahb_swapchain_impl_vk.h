@@ -39,6 +39,7 @@ static constexpr const uint64_t kMaxOutstandingPresents = 10u;
 struct AHBFrameSynchronizerVK {
   vk::UniqueFence acquire;
   bool acquire_fence_pending = false;
+  uint64_t acquire_generation = 0;
   vk::UniqueSemaphore render_ready = {};
   std::shared_ptr<ExternalSemaphoreVK> present_ready;
   std::shared_ptr<CommandBuffer> final_cmd_buffer;
@@ -157,6 +158,8 @@ class AHBSwapchainImplVK final
       bool enable_msaa);
 
   bool Present(const std::shared_ptr<AHBTextureSourceVK>& texture);
+
+  void OnFrameDiscarded(size_t frame_index, uint64_t generation);
 
   void WaitIdle() const;
 

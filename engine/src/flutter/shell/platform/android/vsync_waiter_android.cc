@@ -20,10 +20,18 @@ static fml::jni::ScopedJavaGlobalRef<jclass>* g_vsync_waiter_class = nullptr;
 static jmethodID g_async_wait_for_vsync_method_ = nullptr;
 static std::atomic_uint g_refresh_rate_ = 60;
 
-VsyncWaiterAndroid::VsyncWaiterAndroid(const flutter::TaskRunners& task_runners)
-    : VsyncWaiter(task_runners) {}
+VsyncWaiterAndroid::VsyncWaiterAndroid(const flutter::TaskRunners& task_runners,
+                                       fml::closure on_platform_vsync_flush)
+    : VsyncWaiter(task_runners),
+      on_platform_vsync_flush_(std::move(on_platform_vsync_flush)) {}
 
 VsyncWaiterAndroid::~VsyncWaiterAndroid() = default;
+
+void VsyncWaiterAndroid::OnBeforeVsyncCallback() {
+  if (on_platform_vsync_flush_) {
+    on_platform_vsync_flush_();
+  }
+}
 
 // |VsyncWaiter|
 void VsyncWaiterAndroid::AwaitVSync() {

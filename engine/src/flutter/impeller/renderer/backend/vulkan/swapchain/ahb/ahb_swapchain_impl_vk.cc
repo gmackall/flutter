@@ -179,22 +179,44 @@ std::unique_ptr<Surface> AHBSwapchainImplVK::AcquireNextDrawable() {
     return nullptr;
   }
 
+  const size_t acquired_frame_index = frame_index_;
+  const uint64_t acquire_generation =
+      ++frame_data_[acquired_frame_index]->acquire_generation;
+
 #if IMPELLER_DEBUG
   if (context) {
     ContextVK::Cast(*context).GetGPUTracer()->MarkFrameStart();
   }
 #endif  // IMPELLER_DEBUG
 
+  auto discard_fn = [weak = weak_from_this(), acquired_frame_index,
+                     acquire_generation]() {
+    auto thiz = weak.lock();
+    if (!thiz) {
+      return;
+    }
+    thiz->OnFrameDiscarded(acquired_frame_index, acquire_generation);
+  };
+  auto unsubmitted_cleanup =
+      std::make_shared<fml::ScopedCleanupClosure>(discard_fn);
+
+  // If this drawable is discarded without Present(), |pool_entry.texture| is
+  // intentionally dropped rather than pushed back into |pool_|:
+  // ImportRenderReady() already transferred its release fence FD into Vulkan,
+  // so recycling the texture without that fence could race with SurfaceFlinger.
   auto surface = SurfaceVK::WrapSwapchainImage(
       transients_, pool_entry.texture,
-      [weak = weak_from_this(), texture = pool_entry.texture]() {
+      [weak = weak_from_this(), texture = pool_entry.texture,
+       unsubmitted_cleanup = std::move(unsubmitted_cleanup)]() {
+        unsubmitted_cleanup->Release();
         auto thiz = weak.lock();
         if (!thiz) {
           VALIDATION_LOG << "Swapchain died before image could be presented.";
           return false;
         }
         return thiz->Present(texture);
-      });
+      },
+      std::move(discard_fn));
 
   if (!surface) {
     return nullptr;
@@ -203,8 +225,29 @@ std::unique_ptr<Surface> AHBSwapchainImplVK::AcquireNextDrawable() {
   return surface;
 }
 
+void AHBSwapchainImplVK::OnFrameDiscarded(size_t frame_index,
+                                          uint64_t generation) {
+  // Runs on the raster thread (same thread as AcquireNextDrawable/Present).
+  // Bumping acquire_generation makes repeated calls (e.g. explicit Discard()
+  // followed by destructor cleanup) idempotent.
+  if (frame_index < frame_data_.size() &&
+      frame_data_[frame_index]->acquire_generation == generation) {
+    ++frame_data_[frame_index]->acquire_generation;
+    frame_data_[frame_index]->final_cmd_buffer.reset();
+    frame_data_[frame_index]->render_ready.reset();
+#if IMPELLER_DEBUG
+    if (frame_index == frame_index_) {
+      if (auto context = transients_->GetContext().lock()) {
+        ContextVK::Cast(*context).GetGPUTracer()->MarkFrameEnd();
+      }
+    }
+#endif  // IMPELLER_DEBUG
+  }
+}
+
 bool AHBSwapchainImplVK::Present(
     const std::shared_ptr<AHBTextureSourceVK>& texture) {
+  ++frame_data_[frame_index_]->acquire_generation;
   fml::ScopedCleanupClosure mark_frame_end([&transients = transients_]() {
     auto context = transients->GetContext().lock();
     if (context) {

@@ -17,6 +17,7 @@ namespace impeller {
 class SurfaceVK final : public Surface {
  public:
   using SwapCallback = std::function<bool(void)>;
+  using DiscardCallback = std::function<void(void)>;
 
   /// @brief Wrap the swapchain image in a Surface, which provides the
   ///        additional configuration required for usage as on onscreen render
@@ -26,18 +27,25 @@ class SurfaceVK final : public Surface {
   static std::unique_ptr<SurfaceVK> WrapSwapchainImage(
       const std::shared_ptr<SwapchainTransientsVK>& transients,
       const std::shared_ptr<TextureSourceVK>& swapchain_image,
-      SwapCallback swap_callback);
+      SwapCallback swap_callback,
+      DiscardCallback discard_callback = nullptr);
 
   // |Surface|
   ~SurfaceVK() override;
 
  private:
   SwapCallback swap_callback_;
+  DiscardCallback discard_callback_;
 
-  SurfaceVK(const RenderTarget& target, SwapCallback swap_callback);
+  SurfaceVK(const RenderTarget& target,
+            SwapCallback swap_callback,
+            DiscardCallback discard_callback);
 
   // |Surface|
   bool Present() const override;
+
+  // |Surface|
+  void Discard() const override;
 
   SurfaceVK(const SurfaceVK&) = delete;
 

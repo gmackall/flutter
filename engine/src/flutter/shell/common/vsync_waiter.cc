@@ -81,22 +81,25 @@ void VsyncWaiter::FireCallback(fml::TimePoint frame_start_time,
 
     fml::TaskQueueId ui_task_queue_id =
         task_runners_.GetUITaskRunner()->GetTaskQueueId();
-    task_runners_.GetUITaskRunner()->PostTask([ui_task_queue_id, callback,
-                                               flow_identifier,
-                                               frame_start_time,
-                                               frame_target_time]() {
-      FML_TRACE_EVENT_WITH_FLOW_IDS(
-          "flutter", kVsyncTraceName, /*flow_id_count=*/1,
-          /*flow_ids=*/&flow_identifier, "StartTime", frame_start_time,
-          "TargetTime", frame_target_time);
-      std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder =
-          std::make_unique<FrameTimingsRecorder>();
-      frame_timings_recorder->RecordVsync(frame_start_time, frame_target_time);
-      callback(std::move(frame_timings_recorder));
-      TRACE_FLOW_END("flutter", kVsyncFlowName, flow_identifier);
+    task_runners_.GetUITaskRunner()->PostTask(
+        [weak_self = weak_from_this(), ui_task_queue_id, callback,
+         flow_identifier, frame_start_time, frame_target_time]() {
+          FML_TRACE_EVENT_WITH_FLOW_IDS(
+              "flutter", kVsyncTraceName, /*flow_id_count=*/1,
+              /*flow_ids=*/&flow_identifier, "StartTime", frame_start_time,
+              "TargetTime", frame_target_time);
+          if (auto self = weak_self.lock()) {
+            self->OnBeforeVsyncCallback();
+          }
+          std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder =
+              std::make_unique<FrameTimingsRecorder>();
+          frame_timings_recorder->RecordVsync(frame_start_time,
+                                              frame_target_time);
+          callback(std::move(frame_timings_recorder));
+          TRACE_FLOW_END("flutter", kVsyncFlowName, flow_identifier);
 
-      ResumeDartEventLoopTasks(ui_task_queue_id);
-    });
+          ResumeDartEventLoopTasks(ui_task_queue_id);
+        });
   }
 }
 

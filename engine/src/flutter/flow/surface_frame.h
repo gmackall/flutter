@@ -29,6 +29,7 @@ class SurfaceFrame {
   using EncodeCallback =
       std::function<bool(SurfaceFrame& surface_frame, DlCanvas* canvas)>;
   using SubmitCallback = std::function<bool(SurfaceFrame& surface_frame)>;
+  using DiscardCallback = std::function<void(SurfaceFrame& surface_frame)>;
 
   // Information about the underlying framebuffer
   struct FramebufferInfo {
@@ -111,7 +112,13 @@ class SurfaceFrame {
 
   bool Submit();
 
+  void Discard();
+
   bool IsSubmitted() const;
+
+  void set_discard_callback(DiscardCallback discard_callback) {
+    discard_callback_ = std::move(discard_callback);
+  }
 
   sk_sp<SkSurface> SkiaSurface() const;
 
@@ -137,6 +144,7 @@ class SurfaceFrame {
  private:
   bool submitted_ = false;
   bool encoded_ = false;
+  bool discarded_ = false;
 
 #if !SLIMPELLER
   DlSkCanvasAdapter adapter_;
@@ -148,6 +156,7 @@ class SurfaceFrame {
   SubmitInfo submit_info_;
   EncodeCallback encode_callback_;
   SubmitCallback submit_callback_;
+  DiscardCallback discard_callback_;
   std::shared_ptr<impeller::Surface> user_data_;
   std::unique_ptr<GLContextResult> context_result_;
 

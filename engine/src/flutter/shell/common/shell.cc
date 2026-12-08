@@ -415,6 +415,21 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
         auto animator = std::make_unique<Animator>(*shell, task_runners,
                                                    std::move(vsync_waiter));
 
+        // When platform and UI threads are merged, waiting on futures fulfilled
+        // by the raster/IO threads runs on the platform thread; mark preemption
+        // so any raster->platform wait (e.g. HcppTraversalGate on a sibling
+        // engine sharing the raster thread during Shell::Spawn) yields instead
+        // of deadlocking.
+        fml::WeakPtr<ShellIOManager> weak_io_manager;
+        fml::RefPtr<SkiaUnrefQueue> unref_queue;
+        fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate;
+        {
+          fml::ScopedTaskRunnerWaitPreemption preempt_guard;
+          weak_io_manager = weak_io_manager_future.get();
+          unref_queue = unref_queue_future.get();
+          snapshot_delegate = snapshot_delegate_future.get();
+        }
+
         engine_promise.set_value(
             on_create_engine(*shell,                               //
                              *shell->GetDartVM(),                  //
@@ -423,17 +438,27 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
                              platform_data,                        //
                              shell->GetSettings(),                 //
                              std::move(animator),                  //
-                             weak_io_manager_future.get(),         //
-                             unref_queue_future.get(),             //
-                             snapshot_delegate_future.get(),       //
+                             std::move(weak_io_manager),           //
+                             std::move(unref_queue),               //
+                             std::move(snapshot_delegate),         //
                              shell->is_gpu_disabled_sync_switch_,  //
                              runtime_stage_future));
       }));
 
+  std::unique_ptr<Engine> engine;
+  std::unique_ptr<Rasterizer> rasterizer;
+  std::shared_ptr<ShellIOManager> io_manager;
+  {
+    fml::ScopedTaskRunnerWaitPreemption preempt_guard;
+    engine = engine_future.get();
+    rasterizer = rasterizer_future.get();
+    io_manager = io_manager_future.get();
+  }
+
   if (!shell->Setup(std::move(platform_view),  //
-                    engine_future.get(),       //
-                    rasterizer_future.get(),   //
-                    io_manager_future.get())   //
+                    std::move(engine),         //
+                    std::move(rasterizer),     //
+                    std::move(io_manager))     //
   ) {
     return nullptr;
   }

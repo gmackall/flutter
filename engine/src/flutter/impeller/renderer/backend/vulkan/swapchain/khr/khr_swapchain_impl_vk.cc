@@ -24,6 +24,7 @@ static constexpr size_t kMaxFramesInFlight = 2u;
 struct KHRFrameSynchronizerVK {
   vk::UniqueFence acquire;
   bool acquire_fence_pending = false;
+  uint64_t acquire_generation = 0;
   vk::UniqueSemaphore render_ready;
   std::shared_ptr<CommandBuffer> final_cmd_buffer;
   bool is_valid = false;
@@ -349,6 +350,10 @@ std::shared_ptr<Context> KHRSwapchainImplVK::GetContext() const {
 }
 
 KHRSwapchainImplVK::AcquireResult KHRSwapchainImplVK::AcquireNextDrawable() {
+  if (out_of_date_) {
+    return AcquireResult{/*out_of_date=*/true};
+  }
+
   auto context_strong = context_.lock();
   if (!context_strong) {
     return KHRSwapchainImplVK::AcquireResult{};
@@ -407,6 +412,9 @@ KHRSwapchainImplVK::AcquireResult KHRSwapchainImplVK::AcquireNextDrawable() {
     return KHRSwapchainImplVK::AcquireResult{};
   }
 
+  const size_t acquired_frame_index = current_frame_;
+  const uint64_t acquire_generation = ++sync->acquire_generation;
+
   /// Record all subsequent cmd buffers as part of the current frame.
   context.GetGPUTracer()->MarkFrameStart();
 
@@ -421,8 +429,49 @@ KHRSwapchainImplVK::AcquireResult KHRSwapchainImplVK::AcquireNextDrawable() {
           return false;
         }
         return swapchain->Present(image, image_index);
-      }  // swap callback
+      },  // swap callback
+      [weak_swapchain = weak_from_this(), acquired_frame_index,
+       acquire_generation]() {
+        if (auto swapchain = weak_swapchain.lock()) {
+          swapchain->OnFrameDiscarded(acquired_frame_index, acquire_generation);
+        }
+      }  // discard callback
       )};
+}
+
+void KHRSwapchainImplVK::OnFrameDiscarded(size_t frame_index,
+                                          uint64_t generation) {
+  if (frame_index < synchronizers_.size() &&
+      synchronizers_[frame_index]->acquire_generation == generation) {
+    const auto& sync = synchronizers_[frame_index];
+    ++sync->acquire_generation;
+    sync->final_cmd_buffer.reset();
+    sync->has_onscreen = false;
+    // Without VK_EXT_swapchain_maintenance1, an acquired VkSwapchainKHR image
+    // cannot be returned without presenting; mark out_of_date_ so the next
+    // acquire cleanly recreates the swapchain and its synchronizers. Note that
+    // in the rare KHR-fallback HCPP configuration, each discarded frame pays
+    // the cost of a full swapchain recreation.
+    out_of_date_ = true;
+    if (auto context_strong = context_.lock()) {
+      const auto& context = ContextVK::Cast(*context_strong);
+      // Consume the pending acquire signal on render_ready so the semaphore is
+      // not destroyed while signaled during swapchain recreation.
+      vk::SubmitInfo submit_info;
+      vk::PipelineStageFlags wait_stage =
+          vk::PipelineStageFlagBits::eColorAttachmentOutput;
+      submit_info.setWaitDstStageMask(wait_stage);
+      submit_info.setWaitSemaphores(*sync->render_ready);
+      auto result =
+          context.GetGraphicsQueue()->Submit(submit_info, *sync->acquire);
+      if (result == vk::Result::eSuccess) {
+        sync->acquire_fence_pending = true;
+      }
+      if (frame_index == current_frame_) {
+        context.GetGPUTracer()->MarkFrameEnd();
+      }
+    }
+  }
 }
 
 void KHRSwapchainImplVK::AddFinalCommandBuffer(
@@ -442,6 +491,7 @@ bool KHRSwapchainImplVK::Present(
 
   const auto& context = ContextVK::Cast(*context_strong);
   const auto& sync = synchronizers_[current_frame_];
+  ++sync->acquire_generation;
   fml::ScopedCleanupClosure mark_frame_end(
       [&context]() { context.GetGPUTracer()->MarkFrameEnd(); });
 

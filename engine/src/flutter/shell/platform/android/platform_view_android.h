@@ -26,6 +26,8 @@
 
 namespace flutter {
 
+class HcppTraversalGate;
+
 class AndroidSurfaceFactoryImpl : public AndroidSurfaceFactory {
  public:
   AndroidSurfaceFactoryImpl(const std::shared_ptr<AndroidContext>& context,
@@ -79,6 +81,20 @@ class PlatformViewAndroid final : public PlatformView {
 
   // |PlatformView|
   void NotifyDestroyed() override;
+
+  // Records on the platform thread that Choreographer's frame callback for the
+  // staged HCPP traversal has run inside the current doFrame() pass.
+  void OnHcppTraversalCallbackFired();
+
+  // Notifies the HCPP traversal gate on the platform thread that the staged
+  // Choreographer traversal has completed (or been dropped on detach).
+  void OnHcppTraversalComplete();
+
+  // Visible for testing.
+  const std::shared_ptr<HcppTraversalGate>& GetHcppTraversalGateForTesting()
+      const {
+    return hcpp_traversal_gate_;
+  }
 
   void DispatchPlatformMessage(JNIEnv* env,
                                std::string name,
@@ -150,6 +166,7 @@ class PlatformViewAndroid final : public PlatformView {
   // outlive this object.
   const std::shared_ptr<std::atomic<uint64_t>> surface_generation_ =
       std::make_shared<std::atomic<uint64_t>>(0);
+  const std::shared_ptr<HcppTraversalGate> hcpp_traversal_gate_;
   bool android_meets_hcpp_criteria_ = false;
 
   // |PlatformView|

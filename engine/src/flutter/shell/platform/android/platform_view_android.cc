@@ -165,7 +165,9 @@ PlatformViewAndroid::PlatformViewAndroid(
       jni_facade_(jni_facade),
       android_context_(android_context),
       platform_view_android_delegate_(jni_facade),
-      platform_message_handler_(new PlatformMessageHandlerAndroid(jni_facade)) {
+      platform_message_handler_(new PlatformMessageHandlerAndroid(jni_facade)),
+      hcpp_traversal_gate_(std::make_shared<HcppTraversalGate>(
+          task_runners.GetPlatformTaskRunner())) {
   if (android_context_) {
     FML_CHECK(android_context_->IsValid())
         << "Could not create surface from invalid Android context.";
@@ -191,6 +193,7 @@ PlatformViewAndroid::~PlatformViewAndroid() {
   // Turn any resize task still waiting in the raster queue into a no-op. See
   // `NotifyChanged`.
   ++*surface_generation_;
+  hcpp_traversal_gate_->Reset();
 }
 
 void PlatformViewAndroid::NotifyCreated(
@@ -243,7 +246,14 @@ void PlatformViewAndroid::NotifySurfaceWindowChanged(
 
 void PlatformViewAndroid::NotifyDestroyed() {
   ++*surface_generation_;
+  // Do NOT reset |hcpp_traversal_gate_| before PlatformView::NotifyDestroyed():
+  // Shell::OnPlatformViewDestroyed() blocks on a latch targeting the raster
+  // thread, which automatically preempts any in-flight traversal wait so that
+  // frame is dropped instead of submitting into the surface being destroyed,
+  // and then TeardownExternalViewEmbedder() bumps surface_generation and resets
+  // the gate. Reset afterwards defensively in case no embedder was initialized.
   PlatformView::NotifyDestroyed();
+  hcpp_traversal_gate_->Reset();
 
   if (android_surface_) {
     fml::AutoResetWaitableEvent latch;
@@ -255,6 +265,14 @@ void PlatformViewAndroid::NotifyDestroyed() {
         });
     latch.Wait();
   }
+}
+
+void PlatformViewAndroid::OnHcppTraversalCallbackFired() {
+  hcpp_traversal_gate_->OnTraversalCallbackFired();
+}
+
+void PlatformViewAndroid::OnHcppTraversalComplete() {
+  hcpp_traversal_gate_->OnTraversalComplete();
 }
 
 void PlatformViewAndroid::NotifyChanged(const DlISize& size) {
@@ -452,7 +470,10 @@ void PlatformViewAndroid::RegisterImageTexture(
 
 // |PlatformView|
 std::unique_ptr<VsyncWaiter> PlatformViewAndroid::CreateVSyncWaiter() {
-  return std::make_unique<VsyncWaiterAndroid>(task_runners_);
+  return std::make_unique<VsyncWaiterAndroid>(
+      task_runners_, [gate = hcpp_traversal_gate_]() {
+        gate->FlushCompletedTraversalIfFired();
+      });
 }
 
 // |PlatformView|
@@ -469,11 +490,13 @@ std::shared_ptr<ExternalViewEmbedder>
 PlatformViewAndroid::CreateExternalViewEmbedder() {
   return std::make_shared<AndroidExternalViewEmbedderWrapper>(
       android_meets_hcpp_criteria_, *android_context_, jni_facade_,
-      surface_factory_, task_runners_, [weak_platform_view = GetWeakPtr()]() {
+      surface_factory_, task_runners_,
+      [weak_platform_view = GetWeakPtr()]() {
         if (weak_platform_view) {
           weak_platform_view->ScheduleFrame();
         }
-      });
+      },
+      hcpp_traversal_gate_);
 }
 
 // |PlatformView|

@@ -9,6 +9,7 @@
 
 #include <memory>
 
+#include "flutter/fml/closure.h"
 #include "flutter/fml/macros.h"
 #include "flutter/shell/common/vsync_waiter.h"
 
@@ -20,9 +21,13 @@ class VsyncWaiterAndroid final : public VsyncWaiter {
  public:
   static bool Register(JNIEnv* env);
 
-  explicit VsyncWaiterAndroid(const flutter::TaskRunners& task_runners);
+  explicit VsyncWaiterAndroid(const flutter::TaskRunners& task_runners,
+                              fml::closure on_platform_vsync_flush = nullptr);
 
   ~VsyncWaiterAndroid() override;
+
+  // |VsyncWaiter|
+  void OnBeforeVsyncCallback() override;
 
  private:
   // |VsyncWaiter|
@@ -43,6 +48,8 @@ class VsyncWaiterAndroid final : public VsyncWaiter {
   static void OnUpdateRefreshRate(JNIEnv* env,
                                   jclass jcaller,
                                   jfloat refresh_rate);
+
+  const fml::closure on_platform_vsync_flush_;
 
   FML_DISALLOW_COPY_AND_ASSIGN(VsyncWaiterAndroid);
 };

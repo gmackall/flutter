@@ -91,7 +91,7 @@ static jfieldID g_jni_shell_holder_field = nullptr;
     "(IIIIIIILio/flutter/embedding/engine/mutatorsstack/"                     \
     "FlutterMutatorsStack;)V")                                                \
   V(g_hide_platform_view2_method, hidePlatformView2, "(I)V")                  \
-  V(g_on_end_frame2_method, endFrame2, "()V")                                 \
+  V(g_on_end_frame2_method, endFrame2, "()Z")                                 \
   V(g_show_overlay_surface2_method, showOverlaySurface2, "()V")               \
   V(g_hide_overlay_surface2_method, hideOverlaySurface2, "()V")               \
   V(g_get_scaled_font_size_method, getScaledFontSize, "(FI)F")                \
@@ -607,6 +607,18 @@ static void ScheduleFrame(JNIEnv* env, jobject jcaller, jlong shell_holder) {
   ANDROID_SHELL_HOLDER->GetPlatformView()->ScheduleFrame();
 }
 
+static void OnHcppTraversalCallbackFired(JNIEnv* env,
+                                         jobject jcaller,
+                                         jlong shell_holder) {
+  ANDROID_SHELL_HOLDER->GetPlatformView()->OnHcppTraversalCallbackFired();
+}
+
+static void OnHcppTraversalComplete(JNIEnv* env,
+                                    jobject jcaller,
+                                    jlong shell_holder) {
+  ANDROID_SHELL_HOLDER->GetPlatformView()->OnHcppTraversalComplete();
+}
+
 static void InvokePlatformMessageResponseCallback(JNIEnv* env,
                                                   jobject jcaller,
                                                   jlong shell_holder,
@@ -956,6 +968,16 @@ bool RegisterApi(JNIEnv* env) {
           .name = "nativeIsSurfaceControlEnabled",
           .signature = "(J)Z",
           .fnPtr = reinterpret_cast<void*>(&IsSurfaceControlEnabled),
+      },
+      {
+          .name = "nativeOnHcppTraversalCallbackFired",
+          .signature = "(J)V",
+          .fnPtr = reinterpret_cast<void*>(&OnHcppTraversalCallbackFired),
+      },
+      {
+          .name = "nativeOnHcppTraversalComplete",
+          .signature = "(J)V",
+          .fnPtr = reinterpret_cast<void*>(&OnHcppTraversalComplete),
       }};
 
   if (env->RegisterNatives(g_flutter_jni_class->obj(), flutter_jni_methods,
@@ -2423,17 +2445,19 @@ void PlatformViewAndroidJNIImpl::hidePlatformView2(int32_t view_id) {
   env->CallVoidMethod(java_object.obj(), g_hide_platform_view2_method, view_id);
 }
 
-void PlatformViewAndroidJNIImpl::onEndFrame2() {
+bool PlatformViewAndroidJNIImpl::onEndFrame2() {
   JNIEnv* env = fml::jni::AttachCurrentThread();
 
   auto java_object = java_object_.get(env);
   if (java_object.is_null()) {
-    return;
+    return false;
   }
 
-  env->CallVoidMethod(java_object.obj(), g_on_end_frame2_method);
+  const jboolean staged =
+      env->CallBooleanMethod(java_object.obj(), g_on_end_frame2_method);
 
   FML_CHECK(fml::jni::CheckException(env));
+  return staged == JNI_TRUE;
 }
 
 void PlatformViewAndroidJNIImpl::showOverlaySurface2() {

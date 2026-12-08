@@ -25,6 +25,8 @@ class Surface {
 
   virtual bool Present() const;
 
+  virtual void Discard() const;
+
  private:
   RenderTarget desc_;
   ISize size_;

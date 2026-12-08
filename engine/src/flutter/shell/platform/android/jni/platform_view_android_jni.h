@@ -267,7 +267,11 @@ class PlatformViewAndroidJNI {
 
   virtual void destroyOverlaySurface2() = 0;
 
-  virtual void onEndFrame2() = 0;
+  // Ends the HCPP frame on the platform thread. Returns true if a Choreographer
+  // traversal was staged and Java will notify native via
+  // `onHcppTraversalComplete` once the traversal finishes (or on detach);
+  // returns false if no traversal was staged (e.g. view detached).
+  virtual bool onEndFrame2() = 0;
 
   virtual void onDisplayPlatformView2(int32_t view_id,
                                       int32_t x,

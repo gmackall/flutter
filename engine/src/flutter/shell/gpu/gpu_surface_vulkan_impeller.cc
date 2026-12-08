@@ -126,17 +126,23 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceVulkanImpeller::AcquireFrame(
       );
     };
 
-    return std::make_unique<SurfaceFrame>(
+    std::shared_ptr<impeller::Surface> shared_surface = std::move(surface);
+    auto surface_frame = std::make_unique<SurfaceFrame>(
         nullptr,                          // surface
         SurfaceFrame::FramebufferInfo{},  // framebuffer info
         encode_callback,                  // encode callback
-        fml::MakeCopyable([surface = std::move(surface)](const SurfaceFrame&) {
+        [surface = shared_surface](const SurfaceFrame&) {
           return surface->Present();
-        }),       // submit callback
+        },        // submit callback
         size,     // frame size
         nullptr,  // context result
         true      // display list fallback
     );
+    surface_frame->set_discard_callback(
+        [surface = std::move(shared_surface)](SurfaceFrame&) {
+          surface->Discard();
+        });
+    return surface_frame;
   } else {
     FlutterVulkanImage flutter_image = delegate_->AcquireImage(size);
     if (!flutter_image.image) {

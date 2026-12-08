@@ -1407,12 +1407,54 @@ public class FlutterJNI {
   @SuppressWarnings("unused")
   @SuppressLint("NewApi")
   @UiThread
-  public void endFrame2() {
+  public boolean endFrame2() {
     if (platformViewsController2 == null) {
       throw new RuntimeException("");
     }
     platformViewsController2.onEndFrame();
+    return platformViewsController2.isFrameStagedForTraversal();
   }
+
+  /**
+   * Records that Choreographer's frame callback for the staged HCPP traversal has run inside the
+   * current {@code doFrame()} pass, so native callbacks running immediately after {@code doFrame()}
+   * returns can unblock the raster thread without waiting behind {@code nativePollOnce()}.
+   */
+  @UiThread
+  public void onHcppTraversalCallbackFired() {
+    ensureRunningOnMainThread();
+    if (!isAttached()) {
+      return;
+    }
+    onHcppTraversalCallbackFiredInNative();
+  }
+
+  @VisibleForTesting
+  public void onHcppTraversalCallbackFiredInNative() {
+    nativeOnHcppTraversalCallbackFired(nativeShellHolderId);
+  }
+
+  private native void nativeOnHcppTraversalCallbackFired(long nativeShellHolderId);
+
+  /**
+   * Notifies the native HCPP traversal gate that the staged Choreographer traversal has finished
+   * (or been dropped on detach).
+   */
+  @UiThread
+  public void onHcppTraversalComplete() {
+    ensureRunningOnMainThread();
+    if (!isAttached()) {
+      return;
+    }
+    onHcppTraversalCompleteInNative();
+  }
+
+  @VisibleForTesting
+  public void onHcppTraversalCompleteInNative() {
+    nativeOnHcppTraversalComplete(nativeShellHolderId);
+  }
+
+  private native void nativeOnHcppTraversalComplete(long nativeShellHolderId);
 
   @SuppressWarnings("unused")
   @SuppressLint("NewApi")

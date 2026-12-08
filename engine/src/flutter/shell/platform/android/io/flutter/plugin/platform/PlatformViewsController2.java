@@ -96,18 +96,12 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   private SurfaceControl.Transaction pendingPlatformTransaction;
   private SurfaceControl.Transaction activePlatformTransaction;
 
-  private static final class QueuedFrame {
-    final ArrayList<Runnable> viewOps = new ArrayList<>();
-    @Nullable SurfaceControl.Transaction platformTransaction;
-    final ArrayList<SurfaceControl.Transaction> rasterTransactions = new ArrayList<>();
-  }
-
-  // Platform-thread only: defers a second frame that arrives before the current Choreographer
-  // traversal has drawn the already-staged frame, so at most one frame is consumed per VSync.
-  private final ArrayList<Runnable> pendingViewOps = new ArrayList<>();
-  @Nullable private QueuedFrame queuedFrame;
+  // Platform-thread only: tracks whether a frame is currently staged in
+  // ViewRootImpl.applyTransactionOnDraw waiting for the upcoming Choreographer traversal.
+  // The native HCPP traversal gate paces the raster thread upstream and defers the next frame's
+  // platform mutations until this traversal completes (signaled via onHcppTraversalCallbackFired()
+  // + VsyncWaiter flush or traversalCompleteRunnable -> onTraversalComplete()).
   private boolean frameStagedForTraversal = false;
-  private boolean choreographerCallbackFired = false;
   @Nullable private Handler mainHandler;
   private final Runnable traversalCompleteRunnable =
       () -> {
@@ -117,7 +111,9 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       };
   private final Choreographer.FrameCallback traversalFrameCallback =
       frameTimeNanos -> {
-        choreographerCallbackFired = true;
+        if (Build.VERSION.SDK_INT >= API_LEVELS.API_34 && flutterJNI != null) {
+          flutterJNI.onHcppTraversalCallbackFired();
+        }
         if (mainHandler == null) {
           mainHandler = new Handler(Looper.getMainLooper());
         }
@@ -277,6 +273,9 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       platformViewsChannel.setPlatformViewsHandler(null);
     }
     destroyOverlaySurface();
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+      clearStagedTraversalAndNotify();
+    }
     platformViewsChannel = null;
     context = null;
   }
@@ -375,6 +374,9 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
    * PlatformViewsController} detaches from JNI.
    */
   public void onDetachedFromJNI() {
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+      clearStagedTraversalAndNotify();
+    }
     disposeAllViews();
   }
 
@@ -505,7 +507,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   @VisibleForTesting
   boolean initializePlatformViewIfNeeded(int viewId) {
     final PlatformView platformView = platformViews.get(viewId);
-    if (platformView == null) {
+    if (platformView == null || flutterView == null) {
       return false;
     }
     if (platformViewParent.get(viewId) != null) {
@@ -569,27 +571,6 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
    */
   @RequiresApi(API_LEVELS.API_34)
   public void onDisplayPlatformView(
-      int viewId,
-      int x,
-      int y,
-      int width,
-      int height,
-      int viewWidth,
-      int viewHeight,
-      @NonNull FlutterMutatorsStack mutatorsStack) {
-    flushCompletedTraversalIfNeeded();
-    if (frameStagedForTraversal) {
-      pendingViewOps.add(
-          () ->
-              applyDisplayPlatformView(
-                  viewId, x, y, width, height, viewWidth, viewHeight, mutatorsStack));
-      return;
-    }
-    applyDisplayPlatformView(viewId, x, y, width, height, viewWidth, viewHeight, mutatorsStack);
-  }
-
-  @RequiresApi(API_LEVELS.API_34)
-  private void applyDisplayPlatformView(
       int viewId,
       int x,
       int y,
@@ -737,17 +718,6 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   }
 
   public void hidePlatformView(int viewId) {
-    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
-      flushCompletedTraversalIfNeeded();
-    }
-    if (frameStagedForTraversal) {
-      pendingViewOps.add(() -> applyHidePlatformView(viewId));
-      return;
-    }
-    applyHidePlatformView(viewId);
-  }
-
-  private void applyHidePlatformView(int viewId) {
     if (!initializePlatformViewIfNeeded(viewId)) {
       return;
     }
@@ -759,34 +729,6 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   @UiThread
   @RequiresApi(API_LEVELS.API_34)
   public void onEndFrame() {
-    flushCompletedTraversalIfNeeded();
-    if (frameStagedForTraversal) {
-      if (queuedFrame == null) {
-        queuedFrame = new QueuedFrame();
-      }
-      queuedFrame.viewOps.addAll(pendingViewOps);
-      pendingViewOps.clear();
-      if (activePlatformTransaction != null) {
-        if (queuedFrame.platformTransaction == null) {
-          queuedFrame.platformTransaction = activePlatformTransaction;
-        } else {
-          queuedFrame.platformTransaction =
-              queuedFrame.platformTransaction.merge(activePlatformTransaction);
-          activePlatformTransaction.close();
-        }
-        activePlatformTransaction = null;
-      }
-      queuedFrame.rasterTransactions.addAll(activeRasterTransactions);
-      activeRasterTransactions.clear();
-      return;
-    }
-
-    commitActiveFrame();
-  }
-
-  @UiThread
-  @RequiresApi(API_LEVELS.API_34)
-  private void commitActiveFrame() {
     final SurfaceControl.Transaction platformTx = activePlatformTransaction;
     activePlatformTransaction = null;
 
@@ -808,72 +750,71 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     if (rootSurfaceControl == null) {
       // Release the unapplied transaction and its owned fence FDs.
       tx.close();
+      clearStagedTraversalAndNotify();
       return;
     }
 
     flutterView.invalidate();
     rootSurfaceControl.applyTransactionOnDraw(tx);
-    // Defer the next frame until this Choreographer traversal finishes so its View mutations do
-    // not overwrite this frame's layout before draw. If the traversal skips drawing (e.g. a
-    // pre-draw listener cancels draw), the next commit merges into ViewRootImpl's still-pending
-    // transaction (falling back to mailbox replacement).
-    if (shouldDeferUntilNextTraversal()) {
+    // Track this staged Choreographer traversal and notify native when it finishes so the raster
+    // thread paces the next frame upstream in the frame pipeline instead of overwriting this
+    // frame's layout before draw. If the traversal skips drawing (e.g. a pre-draw listener cancels
+    // draw), traversalCompleteRunnable still fires after doFrame() and the next commit merges into
+    // ViewRootImpl's still-pending transaction.
+    if (flutterJNI != null && flutterJNI.isAttached() && shouldWaitForNextTraversal()) {
+      Choreographer.getInstance().removeFrameCallback(traversalFrameCallback);
+      if (mainHandler != null) {
+        mainHandler.removeCallbacks(traversalCompleteRunnable);
+      }
       frameStagedForTraversal = true;
-      choreographerCallbackFired = false;
       Choreographer.getInstance().postFrameCallback(traversalFrameCallback);
+    } else {
+      clearStagedTraversalAndNotify();
     }
   }
 
   @VisibleForTesting
-  boolean shouldDeferUntilNextTraversal() {
+  boolean shouldWaitForNextTraversal() {
     return flutterView != null && flutterView.isAttachedToWindow();
   }
 
   /**
-   * Flushes a completed Choreographer traversal if the native ALooper callback for the next frame
-   * runs inside {@code MessageQueue.nativePollOnce()} before the Java handler message posted by
-   * {@link #traversalFrameCallback} is dispatched.
+   * Returns whether a frame is currently staged in {@code applyTransactionOnDraw} waiting for the
+   * upcoming {@link Choreographer} traversal to complete.
    */
   @UiThread
-  @RequiresApi(API_LEVELS.API_34)
-  private void flushCompletedTraversalIfNeeded() {
-    if (frameStagedForTraversal && choreographerCallbackFired) {
-      onTraversalComplete();
-    }
+  public boolean isFrameStagedForTraversal() {
+    return frameStagedForTraversal;
   }
 
   @UiThread
   @RequiresApi(API_LEVELS.API_34)
   private void onTraversalComplete() {
+    if (!frameStagedForTraversal) {
+      return;
+    }
     frameStagedForTraversal = false;
-    choreographerCallbackFired = false;
     if (mainHandler != null) {
       mainHandler.removeCallbacks(traversalCompleteRunnable);
     }
-    if (queuedFrame == null) {
-      return;
+    if (flutterJNI != null) {
+      flutterJNI.onHcppTraversalComplete();
     }
-    final QueuedFrame next = queuedFrame;
-    queuedFrame = null;
+  }
 
-    final SurfaceControl.Transaction savedPendingPlatformTx = pendingPlatformTransaction;
-    pendingPlatformTransaction = next.platformTransaction;
-
-    for (Runnable op : next.viewOps) {
-      op.run();
+  @UiThread
+  @RequiresApi(API_LEVELS.API_34)
+  private void clearStagedTraversalAndNotify() {
+    Choreographer.getInstance().removeFrameCallback(traversalFrameCallback);
+    if (mainHandler != null) {
+      mainHandler.removeCallbacks(traversalCompleteRunnable);
     }
-
-    activePlatformTransaction = pendingPlatformTransaction;
-    pendingPlatformTransaction = savedPendingPlatformTx;
-    activeRasterTransactions.addAll(next.rasterTransactions);
-
-    commitActiveFrame();
+    onTraversalComplete();
   }
 
   @UiThread
   @RequiresApi(API_LEVELS.API_34)
   public void swapTransactions() {
-    flushCompletedTraversalIfNeeded();
     // Do not close discarded raster inputs; native producers may still use them.
     activeRasterTransactions.clear();
     synchronized (transactionLock) {
@@ -903,19 +844,6 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   @UiThread
   @RequiresApi(API_LEVELS.API_34)
   private void dropTransactions() {
-    frameStagedForTraversal = false;
-    choreographerCallbackFired = false;
-    pendingViewOps.clear();
-    Choreographer.getInstance().removeFrameCallback(traversalFrameCallback);
-    if (mainHandler != null) {
-      mainHandler.removeCallbacks(traversalCompleteRunnable);
-    }
-    if (queuedFrame != null) {
-      if (queuedFrame.platformTransaction != null) {
-        queuedFrame.platformTransaction.close();
-      }
-      queuedFrame = null;
-    }
     activeRasterTransactions.clear();
     synchronized (transactionLock) {
       // If platform tasks posted before detach run swapTransactions() after an immediate
@@ -932,6 +860,8 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       pendingPlatformTransaction.close();
       pendingPlatformTransaction = null;
     }
+    // Notify native only after clearing queues so a woken raster thread cannot race with the clear.
+    clearStagedTraversalAndNotify();
   }
 
   @UiThread
@@ -1034,16 +964,6 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
 
   @RequiresApi(API_LEVELS.API_34)
   public void showOverlaySurface() {
-    flushCompletedTraversalIfNeeded();
-    if (frameStagedForTraversal) {
-      pendingViewOps.add(this::applyShowOverlaySurface);
-      return;
-    }
-    applyShowOverlaySurface();
-  }
-
-  @RequiresApi(API_LEVELS.API_34)
-  private void applyShowOverlaySurface() {
     if (overlaySurfaceControl == null) {
       return;
     }
@@ -1053,16 +973,6 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
 
   @RequiresApi(API_LEVELS.API_34)
   public void hideOverlaySurface() {
-    flushCompletedTraversalIfNeeded();
-    if (frameStagedForTraversal) {
-      pendingViewOps.add(this::applyHideOverlaySurface);
-      return;
-    }
-    applyHideOverlaySurface();
-  }
-
-  @RequiresApi(API_LEVELS.API_34)
-  private void applyHideOverlaySurface() {
     if (overlaySurfaceControl == null) {
       return;
     }

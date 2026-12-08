@@ -79,6 +79,7 @@ class KHRSwapchainImplVK final
   ISize size_;
   bool enable_msaa_ = true;
   bool is_valid_ = false;
+  bool out_of_date_ = false;
 
   KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
                      vk::UniqueSurfaceKHR surface,
@@ -88,6 +89,8 @@ class KHRSwapchainImplVK final
 
   bool Present(const std::shared_ptr<KHRSwapchainImageVK>& image,
                uint32_t index);
+
+  void OnFrameDiscarded(size_t frame_index, uint64_t generation);
 
   void WaitIdle() const;
 
