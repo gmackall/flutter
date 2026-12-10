@@ -6,8 +6,6 @@ import("//flutter/impeller/tools/impeller.gni")
 
 impeller_component("typographer_skia_backend") {
   sources = [
-    "startup_glyph_prewarmer.cc",
-    "startup_glyph_prewarmer.h",
     "text_frame_skia.cc",
     "text_frame_skia.h",
     "typeface_skia.cc",
@@ -18,7 +16,6 @@ impeller_component("typographer_skia_backend") {
 
   public_deps = [
     "//flutter/display_list",
-    "//flutter/fml",
     "//flutter/impeller/typographer",
     "//flutter/skia",
   ]
