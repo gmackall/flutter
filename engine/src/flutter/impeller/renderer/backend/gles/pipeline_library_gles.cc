@@ -30,6 +30,8 @@ namespace impeller {
 
 namespace {
 
+thread_local bool g_async_compile_low_priority = false;
+
 constexpr uint32_t kProgramBinaryCacheMagic = 0x494D474Cu;  // "IMGL"
 constexpr uint32_t kProgramBinaryCacheVersion = 1u;
 constexpr const char* kProgramBinaryCacheFileName = "flutter.impeller.glcache";
@@ -536,19 +538,13 @@ absl::Status PipelineLibraryGLES::PendingProgram::CompileShaders() {
   gl.CompileShader(vert_shader_);
   gl.CompileShader(frag_shader_);
 
-  GLint vert_status = GL_FALSE;
-  GLint frag_status = GL_FALSE;
-  gl.GetShaderiv(vert_shader_, GL_COMPILE_STATUS, &vert_status);
-  gl.GetShaderiv(frag_shader_, GL_COMPILE_STATUS, &frag_status);
-
-  if (vert_status != GL_TRUE) {
-    return absl::InternalError(GetShaderCompilationFailureMessage(
-        gl, vert_shader_, desc_.GetLabel(), ShaderStage::kVertex));
-  }
-  if (frag_status != GL_TRUE) {
-    return absl::InternalError(GetShaderCompilationFailureMessage(
-        gl, frag_shader_, desc_.GetLabel(), ShaderStage::kFragment));
-  }
+  // Do NOT query GL_COMPILE_STATUS synchronously here: querying it immediately
+  // stalls the driver until compilation completes, defeating
+  // GL_KHR_parallel_shader_compile and PipelineCompileQueueGLES's
+  // max_active_jobs overlap. Per the OpenGL ES 3.0 spec, glAttachShader and
+  // glLinkProgram accept compiling shaders and set GL_LINK_STATUS=GL_FALSE if
+  // either shader failed to compile; CheckLinkStatus() reports the exact
+  // per-shader compile log on failure.
   return absl::OkStatus();
 }
 
@@ -558,6 +554,18 @@ absl::Status PipelineLibraryGLES::PendingProgram::CheckLinkStatus() const {
   gl.GetProgramiv(program_, GL_LINK_STATUS, &link_status);
   if (link_status == GL_TRUE) {
     return absl::OkStatus();
+  }
+  GLint vert_status = GL_FALSE;
+  gl.GetShaderiv(vert_shader_, GL_COMPILE_STATUS, &vert_status);
+  if (vert_status != GL_TRUE) {
+    return absl::InternalError(GetShaderCompilationFailureMessage(
+        gl, vert_shader_, desc_.GetLabel(), ShaderStage::kVertex));
+  }
+  GLint frag_status = GL_FALSE;
+  gl.GetShaderiv(frag_shader_, GL_COMPILE_STATUS, &frag_status);
+  if (frag_status != GL_TRUE) {
+    return absl::InternalError(GetShaderCompilationFailureMessage(
+        gl, frag_shader_, desc_.GetLabel(), ShaderStage::kFragment));
   }
   std::stringstream stream;
   stream << "Could not link shader program: "
@@ -730,8 +738,11 @@ PipelineFuture<PipelineDescriptor> PipelineLibraryGLES::GetPipeline(
     PipelineDescriptor descriptor,
     bool async,
     bool threadsafe) {
-  if (auto found = pipelines_.find(descriptor); found != pipelines_.end()) {
-    return found->second;
+  {
+    Lock lock(pipelines_mutex_);
+    if (auto found = pipelines_.find(descriptor); found != pipelines_.end()) {
+      return found->second;
+    }
   }
 
   if (!reactor_) {
@@ -756,7 +767,13 @@ PipelineFuture<PipelineDescriptor> PipelineLibraryGLES::GetPipeline(
   auto promise = std::make_shared<PipelinePromise>();
   auto pipeline_future = PipelineFuture<PipelineDescriptor>{
       descriptor, promise->get_future(), weak_from_this()};
-  pipelines_[descriptor] = pipeline_future;
+  {
+    Lock lock(pipelines_mutex_);
+    if (auto found = pipelines_.find(descriptor); found != pipelines_.end()) {
+      return found->second;
+    }
+    pipelines_[descriptor] = pipeline_future;
+  }
 
   std::shared_ptr<PipelineCreation> creation =
       std::make_shared<PipelineCreation>(PipelineCreation{
@@ -771,7 +788,9 @@ PipelineFuture<PipelineDescriptor> PipelineLibraryGLES::GetPipeline(
       std::make_unique<PipelineCompileJob>(std::move(creation), reactor_);
 
   if (async && compile_queue_) {
-    compile_queue_->PostJobForDescriptor(descriptor, std::move(job));
+    compile_queue_->PostJobForDescriptor(
+        descriptor, std::move(job),
+        /*low_priority=*/g_async_compile_low_priority);
   } else if (job->Start().ok()) {
     job->Finish();
   }
@@ -791,12 +810,14 @@ PipelineFuture<ComputePipelineDescriptor> PipelineLibraryGLES::GetPipeline(
 
 // |PipelineLibrary|
 bool PipelineLibraryGLES::HasPipeline(const PipelineDescriptor& descriptor) {
+  Lock lock(pipelines_mutex_);
   return pipelines_.find(descriptor) != pipelines_.end();
 }
 
 // |PipelineLibrary|
 void PipelineLibraryGLES::RemovePipelinesWithEntryPoint(
     std::shared_ptr<const ShaderFunction> function) {
+  Lock pipelines_lock(pipelines_mutex_);
   Lock lock(programs_mutex_);
 
   PipelineMap::iterator it = pipelines_.begin();
@@ -850,6 +871,25 @@ void PipelineLibraryGLES::PerformEagerly(const PipelineDescriptor& descriptor) {
   // The compile queue is only present if an IO task runner was provided.
   if (compile_queue_) {
     compile_queue_->PerformJobEagerly(descriptor);
+  }
+}
+
+// |PipelineLibrary|
+void PipelineLibraryGLES::SetAsyncCompileLowPriority(bool low_priority) {
+  g_async_compile_low_priority = low_priority;
+}
+
+// |PipelineLibrary|
+void PipelineLibraryGLES::SetLowPriorityCompilesPaused(bool paused) {
+  if (compile_queue_) {
+    compile_queue_->SetLowPriorityPaused(paused);
+  }
+}
+
+// |PipelineLibrary|
+void PipelineLibraryGLES::ReleaseLowPriorityCompiles() {
+  if (compile_queue_) {
+    compile_queue_->ReleaseLowPriorityJobs();
   }
 }
 

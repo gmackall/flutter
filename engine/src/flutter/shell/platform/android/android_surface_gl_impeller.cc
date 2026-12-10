@@ -139,22 +139,62 @@ std::unique_ptr<Surface> AndroidSurfaceGLImpeller::CreateGPUSurface(
       this,                                      // delegate
       android_context_->GetImpellerContext(),    // context
       true,                                      // render to surface
-      android_context_->TakePrewarmedAiksContext()  // prewarmed AiksContext
-  );
+      android_context_->TakePrewarmedAiksContext(),  // prewarmed AiksContext
+      [this](const DlISize& size) { return AcquireSwapchainSurface(size); });
   if (!surface->IsValid()) {
     return nullptr;
   }
   return surface;
 }
 
+std::optional<std::unique_ptr<impeller::Surface>>
+AndroidSurfaceGLImpeller::AcquireSwapchainSurface(const DlISize& size) {
+  if (!ahb_swapchain_ || !ahb_swapchain_->IsValid()) {
+    return std::nullopt;
+  }
+  const impeller::ISize target_size{size.width, size.height};
+  if (ahb_swapchain_->IsDetached() && !target_size.IsEmpty() &&
+      ahb_swapchain_->GetSize() != target_size) {
+    ahb_swapchain_->UpdateSurfaceSize(target_size);
+    onscreen_size_ = size;
+  }
+  return ahb_swapchain_->AcquireNextDrawable();
+}
+
 // |AndroidSurface|
 void AndroidSurfaceGLImpeller::TeardownOnScreenContext() {
+  if (ahb_swapchain_) {
+    if (android_context_->OnscreenContextMakeCurrentSurfaceless()) {
+      ahb_swapchain_.reset();
+      if (auto ctx = android_context_->GetImpellerContext()) {
+        const auto& reactor = impeller::ContextGLES::Cast(*ctx).GetReactor();
+        [[maybe_unused]] const bool flushed =
+            reactor->AddOperation([](const impeller::ReactorGLES&) {});
+      }
+    } else {
+      ahb_swapchain_.reset();
+    }
+  }
   GLContextClearCurrent();
   onscreen_surface_.reset();
+  native_window_ = nullptr;
+  onscreen_size_ = {};
 }
 
 // |AndroidSurface|
 bool AndroidSurfaceGLImpeller::OnScreenSurfaceResize(const DlISize& size) {
+  if (ahb_swapchain_ && ahb_swapchain_->IsValid()) {
+    const impeller::ISize target_size{size.width, size.height};
+    if (ahb_swapchain_->GetSize() == target_size) {
+      return true;
+    }
+    if (!android_context_->OnscreenContextMakeCurrentSurfaceless()) {
+      return false;
+    }
+    ahb_swapchain_->UpdateSurfaceSize(target_size);
+    onscreen_size_ = size;
+    return ahb_swapchain_->IsValid();
+  }
   // Android always delivers surfaceChanged immediately after surfaceCreated
   // with the exact dimensions the EGLSurface was just created with. Skip
   // destroying and recreating the EGLSurface when its size already matches
@@ -185,12 +225,111 @@ bool AndroidSurfaceGLImpeller::ResourceContextClearCurrent() {
 bool AndroidSurfaceGLImpeller::SetNativeWindow(
     fml::RefPtr<AndroidNativeWindow> window,
     const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  if (window && native_window_ == window) {
+    return OnScreenSurfaceResize(window->GetSize());
+  }
+
+  ahb_swapchain_.reset();
+  onscreen_surface_.reset();
+  native_window_ = nullptr;
+  onscreen_size_ = {};
+
+  if (!window || !window->IsValid()) {
+    GLContextClearCurrent();
+    return false;
+  }
+
+  if (android_context_->OnscreenContextSupportsSurfaceless() &&
+      android_context_->OnscreenContextMakeCurrentSurfaceless()) {
+    auto ahb_swapchain =
+        AHBSwapchainGLES::Create(android_context_, window->handle());
+    if (ahb_swapchain && ahb_swapchain->IsValid()) {
+      ahb_swapchain_ = std::move(ahb_swapchain);
+      native_window_ = std::move(window);
+      onscreen_size_ = native_window_->GetSize();
+      return true;
+    }
+  }
+
   native_window_ = std::move(window);
   return RecreateOnscreenSurfaceAndMakeOnscreenContextCurrent();
 }
 
 // |AndroidSurface|
+bool AndroidSurfaceGLImpeller::PrepareDetachedRendering(
+    const DlISize& size,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  if (!is_valid_ || native_window_ || size.IsEmpty() ||
+      !android_context_->OnscreenContextSupportsSurfaceless()) {
+    return false;
+  }
+  if (!android_context_->OnscreenContextMakeCurrentSurfaceless()) {
+    return false;
+  }
+  ahb_swapchain_ = AHBSwapchainGLES::CreateDetached(
+      android_context_, impeller::ISize{size.width, size.height});
+  if (!ahb_swapchain_ || !ahb_swapchain_->IsValid()) {
+    ahb_swapchain_.reset();
+    return false;
+  }
+  onscreen_size_ = size;
+  return true;
+}
+
+// |AndroidSurface|
+void AndroidSurfaceGLImpeller::DiscardDetachedFrame() {
+  if (ahb_swapchain_) {
+    ahb_swapchain_->DiscardDetachedDrawable();
+  }
+}
+
+// |AndroidSurface|
+AndroidSurface::AttachResult AndroidSurfaceGLImpeller::AttachNativeWindow(
+    fml::RefPtr<AndroidNativeWindow> window,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+    bool present_detached_frame) {
+  if (!window || !window->IsValid()) {
+    ahb_swapchain_.reset();
+    return AttachResult::kFailed;
+  }
+  if (ahb_swapchain_ && ahb_swapchain_->IsDetached()) {
+    const DlISize window_size = window->GetSize();
+    if (ahb_swapchain_->GetSize() ==
+        impeller::ISize{window_size.width, window_size.height}) {
+      switch (ahb_swapchain_->AttachWindow(window->handle(),
+                                           present_detached_frame)) {
+        case AHBSwapchainGLES::AttachResult::kAttachedAndPresented:
+          native_window_ = std::move(window);
+          onscreen_size_ = window_size;
+          return AttachResult::kAttachedAndPresented;
+        case AHBSwapchainGLES::AttachResult::kAttached:
+          native_window_ = std::move(window);
+          onscreen_size_ = window_size;
+          return AttachResult::kAttached;
+        case AHBSwapchainGLES::AttachResult::kFailed:
+          break;
+      }
+    }
+  }
+  ahb_swapchain_.reset();
+  return SetNativeWindow(std::move(window), jni_facade)
+             ? AttachResult::kAttached
+             : AttachResult::kFailed;
+}
+
+// |AndroidSurface|
 std::unique_ptr<Surface> AndroidSurfaceGLImpeller::CreateSnapshotSurface() {
+  if (ahb_swapchain_ && ahb_swapchain_->IsValid()) {
+    if (!android_context_->OnscreenContextMakeCurrentSurfaceless()) {
+      FML_DLOG(ERROR) << "Could not make surfaceless snapshot context current.";
+      return nullptr;
+    }
+    return std::make_unique<GPUSurfaceGLImpeller>(
+        this,                                    // delegate
+        android_context_->GetImpellerContext(),  // context
+        true                                     // render to surface
+    );
+  }
   if (!onscreen_surface_ || !onscreen_surface_->IsValid()) {
     onscreen_surface_ = android_context_->CreateOffscreenSurface();
     if (!onscreen_surface_) {
@@ -237,19 +376,18 @@ AndroidSurfaceGLImpeller::GLContextMakeCurrent() {
 }
 
 bool AndroidSurfaceGLImpeller::OnGLContextMakeCurrent() {
-  if (!onscreen_surface_) {
-    return false;
+  if (ahb_swapchain_ && ahb_swapchain_->IsValid()) {
+    return android_context_->OnscreenContextMakeCurrentSurfaceless();
   }
-
-  return android_context_->OnscreenContextMakeCurrent(onscreen_surface_.get());
+  if (onscreen_surface_) {
+    return android_context_->OnscreenContextMakeCurrent(
+        onscreen_surface_.get());
+  }
+  return false;
 }
 
 // |GPUSurfaceGLDelegate|
 bool AndroidSurfaceGLImpeller::GLContextClearCurrent() {
-  if (!onscreen_surface_) {
-    return false;
-  }
-
   return android_context_->OnscreenContextClearCurrent();
 }
 
@@ -299,6 +437,7 @@ bool AndroidSurfaceGLImpeller::
     return false;
   }
   onscreen_surface_.reset();
+  onscreen_size_ = {};
   auto onscreen_surface =
       android_context_->CreateOnscreenSurface(native_window_->handle());
   if (!onscreen_surface) {
@@ -306,6 +445,7 @@ bool AndroidSurfaceGLImpeller::
     return false;
   }
   onscreen_surface_ = std::move(onscreen_surface);
+  onscreen_size_ = native_window_->GetSize();
   return OnGLContextMakeCurrent();
 }
 

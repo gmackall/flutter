@@ -38,14 +38,16 @@ AndroidExternalViewEmbedder::AndroidExternalViewEmbedder(
     const AndroidContext& android_context,
     std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
     std::shared_ptr<AndroidSurfaceFactory> surface_factory,
-    const TaskRunners& task_runners)
+    const TaskRunners& task_runners,
+    std::shared_ptr<DetachedRenderingState> detached_rendering)
     : ExternalViewEmbedder(),
       android_context_(android_context),
       jni_facade_(std::move(jni_facade)),
       surface_factory_(std::move(surface_factory)),
       surface_pool_(
           std::make_shared<SurfacePool>(/*use_new_surface_methods=*/false)),
-      task_runners_(task_runners) {}
+      task_runners_(task_runners),
+      detached_rendering_(std::move(detached_rendering)) {}
 
 // |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder::PrerollCompositeEmbeddedView(
@@ -94,6 +96,14 @@ void AndroidExternalViewEmbedder::SubmitFlutterView(
   // TODO(dkwingsmt): This class only supports rendering into the implicit view.
   // Properly support multi-view in the future.
   FML_DCHECK(flutter_view_id == kFlutterImplicitViewId);
+
+  if (detached_rendering_ && detached_rendering_->detached.load() &&
+      FrameHasPlatformLayers()) {
+    // Platform views require the native window; drop this detached frame and
+    // mark any previously rendered detached frame stale.
+    detached_rendering_->dropped_frame.store(true);
+    return;
+  }
 
   if (!FrameHasPlatformLayers()) {
     frame->Submit();
@@ -193,6 +203,11 @@ PostPrerollResult AndroidExternalViewEmbedder::PostPrerollAction(
   if (!FrameHasPlatformLayers()) {
     return PostPrerollResult::kSuccess;
   }
+  if (detached_rendering_ && detached_rendering_->detached.load()) {
+    // Do not merge the raster thread while detached; SubmitFlutterView will
+    // drop this platform-view frame cleanly.
+    return PostPrerollResult::kSuccess;
+  }
   if (!raster_thread_merger->IsMerged()) {
     // The raster thread merger may be disabled if the rasterizer is being
     // created or teared down.
@@ -257,13 +272,15 @@ void AndroidExternalViewEmbedder::PrepareFlutterView(
   if (frame_size_ != frame_size) {
     ReleaseOverlayLayers();
 
-    // This should not block to prevent deadlocks with
-    // setViewportMetrics.
-    task_runners_.GetPlatformTaskRunner()->PostTask(fml::MakeCopyable(
-        [jni_facade = jni_facade_, frame_size = frame_size]() {
-          jni_facade->MaybeResizeSurfaceView(frame_size.width,
-                                             frame_size.height);
-        }));
+    if (!detached_rendering_ || !detached_rendering_->detached.load()) {
+      // This should not block to prevent deadlocks with
+      // setViewportMetrics.
+      task_runners_.GetPlatformTaskRunner()->PostTask(fml::MakeCopyable(
+          [jni_facade = jni_facade_, frame_size = frame_size]() {
+            jni_facade->MaybeResizeSurfaceView(frame_size.width,
+                                               frame_size.height);
+          }));
+    }
   }
   surface_pool_->SetFrameSize(frame_size);
 

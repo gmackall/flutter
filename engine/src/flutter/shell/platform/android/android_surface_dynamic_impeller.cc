@@ -114,14 +114,20 @@ bool AndroidSurfaceDynamicImpeller::SetNativeWindow(
 bool AndroidSurfaceDynamicImpeller::PrepareDetachedRendering(
     const DlISize& size,
     const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
-  // Only the Vulkan backend can render before there is a native window.
-  return vulkan_surface_ &&
-         vulkan_surface_->PrepareDetachedRendering(size, jni_facade);
+  if (vulkan_surface_) {
+    return vulkan_surface_->PrepareDetachedRendering(size, jni_facade);
+  }
+  if (gl_surface_) {
+    return gl_surface_->PrepareDetachedRendering(size, jni_facade);
+  }
+  return false;
 }
 
 void AndroidSurfaceDynamicImpeller::DiscardDetachedFrame() {
   if (vulkan_surface_) {
     vulkan_surface_->DiscardDetachedFrame();
+  } else if (gl_surface_) {
+    gl_surface_->DiscardDetachedFrame();
   }
 }
 
@@ -129,11 +135,15 @@ AndroidSurface::AttachResult AndroidSurfaceDynamicImpeller::AttachNativeWindow(
     fml::RefPtr<AndroidNativeWindow> window,
     const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
     bool present_detached_frame) {
-  if (!vulkan_surface_) {
-    return AttachResult::kFailed;
+  if (vulkan_surface_) {
+    return vulkan_surface_->AttachNativeWindow(std::move(window), jni_facade,
+                                               present_detached_frame);
   }
-  return vulkan_surface_->AttachNativeWindow(std::move(window), jni_facade,
-                                             present_detached_frame);
+  if (gl_surface_) {
+    return gl_surface_->AttachNativeWindow(std::move(window), jni_facade,
+                                           present_detached_frame);
+  }
+  return AttachResult::kFailed;
 }
 
 std::unique_ptr<Surface>

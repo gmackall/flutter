@@ -41,7 +41,10 @@ class AndroidContextGLImpeller : public AndroidContext {
   bool ResourceContextClearCurrent();
   std::unique_ptr<impeller::egl::Surface> CreateOffscreenSurface();
   bool OnscreenContextMakeCurrent(impeller::egl::Surface* onscreen_surface);
+  bool OnscreenContextMakeCurrentSurfaceless();
+  bool OnscreenContextSupportsSurfaceless() const;
   bool OnscreenContextClearCurrent();
+  EGLDisplay GetEGLDisplayHandle() const;
   std::unique_ptr<impeller::egl::Surface> CreateOnscreenSurface(
       EGLNativeWindowType window);
 
@@ -60,6 +63,7 @@ class AndroidContextGLImpeller : public AndroidContext {
   };
 
   bool is_valid_ = false;
+  bool onscreen_supports_surfaceless_ = false;
   std::shared_ptr<fml::BasicTaskRunner> io_task_runner_;
   std::atomic<bool> started_prewarming_aiks_{false};
   std::shared_ptr<PrewarmedAiksState> prewarmed_aiks_state_ =

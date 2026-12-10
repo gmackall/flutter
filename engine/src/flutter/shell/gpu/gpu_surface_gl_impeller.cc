@@ -8,6 +8,7 @@
 #include "flutter/fml/make_copyable.h"
 #include "impeller/display_list/dl_dispatcher.h"
 #include "impeller/renderer/backend/gles/surface_gles.h"
+#include "impeller/renderer/pipeline_library.h"
 #include "impeller/typographer/backends/skia/typographer_context_skia.h"
 
 namespace flutter {
@@ -26,8 +27,10 @@ GPUSurfaceGLImpeller::GPUSurfaceGLImpeller(
     GPUSurfaceGLDelegate* delegate,
     std::shared_ptr<impeller::Context> context,
     bool render_to_surface,
-    std::shared_ptr<impeller::AiksContext> prewarmed_aiks_context)
-    : weak_factory_(this) {
+    std::shared_ptr<impeller::AiksContext> prewarmed_aiks_context,
+    AcquireSurfaceCallback acquire_surface_callback)
+    : acquire_surface_callback_(std::move(acquire_surface_callback)),
+      weak_factory_(this) {
   if (delegate == nullptr) {
     return;
   }
@@ -67,22 +70,6 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceGLImpeller::AcquireFrame(
     return nullptr;
   }
 
-  auto swap_callback = [weak = weak_factory_.GetWeakPtr(),
-                        delegate = delegate_]() -> bool {
-    if (weak) {
-      GLPresentInfo present_info = {
-          .fbo_id = 0u,
-          .frame_damage = std::nullopt,
-          // TODO (https://github.com/flutter/flutter/issues/105597): wire-up
-          // presentation time to impeller backend.
-          .presentation_time = std::nullopt,
-          .buffer_damage = std::nullopt,
-      };
-      delegate->GLContextPresent(present_info);
-    }
-    return true;
-  };
-
   auto context_switch = delegate_->GLContextMakeCurrent();
   if (!context_switch->GetResult()) {
     FML_LOG(ERROR)
@@ -99,16 +86,48 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceGLImpeller::AcquireFrame(
         [](const SurfaceFrame& surface_frame) { return true; }, size);
   }
 
-  GLFrameInfo frame_info = {static_cast<uint32_t>(size.width),
-                            static_cast<uint32_t>(size.height)};
-  const GLFBOInfo fbo_info = delegate_->GLContextFBO(frame_info);
-  auto surface = impeller::SurfaceGLES::WrapFBO(
-      impeller_context_,                         // context
-      swap_callback,                             // swap_callback
-      fbo_info.fbo_id,                           // fbo
-      impeller::PixelFormat::kR8G8B8A8UNormInt,  // color_format
-      impeller::ISize{size.width, size.height}   // fbo_size
-  );
+  std::unique_ptr<impeller::Surface> surface;
+  if (acquire_surface_callback_) {
+    auto maybe_surface = acquire_surface_callback_(size);
+    if (maybe_surface.has_value()) {
+      surface = std::move(maybe_surface.value());
+      if (!surface) {
+        return nullptr;
+      }
+    }
+  }
+
+  if (!surface) {
+    auto swap_callback = [weak = weak_factory_.GetWeakPtr(),
+                          delegate = delegate_]() -> bool {
+      if (weak) {
+        GLPresentInfo present_info = {
+            .fbo_id = 0u,
+            .frame_damage = std::nullopt,
+            // TODO (https://github.com/flutter/flutter/issues/105597): wire-up
+            // presentation time to impeller backend.
+            .presentation_time = std::nullopt,
+            .buffer_damage = std::nullopt,
+        };
+        delegate->GLContextPresent(present_info);
+      }
+      return true;
+    };
+
+    GLFrameInfo frame_info = {static_cast<uint32_t>(size.width),
+                              static_cast<uint32_t>(size.height)};
+    const GLFBOInfo fbo_info = delegate_->GLContextFBO(frame_info);
+    surface = impeller::SurfaceGLES::WrapFBO(
+        impeller_context_,                         // context
+        swap_callback,                             // swap_callback
+        fbo_info.fbo_id,                           // fbo
+        impeller::PixelFormat::kR8G8B8A8UNormInt,  // color_format
+        impeller::ISize{size.width, size.height}   // fbo_size
+    );
+    if (!surface) {
+      return nullptr;
+    }
+  }
 
   impeller::RenderTarget render_target = surface->GetRenderTarget();
 
@@ -134,15 +153,24 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceGLImpeller::AcquireFrame(
                                     cull_rect,                          //
                                     /*reset_host_buffer=*/true          //
     );
-    return true;
   };
 
   return std::make_unique<SurfaceFrame>(
       nullptr,                                // surface
       delegate_->GLContextFramebufferInfo(),  // framebuffer info
       encode_callback,                        // encode callback
-      fml::MakeCopyable([surface = std::move(surface)](const SurfaceFrame&) {
-        return surface->Present();
+      fml::MakeCopyable([surface = std::move(surface),
+                         weak = weak_factory_.GetWeakPtr(),
+                         impeller_context = impeller_context_](
+                            const SurfaceFrame&) {
+        const bool presented = surface->Present();
+        if (weak && !weak->released_low_priority_pipelines_) {
+          weak->released_low_priority_pipelines_ = true;
+          if (auto pipeline_library = impeller_context->GetPipelineLibrary()) {
+            pipeline_library->ReleaseLowPriorityCompiles();
+          }
+        }
+        return presented;
       }),                         // submit callback
       size,                       // frame size
       std::move(context_switch),  // context result

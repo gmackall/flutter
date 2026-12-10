@@ -142,15 +142,26 @@ class PipelineLibrary : public std::enable_shared_from_this<PipelineLibrary> {
   ///        backend's cache directory if supported.
   virtual void PersistStartupManifest(std::vector<uint8_t> data) {}
 
-  /// @brief Hints whether subsequently posted async pipeline compile jobs
-  ///        should run at background (Wave 2) priority behind high-priority
-  ///        (Wave 1) startup jobs, while still compiling eagerly.
-  virtual void SetAsyncCompileLowPriority(bool low_priority) {}
+  //----------------------------------------------------------------------------
+  /// @brief      Marks subsequent async `GetPipeline` requests on the calling
+  ///             thread as low priority (e.g. Wave 2 warm-up shaders that are
+  ///             rarely needed for Frame 1). Backends that do not distinguish
+  ///             warm-up waves ignore this hint.
+  ///
+  virtual void SetAsyncCompileLowPriority(bool low_priority);
 
-  /// @brief Releases gated background (Wave 2) pipeline compile jobs to run
-  ///        concurrently on idle worker cores once the first frame has been
-  ///        presented (or after a startup safety timeout).
-  virtual void ReleaseLowPriorityCompiles() {}
+  //----------------------------------------------------------------------------
+  /// @brief      Pauses or unpauses background compilation of low-priority
+  ///             pipelines while keeping high-priority Wave 1 compilation and
+  ///             on-demand `PerformEagerly` active.
+  ///
+  virtual void SetLowPriorityCompilesPaused(bool paused);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Permanently releases any paused low-priority pipeline
+  ///             compiles so they drain eagerly in the background.
+  ///
+  virtual void ReleaseLowPriorityCompiles();
 
  protected:
   PipelineLibrary();

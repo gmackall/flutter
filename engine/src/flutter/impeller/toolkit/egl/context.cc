@@ -58,6 +58,21 @@ bool Context::MakeCurrent(const Surface& surface) const {
   return result;
 }
 
+bool Context::MakeCurrentSurfaceless() const {
+  if (context_ == EGL_NO_CONTEXT) {
+    return false;
+  }
+  const auto result = EGLMakeCurrentIfNecessary(display_,        //
+                                                EGL_NO_SURFACE,  //
+                                                EGL_NO_SURFACE,  //
+                                                context_         //
+                                                ) == EGL_TRUE;
+  if (result) {
+    DispatchLifecyleEvent(LifecycleEvent::kDidMakeCurrent);
+  }
+  return result;
+}
+
 bool Context::ClearCurrent() const {
   DispatchLifecyleEvent(LifecycleEvent::kWillClearCurrent);
   const auto result = EGLMakeCurrentIfNecessary(display_,        //

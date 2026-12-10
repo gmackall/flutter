@@ -823,7 +823,9 @@ static std::unique_ptr<PipelineT> CreateDefaultPipeline(
 
 std::unique_ptr<ContentContext::Pipelines>
 ContentContext::CreateDefaultPipelines(const Context& context) {
-  return CreatePipelines(context, /*eager_all=*/true, /*manifest=*/{});
+  const bool use_two_wave =
+      context.GetBackendType() == Context::BackendType::kOpenGLES;
+  return CreatePipelines(context, /*eager_all=*/!use_two_wave, /*manifest=*/{});
 }
 
 std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
@@ -1391,8 +1393,11 @@ ContentContext::ContentContext(
   // thread instead of waiting behind pipeline compilation.
   context_->InitializeCommonlyUsedShadersAsync();
 
+  const bool use_two_wave =
+      is_vulkan ||
+      context_->GetBackendType() == Context::BackendType::kOpenGLES;
   std::unique_ptr<Pipelines> pipelines =
-      CreatePipelines(*context_, /*eager_all=*/!is_vulkan,
+      CreatePipelines(*context_, /*eager_all=*/!use_two_wave,
                       loaded_manifest_pipelines_);
   if (!pipelines) {
     return;

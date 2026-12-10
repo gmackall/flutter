@@ -118,7 +118,8 @@ class PipelineLibraryGLES final
   class ProgramBinaryCache;
 
   std::shared_ptr<ReactorGLES> reactor_;
-  PipelineMap pipelines_;
+  Mutex pipelines_mutex_;
+  PipelineMap pipelines_ IPLR_GUARDED_BY(pipelines_mutex_);
   Mutex programs_mutex_;
   ProgramMap programs_ IPLR_GUARDED_BY(programs_mutex_);
   std::shared_ptr<ProgramBinaryCache> binary_cache_;
@@ -281,6 +282,15 @@ class PipelineLibraryGLES final
 
   // |PipelineLibrary|
   void PerformEagerly(const PipelineDescriptor& descriptor) override;
+
+  // |PipelineLibrary|
+  void SetAsyncCompileLowPriority(bool low_priority) override;
+
+  // |PipelineLibrary|
+  void SetLowPriorityCompilesPaused(bool paused) override;
+
+  // |PipelineLibrary|
+  void ReleaseLowPriorityCompiles() override;
 };
 
 }  // namespace impeller

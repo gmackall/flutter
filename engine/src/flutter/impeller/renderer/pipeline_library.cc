@@ -67,4 +67,10 @@ PipelineUsageMap PipelineLibrary::GetPipelineUsage() const {
 
 void PipelineLibrary::PerformEagerly(const PipelineDescriptor& descriptor) {}
 
+void PipelineLibrary::SetAsyncCompileLowPriority(bool low_priority) {}
+
+void PipelineLibrary::SetLowPriorityCompilesPaused(bool paused) {}
+
+void PipelineLibrary::ReleaseLowPriorityCompiles() {}
+
 }  // namespace impeller
