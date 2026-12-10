@@ -111,11 +111,10 @@ AHBSwapchainImplVK::AHBSwapchainImplVK(
     // A detached swapchain renders into hardware buffers before there is a
     // surface control to present them to. See |AttachSurfaceControl|.
     //
-    // It is created while the platform is still creating the window, so there
-    // is time to allocate the image of the first frame ahead of rendering it.
-    // Later images are allocated on demand, as for an attached swapchain: an
-    // application that only renders one frame only needs one.
-    pool_->Reserve(1u);
+    // Pre-allocate the first swapchain image asynchronously on the worker pool
+    // so 1.raster does not block on Gralloc Binder IPC + Vulkan import, while
+    // still reserving only 1 buffer (exact memory parity for static apps).
+    pool_->PrewarmAsync();
     is_valid_ = true;
     return;
   }

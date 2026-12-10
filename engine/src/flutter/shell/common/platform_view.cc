@@ -94,9 +94,10 @@ void PlatformView::NotifyPrewarmSurface(PrewarmedSurface surface) {
 
 void PlatformView::NotifyCreatedWithPrewarmedSurface(
     PrewarmedSurfaceAttacher attacher,
-    SurfaceFactory surface_factory) {
+    SurfaceFactory surface_factory,
+    bool prewarmed_size_matches) {
   delegate_.OnPlatformViewCreatedWithPrewarmedSurface(
-      std::move(attacher), std::move(surface_factory));
+      std::move(attacher), std::move(surface_factory), prewarmed_size_matches);
 }
 
 void PlatformView::NotifyDestroyed() {

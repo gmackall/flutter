@@ -175,6 +175,7 @@ class PlatformViewAndroid final : public PlatformView {
   // to a native window, and no native window has been created since. Only
   // accessed on the platform thread.
   bool surface_prewarm_requested_ = false;
+  DlISize prewarmed_surface_size_;
   const std::shared_ptr<DetachedRenderingState> detached_rendering_ =
       std::make_shared<DetachedRenderingState>();
   mutable std::atomic<bool> impeller_resource_context_initialized_{false};

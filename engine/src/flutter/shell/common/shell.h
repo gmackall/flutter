@@ -535,6 +535,17 @@ class Shell final : public PlatformView::Delegate,
     // Whether the platform view asked for a prewarmed surface and has not been
     // created since. Written on the platform thread, read on the UI thread.
     std::atomic<bool> requested = false;
+    // Monotonic generation incremented synchronously on the platform thread in
+    // OnPlatformViewSetViewportMetrics.
+    std::atomic<uint64_t> metrics_generation = 0;
+    // Latest metrics_generation applied on the UI thread (UI-thread only).
+    uint64_t ui_applied_generation = 0;
+    // metrics_generation for which a frame was committed on the UI thread while
+    // `requested` was true.
+    std::atomic<uint64_t> committed_generation = 0;
+    // Set to true on the raster thread after `rasterizer->Setup(prewarmed)`
+    // succeeds, and cleared when consumed or abandoned.
+    std::atomic<bool> setup_succeeded = false;
     // The following are only accessed on the raster thread.
     //
     // Whether the rasterizer is rendering to the prewarmed surface.
@@ -671,7 +682,8 @@ class Shell final : public PlatformView::Delegate,
   // |PlatformView::Delegate|
   void OnPlatformViewCreatedWithPrewarmedSurface(
       PlatformView::PrewarmedSurfaceAttacher attacher,
-      PlatformView::SurfaceFactory surface_factory) override;
+      PlatformView::SurfaceFactory surface_factory,
+      bool prewarmed_size_matches = true) override;
 
   // |PlatformView::Delegate|
   void OnPlatformViewDestroyed() override;

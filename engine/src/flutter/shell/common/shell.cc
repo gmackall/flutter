@@ -1285,7 +1285,9 @@ void Shell::OnPlatformViewPrewarmSurface(
     return;
   }
 
-  prewarmed_surface_->requested.store(true);
+  prewarmed_surface_->committed_generation.store(0, std::memory_order_release);
+  prewarmed_surface_->setup_succeeded.store(false, std::memory_order_release);
+  prewarmed_surface_->requested.store(true, std::memory_order_release);
 
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetRasterTaskRunner(),
@@ -1304,26 +1306,41 @@ void Shell::OnPlatformViewPrewarmSurface(
         state->active = true;
         state->frame_count = 0;
         state->surface = std::move(surface);
+        state->setup_succeeded.store(true, std::memory_order_release);
       }));
 }
 
 // |PlatformView::Delegate|
 void Shell::OnPlatformViewCreatedWithPrewarmedSurface(
     PlatformView::PrewarmedSurfaceAttacher attacher,
-    PlatformView::SurfaceFactory surface_factory) {
+    PlatformView::SurfaceFactory surface_factory,
+    bool prewarmed_size_matches) {
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewCreatedWithPrewarmedSurface");
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
-  prewarmed_surface_->requested.store(false);
+  prewarmed_surface_->requested.store(false, std::memory_order_release);
+  const uint64_t expected_metrics_gen =
+      prewarmed_surface_->metrics_generation.load(std::memory_order_acquire);
+  const bool has_ready_prewarmed_frame =
+      prewarmed_size_matches &&
+      prewarmed_surface_->setup_succeeded.load(std::memory_order_acquire) &&
+      expected_metrics_gen > 0 &&
+      prewarmed_surface_->committed_generation.load(
+          std::memory_order_acquire) == expected_metrics_gen;
+  surface_frame_state_ = has_ready_prewarmed_frame
+                             ? SurfaceFrameState::kFrameSubmitted
+                             : SurfaceFrameState::kAwaitingFrame;
 
   // See `OnPlatformViewCreatedDeferred` for why it is safe for the raster task
-  // to use `platform_view` and `waiting_for_first_frame_`.
+  // to use `platform_view`, `waiting_for_first_frame_`, and
+  // `surface_frame_state_`.
   auto* platform_view = platform_view_.get();
   FML_DCHECK(platform_view);
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetRasterTaskRunner(),
       fml::MakeCopyable([&waiting_for_first_frame = waiting_for_first_frame_,
+                         &surface_frame_state = surface_frame_state_,
                          rasterizer = rasterizer_->GetWeakPtr(),
                          state = prewarmed_surface_,
                          engine = engine_->GetWeakPtr(),
@@ -1352,16 +1369,21 @@ void Shell::OnPlatformViewCreatedWithPrewarmedSurface(
 
         if (state->active) {
           state->active = false;
+          state->setup_succeeded.store(false, std::memory_order_release);
           state->surface = {};
           if (rasterizer->HasSurface()) {
             switch (attacher()) {
               case PlatformView::PrewarmedSurfaceAttachResult::
-                  kAttachedAndPresented:
+                  kAttachedAndPresented: {
                 // The platform view shows a frame that was rasterized before
                 // it was created. Report it like a frame that is rasterized
                 // after `SetNextFrameCallback`.
+                SurfaceFrameState awaiting = SurfaceFrameState::kAwaitingFrame;
+                surface_frame_state.compare_exchange_strong(
+                    awaiting, SurfaceFrameState::kFrameSubmitted);
                 rasterizer->FireNextFrameCallbackIfPresent();
                 return;
+              }
               case PlatformView::PrewarmedSurfaceAttachResult::kAttached:
                 waiting_for_first_frame.store(true);
                 schedule_frame();
@@ -1389,6 +1411,10 @@ void Shell::OnPlatformViewCreatedWithPrewarmedSurface(
         waiting_for_first_frame.store(true);
         schedule_frame();
       }));
+
+  if (!has_ready_prewarmed_frame) {
+    OnPlatformViewScheduleFrame();
+  }
 }
 
 // |PlatformView::Delegate|
@@ -1398,6 +1424,7 @@ void Shell::OnPlatformViewDestroyed() {
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
   surface_frame_state_ = SurfaceFrameState::kNoSurface;
+  prewarmed_surface_->requested.store(false, std::memory_order_release);
 
   // Prevent any request to change the thread configuration for raster and
   // platform queues while the platform view is being destroyed.
@@ -1431,8 +1458,12 @@ void Shell::OnPlatformViewDestroyed() {
   };
 
   auto raster_task = [rasterizer = rasterizer_->GetWeakPtr(),
+                      state = prewarmed_surface_,
                       io_task_runner = task_runners_.GetIOTaskRunner(),
                       io_task]() {
+    state->active = false;
+    state->setup_succeeded.store(false, std::memory_order_release);
+    state->surface = {};
     if (rasterizer) {
       // Enables the thread merger which is required prior tearing down the
       // rasterizer. If the raster and platform threads are merged, tearing down
@@ -1477,15 +1508,17 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted() {
     return false;
   }
 
-  if (!task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread()) {
-    // The UI thread builds the frame concurrently. Have it start right away
-    // and let the caller ask again.
-    task_runners_.GetUITaskRunner()->PostTask(
-        [engine = engine_->GetWeakPtr()]() {
-          if (engine) {
-            engine->BeginScheduledFrameNow();
-          }
-        });
+  if (!launch_merge_state_->ready_for_sync_dispatch.load(
+          std::memory_order_acquire) ||
+      !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread()) {
+    // The UI thread builds the frame concurrently (or is still draining
+    // pre-merge launch tasks). Have it start right away and let the caller ask
+    // again.
+    RunNowOrPostUITask([engine = engine_->GetWeakPtr()]() {
+      if (engine) {
+        engine->BeginScheduledFrameNow();
+      }
+    });
     return false;
   }
 
@@ -1537,14 +1570,19 @@ void Shell::OnPlatformViewSetViewportMetrics(int64_t view_id,
         }
       });
 
+  const uint64_t metrics_gen =
+      prewarmed_surface_->metrics_generation.fetch_add(
+          1, std::memory_order_acq_rel) +
+      1;
   RunNowAndFlushUITask(
-      [engine = engine_->GetWeakPtr(), view_id, metrics,
+      [engine = engine_->GetWeakPtr(), view_id, metrics, metrics_gen,
        prewarmed_surface = prewarmed_surface_,
        raster_task_runner = task_runners_.GetRasterTaskRunner()]() {
         if (engine) {
           engine->SetViewportMetrics(view_id, metrics);
         }
-        if (prewarmed_surface->requested.load()) {
+        prewarmed_surface->ui_applied_generation = metrics_gen;
+        if (prewarmed_surface->requested.load(std::memory_order_acquire)) {
           // A frame that was rendered to the prewarmed surface was laid out
           // for the previous viewport metrics, so it must not be shown once
           // the platform view is created. This is posted from the UI thread
@@ -1833,6 +1871,11 @@ void Shell::OnAnimatorFrameBuilt(fml::TimePoint build_start,
                                  fml::TimePoint build_end) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
+
+  if (prewarmed_surface_->requested.load(std::memory_order_acquire)) {
+    prewarmed_surface_->committed_generation.store(
+        prewarmed_surface_->ui_applied_generation, std::memory_order_release);
+  }
 
   SurfaceFrameState awaiting_frame = SurfaceFrameState::kAwaitingFrame;
   surface_frame_state_.compare_exchange_strong(
@@ -2220,6 +2263,7 @@ void Shell::OnFrameRasterized(const FrameTiming& timing) {
             return;
           }
           state->active = false;
+          state->setup_succeeded.store(false, std::memory_order_release);
           PlatformView::PrewarmedSurface surface = std::move(state->surface);
           state->surface = {};
           if (rasterizer) {

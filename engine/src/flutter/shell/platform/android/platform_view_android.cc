@@ -201,6 +201,7 @@ void PlatformViewAndroid::PrewarmSurface(const DlISize& size) {
     return;
   }
   surface_prewarm_requested_ = true;
+  prewarmed_surface_size_ = size;
 
   // `this` is safe to capture in these callbacks without a latch for the
   // reason given in `NotifyCreated`.
@@ -270,6 +271,10 @@ void PlatformViewAndroid::NotifyCreated(
   // The rasterizer may already be rendering to a surface that is not attached
   // to a native window. If so, attach it to this window instead of setting up
   // a new surface.
+  const bool prewarmed_size_matches =
+      native_window && native_window->IsValid() &&
+      native_window->GetSize() == prewarmed_surface_size_ &&
+      !detached_rendering_->dropped_frame.load();
   PlatformView::NotifyCreatedWithPrewarmedSurface(
       [this, generation, native_window, jni_facade = jni_facade_]() mutable
           -> PlatformView::PrewarmedSurfaceAttachResult {
@@ -293,7 +298,7 @@ void PlatformViewAndroid::NotifyCreated(
         }
         return PlatformView::PrewarmedSurfaceAttachResult::kFailed;
       },
-      std::move(surface_factory));
+      std::move(surface_factory), prewarmed_size_matches);
 }
 
 void PlatformViewAndroid::NotifySurfaceWindowChanged(

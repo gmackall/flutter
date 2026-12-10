@@ -160,7 +160,8 @@ class PlatformView {
     ///
     virtual void OnPlatformViewCreatedWithPrewarmedSurface(
         PrewarmedSurfaceAttacher attacher,
-        SurfaceFactory surface_factory) {
+        SurfaceFactory surface_factory,
+        bool prewarmed_size_matches = true) {
       OnPlatformViewCreatedDeferred(std::move(surface_factory));
     }
 
@@ -1183,7 +1184,8 @@ class PlatformView {
   ///             `Delegate::OnPlatformViewCreatedWithPrewarmedSurface`.
   ///
   void NotifyCreatedWithPrewarmedSurface(PrewarmedSurfaceAttacher attacher,
-                                         SurfaceFactory surface_factory);
+                                         SurfaceFactory surface_factory,
+                                         bool prewarmed_size_matches = true);
 
   // Called on the raster task runner, as is the `surface_factory` passed to
   // `NotifyCreatedDeferred`.
