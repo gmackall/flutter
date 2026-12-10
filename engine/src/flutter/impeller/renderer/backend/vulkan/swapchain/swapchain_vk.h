@@ -45,7 +45,69 @@ class SwapchainVK {
       ANativeWindow* window,
       const CreateTransactionCB& cb,
       bool enable_msaa = true);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Creates a swapchain that is not attached to a window yet.
+  ///
+  ///             Drawables can be acquired from and rendered to a detached
+  ///             swapchain as usual. Presenting one keeps it (replacing the
+  ///             one kept before) instead of showing it. Once the window is
+  ///             known, |AttachWindow| shows the newest kept drawable and
+  ///             makes the swapchain behave like a regular one.
+  ///
+  ///             This lets the first frames be rendered while the platform is
+  ///             still creating the window.
+  ///
+  /// @return     The swapchain, or nullptr if the platform or the context do
+  ///             not support swapchains that are detached from a window.
+  ///
+  static std::shared_ptr<SwapchainVK> CreateDetached(
+      const std::shared_ptr<Context>& context,
+      const ISize& size,
+      const CreateTransactionCB& cb,
+      bool enable_msaa = true);
+
+  enum class AttachResult {
+    /// The swapchain could not be attached to the window. It is unchanged.
+    kFailed,
+    /// The swapchain now presents to the window. Nothing was rendered while
+    /// it was detached, so nothing has been presented yet.
+    kAttached,
+    /// The swapchain now presents to the window, and the newest drawable
+    /// rendered while it was detached was presented.
+    kAttachedAndPresented,
+  };
+
+  //----------------------------------------------------------------------------
+  /// @brief      Attaches a detached swapchain to the window it presents to.
+  ///             The size of the window must be the size of the swapchain.
+  ///
+  /// @param[in]  window                    The window.
+  /// @param[in]  present_detached_drawable If the newest drawable that was
+  ///                                       rendered while the swapchain was
+  ///                                       detached should be presented.
+  ///                                       Otherwise it is discarded.
+  ///
+  virtual AttachResult AttachWindow(ANativeWindow* window,
+                                    bool present_detached_drawable);
 #endif  // FML_OS_ANDROID
+
+  //----------------------------------------------------------------------------
+  /// @brief      Discards the drawable that a detached swapchain is keeping
+  ///             to present when it is attached, if any.
+  ///
+  virtual void DiscardDetachedDrawable();
+
+  //----------------------------------------------------------------------------
+  /// @return     If this swapchain is not attached to a window yet. See
+  ///             |CreateDetached|.
+  ///
+  virtual bool IsDetached() const;
+
+  //----------------------------------------------------------------------------
+  /// @return     The size of the drawables of a detached swapchain.
+  ///
+  virtual ISize GetDetachedSize() const;
 
   virtual ~SwapchainVK();
 

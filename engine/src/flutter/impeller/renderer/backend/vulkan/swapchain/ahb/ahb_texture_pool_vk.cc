@@ -86,6 +86,17 @@ void AHBTexturePoolVK::Push(std::shared_ptr<AHBTextureSourceVK> texture,
   pool_.push_back(PoolEntry{std::move(texture), std::move(render_ready_fence)});
 }
 
+void AHBTexturePoolVK::Reserve(size_t count) {
+  size_t size = 0;
+  {
+    Lock lock(pool_mutex_);
+    size = pool_.size();
+  }
+  for (; size < count; size++) {
+    Push(CreateTexture(), {});
+  }
+}
+
 std::shared_ptr<AHBTextureSourceVK> AHBTexturePoolVK::CreateTexture() const {
   TRACE_EVENT0("impeller", "CreateSwapchainTexture");
   auto context = context_.lock();

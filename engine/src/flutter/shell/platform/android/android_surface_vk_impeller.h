@@ -61,10 +61,27 @@ class AndroidSurfaceVKImpeller : public AndroidSurface {
       fml::RefPtr<AndroidNativeWindow> window,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
 
+  // |AndroidSurface|
+  bool PrepareDetachedRendering(
+      const DlISize& size,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
+
+  // |AndroidSurface|
+  void DiscardDetachedFrame() override;
+
+  // |AndroidSurface|
+  AttachResult AttachNativeWindow(
+      fml::RefPtr<AndroidNativeWindow> window,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+      bool present_detached_frame) override;
+
  private:
   std::shared_ptr<impeller::SurfaceContextVK> surface_context_vk_;
   std::shared_ptr<impeller::AiksContext> aiks_context_;
   fml::RefPtr<AndroidNativeWindow> native_window_;
+  // The swapchain that frames are rendered to before there is a native window,
+  // until it is attached to one or replaced. See |PrepareDetachedRendering|.
+  std::weak_ptr<impeller::SwapchainVK> detached_swapchain_;
   bool is_valid_ = false;
 
   FML_DISALLOW_COPY_AND_ASSIGN(AndroidSurfaceVKImpeller);

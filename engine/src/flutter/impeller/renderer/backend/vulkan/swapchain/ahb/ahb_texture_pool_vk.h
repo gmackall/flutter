@@ -104,6 +104,14 @@ class AHBTexturePoolVK
   ///        raster thread on Gralloc Binder IPC + Vulkan external import.
   void PrewarmAsync();
 
+  //----------------------------------------------------------------------------
+  /// @brief      Creates textures ahead of their first use until the pool
+  ///             holds the given number of them.
+  ///
+  /// @param[in]  count  The number of textures the pool should hold.
+  ///
+  void Reserve(size_t count);
+
  private:
   struct PrewarmSlot {
     fml::ManualResetWaitableEvent ready;

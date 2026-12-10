@@ -54,6 +54,41 @@ class PlatformView {
   using AddViewCallback = std::function<void(bool added)>;
   using RemoveViewCallback = std::function<void(bool removed)>;
   using SurfaceFactory = std::function<std::unique_ptr<Surface>()>;
+
+  //----------------------------------------------------------------------------
+  /// @brief      The callbacks for a surface that the rasterizer renders to
+  ///             before the platform view is created. All of them are invoked
+  ///             on the raster task runner. See
+  ///             `Delegate::OnPlatformViewPrewarmSurface`.
+  ///
+  struct PrewarmedSurface {
+    /// Constructs and returns the surface, or nullptr if the platform does not
+    /// support rendering before the platform view is created.
+    SurfaceFactory create;
+    /// Discards the frame that was rendered to the surface, if any, because
+    /// it must not be shown. For example, because it was laid out for
+    /// viewport metrics that have changed since.
+    fml::closure discard_frame;
+    /// Releases the platform resources of the surface. Invoked after the
+    /// surface has been destroyed without the platform view having been
+    /// created.
+    fml::closure abandon;
+  };
+
+  enum class PrewarmedSurfaceAttachResult {
+    /// The prewarmed surface could not be attached to the platform view.
+    kFailed,
+    /// The prewarmed surface renders to the platform view now. No frame has
+    /// been shown yet.
+    kAttached,
+    /// The prewarmed surface renders to the platform view now, and the last
+    /// frame that was rendered to it before is being shown.
+    kAttachedAndPresented,
+  };
+
+  using PrewarmedSurfaceAttacher =
+      std::function<PrewarmedSurfaceAttachResult()>;
+
   //----------------------------------------------------------------------------
   /// @brief      Used to forward events from the platform view to interested
   ///             subsystems. This forwarding is done by the shell which sets
@@ -64,6 +99,8 @@ class PlatformView {
     using AddViewCallback = PlatformView::AddViewCallback;
     using RemoveViewCallback = PlatformView::RemoveViewCallback;
     using SurfaceFactory = PlatformView::SurfaceFactory;
+    using PrewarmedSurface = PlatformView::PrewarmedSurface;
+    using PrewarmedSurfaceAttacher = PlatformView::PrewarmedSurfaceAttacher;
     using KeyDataResponse = std::function<void(bool)>;
     //--------------------------------------------------------------------------
     /// @brief      Notifies the delegate that the platform view was created
@@ -89,6 +126,43 @@ class PlatformView {
     ///
     virtual void OnPlatformViewCreatedDeferred(
         SurfaceFactory surface_factory) = 0;
+
+    //--------------------------------------------------------------------------
+    /// @brief      Notifies the delegate that the platform view is about to
+    ///             be created, and that the platform can already provide a
+    ///             surface to render to. Frames rendered to that surface are
+    ///             not shown until the platform view is created and
+    ///             `OnPlatformViewCreatedWithPrewarmedSurface` attaches the
+    ///             surface to it.
+    ///
+    ///             This lets the rasterizer set up its rendering resources,
+    ///             and render the first frame, while the platform is still
+    ///             creating the platform view.
+    ///
+    /// @param[in]  surface  The callbacks for the surface.
+    ///
+    virtual void OnPlatformViewPrewarmSurface(PrewarmedSurface surface) {}
+
+    //--------------------------------------------------------------------------
+    /// @brief      Notifies the delegate that the platform view was created
+    ///             after `OnPlatformViewPrewarmSurface` was called.
+    ///
+    ///             If the rasterizer is rendering to the prewarmed surface,
+    ///             `attacher` is invoked on the raster task runner to attach
+    ///             that surface to the platform view. Otherwise, or if that
+    ///             fails, the delegate behaves as if
+    ///             `OnPlatformViewCreatedDeferred` was called with
+    ///             `surface_factory`.
+    ///
+    /// @param[in]  attacher          Attaches the prewarmed surface to the
+    ///                               platform view.
+    /// @param[in]  surface_factory   See `OnPlatformViewCreatedDeferred`.
+    ///
+    virtual void OnPlatformViewCreatedWithPrewarmedSurface(
+        PrewarmedSurfaceAttacher attacher,
+        SurfaceFactory surface_factory) {
+      OnPlatformViewCreatedDeferred(std::move(surface_factory));
+    }
 
     //--------------------------------------------------------------------------
     /// @brief      Notifies the delegate that the platform view was destroyed.
@@ -1057,6 +1131,21 @@ class PlatformView {
   ///             `surface_factory` asynchronously on the raster task runner.
   ///
   void NotifyCreatedDeferred(SurfaceFactory surface_factory);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Gives the shell a surface to render to before the platform
+  ///             view is created. See
+  ///             `Delegate::OnPlatformViewPrewarmSurface`.
+  ///
+  void NotifyPrewarmSurface(PrewarmedSurface surface);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Notifies the shell that a platform view has been created
+  ///             after `NotifyPrewarmSurface` was called. See
+  ///             `Delegate::OnPlatformViewCreatedWithPrewarmedSurface`.
+  ///
+  void NotifyCreatedWithPrewarmedSurface(PrewarmedSurfaceAttacher attacher,
+                                         SurfaceFactory surface_factory);
 
   // Called on the raster task runner, as is the `surface_factory` passed to
   // `NotifyCreatedDeferred`.

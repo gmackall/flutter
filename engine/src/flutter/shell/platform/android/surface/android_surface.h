@@ -51,6 +51,51 @@ class AndroidSurface {
 
   virtual void SetupImpellerSurface();
 
+  enum class AttachResult {
+    /// The detached rendering could not be attached to the window.
+    kFailed,
+    /// Frames are rendered to the window now. None has been shown yet.
+    kAttached,
+    /// Frames are rendered to the window now, and the newest frame that was
+    /// rendered before is being shown.
+    kAttachedAndPresented,
+  };
+
+  //----------------------------------------------------------------------------
+  /// @brief      Prepares to render frames of the given size before there is
+  ///             a native window to show them in. After this succeeds,
+  ///             |CreateGPUSurface| returns a surface without
+  ///             |SetNativeWindow| having been called. The frames rendered to
+  ///             that surface are not shown until |AttachNativeWindow|.
+  ///
+  /// @return     If frames can be rendered without a native window.
+  ///
+  virtual bool PrepareDetachedRendering(
+      const DlISize& size,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Discards the newest frame that was rendered without a native
+  ///             window, so that |AttachNativeWindow| does not show it.
+  ///
+  virtual void DiscardDetachedFrame();
+
+  //----------------------------------------------------------------------------
+  /// @brief      Shows the frames of the surface that was created after
+  ///             |PrepareDetachedRendering| in the given native window. If
+  ///             the size of the window is not the size that was prepared
+  ///             for, the frame that was rendered before is discarded.
+  ///
+  /// @param[in]  window                  The native window.
+  /// @param[in]  jni_facade              The JNI facade.
+  /// @param[in]  present_detached_frame  If the newest frame that was rendered
+  ///                                     without the window should be shown.
+  ///
+  virtual AttachResult AttachNativeWindow(
+      fml::RefPtr<AndroidNativeWindow> window,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+      bool present_detached_frame);
+
  protected:
   AndroidSurface();
 };

@@ -1196,6 +1196,10 @@ fml::RefPtr<fml::RasterThreadMerger> Rasterizer::GetRasterThreadMerger() {
   return raster_thread_merger_;
 }
 
+bool Rasterizer::HasSurface() const {
+  return !!surface_;
+}
+
 void Rasterizer::FireNextFrameCallbackIfPresent() {
   if (!next_frame_callback_) {
     return;

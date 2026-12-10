@@ -494,6 +494,22 @@ class Rasterizer final : public SnapshotDelegate,
   void SetNextFrameCallback(const fml::closure& callback);
 
   //----------------------------------------------------------------------------
+  /// @brief      Executes and drops the callback set by
+  ///             |SetNextFrameCallback|, if there is one. The rasterizer does
+  ///             this itself after it renders a layer tree to the on-screen
+  ///             surface. This is for a layer tree that was rendered before
+  ///             the surface was on-screen, and is shown without rendering it
+  ///             again. See |Shell::OnPlatformViewCreatedWithPrewarmedSurface|.
+  ///
+  void FireNextFrameCallbackIfPresent();
+
+  //----------------------------------------------------------------------------
+  /// @return     If the rasterizer has a surface to render to, which is the
+  ///             case between |Setup| and |Teardown|.
+  ///
+  bool HasSurface() const;
+
+  //----------------------------------------------------------------------------
   /// @brief Set the External View Embedder. This is done on shell
   ///        initialization. This is non-null on platforms that support
   ///        embedding externally composited views.
@@ -797,8 +813,6 @@ class Rasterizer final : public SnapshotDelegate,
       std::optional<fml::TimePoint> presentation_time);
 
   ViewRecord& EnsureViewRecord(int64_t view_id);
-
-  void FireNextFrameCallbackIfPresent();
 
   static bool ShouldResubmitFrame(const DoDrawResult& result);
   static DrawStatus ToDrawStatus(DoDrawStatus status);
