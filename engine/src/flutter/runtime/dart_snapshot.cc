@@ -132,8 +132,8 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
         }
       }
     }
-    long majflt_before_dlopen = 0;
 #if defined(OS_ANDROID) || defined(__ANDROID__)
+    long majflt_before_dlopen = 0;
     struct rusage ru_before{};
     if (getrusage(RUSAGE_THREAD, &ru_before) == 0) {
       majflt_before_dlopen = ru_before.ru_majflt;

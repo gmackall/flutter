@@ -457,12 +457,13 @@ TEST_F(ShellTest, AnimatorCommitsOutOfBandFrameWhenDelegateAllows) {
 
   ASSERT_NE(drawn_pipeline, nullptr);
   bool consumed = false;
-  drawn_pipeline->Consume([&](std::unique_ptr<FrameItem> item) {
-    ASSERT_NE(item, nullptr);
-    ASSERT_EQ(item->layer_tree_tasks.size(), 1u);
-    EXPECT_EQ(item->layer_tree_tasks[0]->view_id, kImplicitViewId);
-    consumed = true;
-  });
+  EXPECT_EQ(drawn_pipeline->Consume([&](std::unique_ptr<FrameItem> item) {
+              ASSERT_NE(item, nullptr);
+              ASSERT_EQ(item->layer_tree_tasks.size(), 1u);
+              EXPECT_EQ(item->layer_tree_tasks[0]->view_id, kImplicitViewId);
+              consumed = true;
+            }),
+            PipelineConsumeResult::Done);
   EXPECT_TRUE(consumed);
 }
 
