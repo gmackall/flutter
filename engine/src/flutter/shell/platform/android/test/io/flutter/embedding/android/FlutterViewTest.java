@@ -15,7 +15,9 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -29,7 +31,9 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.ColorSpace;
 import android.graphics.Insets;
 import android.graphics.Rect;
 import android.graphics.Region;
@@ -49,6 +53,7 @@ import android.view.RoundedCorner;
 import android.view.Surface;
 import android.view.View;
 import android.view.ViewStructure;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.view.autofill.AutofillValue;
 import android.widget.FrameLayout;
@@ -64,6 +69,7 @@ import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.dart.DartExecutor;
 import io.flutter.embedding.engine.loader.FlutterLoader;
 import io.flutter.embedding.engine.renderer.FlutterRenderer;
+import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
 import io.flutter.embedding.engine.systemchannels.SettingsChannel;
 import io.flutter.embedding.engine.systemchannels.TextInputChannel;
 import io.flutter.plugin.platform.PlatformViewsController;
@@ -73,11 +79,13 @@ import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.Spy;
@@ -1068,6 +1076,320 @@ public class FlutterViewTest {
   }
 
   @Test
+  @TargetApi(30)
+  @Config(
+      sdk = API_LEVELS.API_30,
+      shadows = {FlutterViewTest.ShadowHardwareBitmap.class})
+  @SuppressLint("WrongCall") /*View#onDraw*/
+  public void flutterImageView_defersCloseUntilFrameCommitAndFlushesOnDetach() {
+    final ImageReader mockReader = mock(ImageReader.class);
+    when(mockReader.getMaxImages()).thenReturn(4);
+
+    final Image image1 = mock(Image.class);
+    final Image image2 = mock(Image.class);
+    final Image image3 = mock(Image.class);
+    final Image image4 = mock(Image.class);
+    for (Image img : Arrays.asList(image1, image2, image3, image4)) {
+      final HardwareBuffer hwBuffer = mock(HardwareBuffer.class);
+      when(hwBuffer.getUsage()).thenReturn(HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
+      when(img.getHardwareBuffer()).thenReturn(hwBuffer);
+    }
+    when(mockReader.acquireLatestImage())
+        .thenReturn(image1)
+        .thenReturn(image2)
+        .thenReturn(image3)
+        .thenReturn(image4);
+
+    final FlutterImageView imageView =
+        spy(new FlutterImageView(ctx, mockReader, FlutterImageView.SurfaceKind.background));
+    final ViewTreeObserver mockObserver = mock(ViewTreeObserver.class);
+    when(mockObserver.isAlive()).thenReturn(true);
+    doReturn(true).when(imageView).isAttachedToWindow();
+    doReturn(mockObserver).when(imageView).getViewTreeObserver();
+    doNothing().when(imageView).invalidate();
+
+    imageView.attachToRenderer(new FlutterRenderer(mock(FlutterJNI.class)));
+
+    // Acquire and draw image1, then acquire image2: image1 should be deferred until frame commit.
+    assertTrue(imageView.acquireLatestImage());
+    imageView.onDraw(mock(Canvas.class));
+    assertTrue(imageView.acquireLatestImage());
+    verify(image1, never()).close();
+
+    ArgumentCaptor<Runnable> commitCaptor = ArgumentCaptor.forClass(Runnable.class);
+    verify(mockObserver, times(1)).registerFrameCommitCallback(commitCaptor.capture());
+    commitCaptor.getValue().run();
+    verify(image1, times(1)).close();
+
+    // Draw image2, acquire image3 (defers image2), draw image3, acquire image4 (evicts image2 and
+    // unregisters its callback immediately to keep the pending-close queue bounded at 1).
+    imageView.onDraw(mock(Canvas.class));
+    assertTrue(imageView.acquireLatestImage());
+    verify(image2, never()).close();
+
+    imageView.onDraw(mock(Canvas.class));
+    assertTrue(imageView.acquireLatestImage());
+    verify(image2, times(1)).close();
+    verify(mockObserver, times(1)).unregisterFrameCommitCallback(any());
+    verify(image3, never()).close();
+
+    // Detaching from window unregisters the remaining pending callback and flushes image3.
+    imageView.onDetachedFromWindow();
+    verify(mockObserver, times(2)).unregisterFrameCommitCallback(any());
+    verify(image3, times(1)).close();
+  }
+
+  @Test
+  public void flutterImageView_resizeIfNeededSwapsSurfaceBeforeClosingOldReader() {
+    final ImageReader mockReader = mock(ImageReader.class);
+    final Image currentImage = mock(Image.class);
+    when(mockReader.getWidth()).thenReturn(100);
+    when(mockReader.getHeight()).thenReturn(100);
+    when(mockReader.getSurface()).thenReturn(mock(Surface.class));
+    when(mockReader.acquireLatestImage()).thenReturn(currentImage).thenReturn(null);
+
+    final FlutterImageView imageView =
+        new FlutterImageView(ctx, mockReader, FlutterImageView.SurfaceKind.background);
+    final FlutterRenderer mockRenderer = mock(FlutterRenderer.class);
+    imageView.attachToRenderer(mockRenderer);
+    assertTrue(imageView.acquireLatestImage());
+    clearInvocations(mockRenderer);
+
+    imageView.resizeIfNeeded(200, 300);
+
+    // swapSurface must complete before closing the active image and old ImageReader so the raster
+    // thread has detached from the old Producer/Surface first.
+    InOrder order = inOrder(mockRenderer, currentImage, mockReader);
+    order.verify(mockRenderer).swapSurface(imageView.getImageReader().getSurface());
+    order.verify(currentImage).close();
+    order.verify(mockReader).close();
+    assertEquals(200, imageView.getImageReader().getWidth());
+    assertEquals(300, imageView.getImageReader().getHeight());
+
+    // Zero/negative dimensions clamp to 1x1 before the no-op check, so repeated (0, 0) calls do
+    // not recreate a 1x1 ImageReader.
+    imageView.resizeIfNeeded(0, 0);
+    final ImageReader oneByOneReader = imageView.getImageReader();
+    assertEquals(1, oneByOneReader.getWidth());
+    assertEquals(1, oneByOneReader.getHeight());
+    clearInvocations(mockRenderer);
+    imageView.resizeIfNeeded(0, 0);
+    assertSame(oneByOneReader, imageView.getImageReader());
+    verify(mockRenderer, never()).swapSurface(any());
+  }
+
+  @Test
+  @TargetApi(30)
+  @Config(
+      sdk = API_LEVELS.API_30,
+      shadows = {FlutterViewTest.ShadowHardwareBitmap.class})
+  @SuppressLint("WrongCall") /*View#onDraw*/
+  public void flutterImageView_onDrawSkipsRedundantBitmapUpdateAndHandlesUndrawnAndDrain() {
+    final ImageReader mockReader = mock(ImageReader.class);
+    when(mockReader.getMaxImages()).thenReturn(4);
+
+    final Image image1 = mock(Image.class);
+    final Image image2 = mock(Image.class);
+    final Image image3 = mock(Image.class);
+    final Image queuedImage = mock(Image.class);
+    for (Image img : Arrays.asList(image1, image2, image3, queuedImage)) {
+      final HardwareBuffer hwBuffer = mock(HardwareBuffer.class);
+      when(hwBuffer.getUsage()).thenReturn(HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
+      when(img.getHardwareBuffer()).thenReturn(hwBuffer);
+    }
+    when(mockReader.acquireLatestImage())
+        .thenReturn(image1)
+        .thenReturn(image2)
+        .thenReturn(image3)
+        .thenReturn(queuedImage)
+        .thenReturn(null);
+
+    final FlutterImageView imageView =
+        spy(new FlutterImageView(ctx, mockReader, FlutterImageView.SurfaceKind.background));
+    final ViewTreeObserver mockObserver = mock(ViewTreeObserver.class);
+    when(mockObserver.isAlive()).thenReturn(true);
+    doReturn(true).when(imageView).isAttachedToWindow();
+    doReturn(mockObserver).when(imageView).getViewTreeObserver();
+    doNothing().when(imageView).invalidate();
+
+    imageView.attachToRenderer(new FlutterRenderer(mock(FlutterJNI.class)));
+
+    // Acquiring image1 without drawing it and then acquiring image2 closes image1 immediately
+    // without registering a frame commit callback.
+    assertTrue(imageView.acquireLatestImage());
+    assertTrue(imageView.acquireLatestImage());
+    verify(image1, times(1)).close();
+    verify(mockObserver, never()).registerFrameCommitCallback(any());
+
+    // Drawing image2 twice without acquiring a newer image wraps its HardwareBuffer only once.
+    imageView.onDraw(mock(Canvas.class));
+    imageView.onDraw(mock(Canvas.class));
+    verify(image2, times(1)).getHardwareBuffer();
+
+    // Acquiring image3 defers closing image2; drainPendingImages() flushes deferred image2 and
+    // drains any unacquired image from the reader.
+    assertTrue(imageView.acquireLatestImage());
+    verify(image2, never()).close();
+    ArgumentCaptor<Runnable> commitCaptor = ArgumentCaptor.forClass(Runnable.class);
+    verify(mockObserver, times(1)).registerFrameCommitCallback(commitCaptor.capture());
+
+    imageView.drainPendingImages();
+    verify(image2, times(1)).close();
+    verify(queuedImage, times(1)).close();
+
+    // Firing a stale captured frame commit callback after drain/flush must be a safe no-op.
+    commitCaptor.getValue().run();
+    verify(image2, times(1)).close();
+  }
+
+  @Test
+  public void flutterImageView_onSizeChangedSwapsOnceAndSkipsSwapWhenPaused() {
+    final ImageReader mockReader = mock(ImageReader.class);
+    when(mockReader.getWidth()).thenReturn(100);
+    when(mockReader.getHeight()).thenReturn(100);
+    when(mockReader.getSurface()).thenReturn(mock(Surface.class));
+
+    final FlutterImageView imageView =
+        new FlutterImageView(ctx, mockReader, FlutterImageView.SurfaceKind.background);
+    final FlutterRenderer mockRenderer = mock(FlutterRenderer.class);
+    imageView.attachToRenderer(mockRenderer);
+    clearInvocations(mockRenderer);
+
+    imageView.onSizeChanged(200, 300, 100, 100);
+    verify(mockRenderer, times(1)).swapSurface(imageView.getImageReader().getSurface());
+
+    imageView.pause();
+    clearInvocations(mockRenderer);
+    imageView.onSizeChanged(300, 400, 200, 300);
+    verify(mockRenderer, never()).swapSurface(any());
+    assertEquals(200, imageView.getImageReader().getWidth());
+    assertEquals(300, imageView.getImageReader().getHeight());
+  }
+
+  @Test
+  public void flutterView_convertToImageViewIsIdempotentAndCancelsPendingRevert() {
+    FlutterSurfaceView surfaceView = spy(new FlutterSurfaceView(ctx));
+    doReturn(true).when(surfaceView).isSurfaceAvailableForRendering();
+    FlutterView flutterView = new FlutterView(ctx, surfaceView);
+    FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
+    FlutterRenderer flutterRenderer = spy(new FlutterRenderer(mockFlutterJni));
+    when(flutterEngine.getRenderer()).thenReturn(flutterRenderer);
+
+    flutterView.attachToFlutterEngine(flutterEngine);
+    flutterView.convertToImageView();
+    FlutterImageView firstImageView = flutterView.getCurrentImageSurface();
+    assertSame(firstImageView, flutterView.renderSurface);
+
+    // Calling convertToImageView again while already converted must not replace the view.
+    flutterView.convertToImageView();
+    assertSame(firstImageView, flutterView.getCurrentImageSurface());
+    assertSame(firstImageView, flutterView.renderSurface);
+
+    // Start reverting, then immediately convert back before the first frame arrives.
+    clearInvocations(flutterRenderer);
+    AtomicInteger onDoneCalls = new AtomicInteger(0);
+    flutterView.revertImageView(onDoneCalls::incrementAndGet);
+    ArgumentCaptor<FlutterUiDisplayListener> listenerCaptor =
+        ArgumentCaptor.forClass(FlutterUiDisplayListener.class);
+    verify(flutterRenderer, times(1)).addIsDisplayingFlutterUiListener(listenerCaptor.capture());
+
+    flutterView.convertToImageView();
+    verify(flutterRenderer, times(1))
+        .removeIsDisplayingFlutterUiListener(listenerCaptor.getValue());
+
+    // Even if the captured listener fires mid-iteration after cancellation, it must be a no-op.
+    listenerCaptor.getValue().onFlutterUiDisplayed();
+    assertEquals(0, onDoneCalls.get());
+    assertTrue(flutterView.renderSurface instanceof FlutterImageView);
+  }
+
+  @Test
+  public void flutterView_revertImageViewWhenPreviousSurfaceUnavailableStopsRenderingImmediately() {
+    FlutterSurfaceView surfaceView = spy(new FlutterSurfaceView(ctx));
+    doReturn(false).when(surfaceView).isSurfaceAvailableForRendering();
+    FlutterView flutterView = new FlutterView(ctx, surfaceView);
+    FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
+    FlutterRenderer flutterRenderer = spy(new FlutterRenderer(mockFlutterJni));
+    when(flutterEngine.getRenderer()).thenReturn(flutterRenderer);
+    when(flutterRenderer.isDisplayingFlutterUi()).thenReturn(true);
+
+    flutterView.attachToFlutterEngine(flutterEngine);
+    flutterView.convertToImageView();
+    clearInvocations(flutterRenderer);
+
+    AtomicInteger onDoneCalls = new AtomicInteger(0);
+    flutterView.revertImageView(onDoneCalls::incrementAndGet);
+
+    verify(flutterRenderer, times(1)).stopRenderingToSurface();
+    assertEquals(1, onDoneCalls.get());
+    assertNull(flutterView.getCurrentImageSurface());
+  }
+
+  @Test
+  public void flutterView_imageRenderModeRevertStillInvokesOnDone() {
+    FlutterImageView imageView = new FlutterImageView(ctx);
+    FlutterView flutterView = new FlutterView(ctx, imageView);
+    FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
+    FlutterRenderer flutterRenderer = spy(new FlutterRenderer(mockFlutterJni));
+    when(flutterEngine.getRenderer()).thenReturn(flutterRenderer);
+
+    flutterView.attachToFlutterEngine(flutterEngine);
+
+    AtomicInteger onDoneCalls = new AtomicInteger(0);
+    flutterView.revertImageView(onDoneCalls::incrementAndGet);
+    assertEquals(1, onDoneCalls.get());
+  }
+
+  @Test
+  public void flutterView_revertListenerStopsRenderingIfSurfaceLostBeforeFirstFrame() {
+    FlutterSurfaceView surfaceView = spy(new FlutterSurfaceView(ctx));
+    doReturn(false).when(surfaceView).isSurfaceAvailableForRendering();
+    FlutterView flutterView = new FlutterView(ctx, surfaceView);
+    FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
+    FlutterRenderer flutterRenderer = spy(new FlutterRenderer(mockFlutterJni));
+    when(flutterEngine.getRenderer()).thenReturn(flutterRenderer);
+    when(flutterRenderer.isDisplayingFlutterUi()).thenReturn(false);
+
+    flutterView.attachToFlutterEngine(flutterEngine);
+    flutterView.convertToImageView();
+    clearInvocations(flutterRenderer);
+
+    AtomicInteger onDoneCalls = new AtomicInteger(0);
+    flutterView.revertImageView(onDoneCalls::incrementAndGet);
+    assertEquals(0, onDoneCalls.get());
+
+    ArgumentCaptor<FlutterUiDisplayListener> listenerCaptor =
+        ArgumentCaptor.forClass(FlutterUiDisplayListener.class);
+    verify(flutterRenderer, times(1)).addIsDisplayingFlutterUiListener(listenerCaptor.capture());
+
+    // When onFlutterUiDisplayed fires while previousRenderSurface is still unavailable, the revert
+    // listener must stop rendering to the ImageReader surface before releasing it.
+    listenerCaptor.getValue().onFlutterUiDisplayed();
+    verify(flutterRenderer, times(1)).stopRenderingToSurface();
+    assertEquals(1, onDoneCalls.get());
+    assertNull(flutterView.getCurrentImageSurface());
+  }
+
+  @Test
+  public void detachFromFlutterEngine_stopsRenderingBeforeDetachingPlatformViews() {
+    FlutterView flutterView = new FlutterView(ctx);
+    FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
+    FlutterRenderer flutterRenderer = spy(new FlutterRenderer(mockFlutterJni));
+    when(flutterEngine.getRenderer()).thenReturn(flutterRenderer);
+    when(flutterEngine.getPlatformViewsController()).thenReturn(platformViewsController);
+    when(flutterEngine.getPlatformViewsController2()).thenReturn(platformViewsController2);
+
+    flutterView.attachToFlutterEngine(flutterEngine);
+    clearInvocations(flutterRenderer, platformViewsController, platformViewsController2);
+    flutterView.detachFromFlutterEngine();
+
+    InOrder order = inOrder(flutterRenderer, platformViewsController, platformViewsController2);
+    order.verify(flutterRenderer).stopRenderingToSurface();
+    order.verify(platformViewsController).detachFromView();
+    order.verify(platformViewsController2).detachFromView();
+  }
+
+  @Test
   public void flutterSurfaceView_GathersTransparentRegion() {
     final Region mockRegion = mock(Region.class);
     final FlutterSurfaceView surfaceView = new FlutterSurfaceView(ctx);
@@ -1616,6 +1938,14 @@ public class FlutterViewTest {
     @Implementation
     public int getWindowSystemUiVisibility() {
       return View.SYSTEM_UI_FLAG_FULLSCREEN;
+    }
+  }
+
+  @Implements(Bitmap.class)
+  public static class ShadowHardwareBitmap {
+    @Implementation
+    public static Bitmap wrapHardwareBuffer(HardwareBuffer hardwareBuffer, ColorSpace colorSpace) {
+      return mock(Bitmap.class);
     }
   }
 

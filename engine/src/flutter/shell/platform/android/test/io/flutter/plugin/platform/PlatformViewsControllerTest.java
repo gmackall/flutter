@@ -1777,6 +1777,206 @@ public class PlatformViewsControllerTest {
   }
 
   @Test
+  @Config(
+      shadows = {
+        ShadowFlutterSurfaceView.class,
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class
+      })
+  public void convertToImageViewIfNeeded_handlesDetachedAndSynchronizationFlag() {
+    final PlatformViewsController controller = new PlatformViewsController();
+    assertFalse(controller.convertToImageViewIfNeeded());
+
+    final FlutterView flutterView = mock(FlutterView.class);
+    controller.attachToView(flutterView);
+    assertTrue(controller.convertToImageViewIfNeeded());
+    assertTrue(controller.convertToImageViewIfNeeded());
+    verify(flutterView, times(1)).convertToImageView();
+
+    controller.detachFromView();
+    clearInvocations(flutterView);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    final FlutterView spyView = spy(attach(jni, controller));
+    controller.attachToView(spyView);
+    synchronizeToNativeViewHierarchy(jni, controller, false);
+    assertTrue(controller.convertToImageViewIfNeeded());
+    verify(spyView, never()).convertToImageView();
+  }
+
+  @Test
+  public void revertImageViewIfNeeded_revertsOnlyWhenConverted() {
+    final PlatformViewsController controller = new PlatformViewsController();
+    final FlutterView flutterView = mock(FlutterView.class);
+    controller.attachToView(flutterView);
+
+    // Not converted yet: must not invoke revertImageView().
+    controller.revertImageViewIfNeeded();
+    verify(flutterView, never()).revertImageView(any());
+
+    // After conversion, revertImageViewIfNeeded() invokes revertImageView() once.
+    assertTrue(controller.convertToImageViewIfNeeded());
+    controller.revertImageViewIfNeeded();
+    controller.revertImageViewIfNeeded();
+    verify(flutterView, times(1)).revertImageView(any());
+  }
+
+  @Test
+  @Config(
+      shadows = {
+        ShadowFlutterSurfaceView.class,
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class
+      })
+  public void hybridCompositionFrame_defersSurfaceTransitionsAndSkipsInlineRevert() {
+    final PlatformViewsController controller = new PlatformViewsController();
+    final int platformViewId = 0;
+
+    final PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    final PlatformView platformView = mock(PlatformView.class);
+    when(platformView.getView()).thenReturn(mock(View.class));
+    when(viewFactory.create(any(), eq(platformViewId), any())).thenReturn(platformView);
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    final FlutterView flutterView = spy(attach(jni, controller));
+    controller.attachToView(flutterView);
+    createPlatformView(jni, controller, platformViewId, "testType", /* hybrid=*/ true);
+
+    // If conversion hasn't happened yet, onDisplayPlatformView inside a hybrid composition commit
+    // defers conversion via post() instead of swapping surfaces synchronously.
+    controller.onBeginHybridCompositionFrame();
+    controller.onDisplayPlatformView(
+        platformViewId,
+        /* x=*/ 0,
+        /* y=*/ 0,
+        /* width=*/ 10,
+        /* height=*/ 10,
+        /* viewWidth=*/ 10,
+        /* viewHeight=*/ 10,
+        new FlutterMutatorsStack());
+    controller.onEndHybridCompositionFrame();
+    verify(flutterView, never()).convertToImageView();
+
+    ArgumentCaptor<Runnable> postCaptor = ArgumentCaptor.forClass(Runnable.class);
+    verify(flutterView, times(1)).post(postCaptor.capture());
+    postCaptor.getValue().run();
+    verify(flutterView, times(1)).convertToImageView();
+
+    // Once converted, if all platform views disappear before onEndHybridCompositionFrame(),
+    // revertImageView() is skipped inline while acquireLatestImageViewFrame() still runs.
+    clearInvocations(flutterView);
+    controller.onBeginHybridCompositionFrame();
+    controller.onEndHybridCompositionFrame();
+    verify(flutterView, never()).revertImageView(any());
+    verify(flutterView, times(1)).acquireLatestImageViewFrame();
+  }
+
+  @Test
+  @Config(
+      shadows = {
+        ShadowFlutterSurfaceView.class,
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class
+      })
+  public void hybridCompositionFrame_deduplicatesAndCancelsPendingConvertPost() {
+    final PlatformViewsController controller = new PlatformViewsController();
+    final int platformViewId0 = 0;
+    final int platformViewId1 = 1;
+
+    final PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    when(viewFactory.create(any(), eq(platformViewId0), any()))
+        .thenAnswer(
+            inv -> {
+              PlatformView pv = mock(PlatformView.class);
+              when(pv.getView()).thenReturn(mock(View.class));
+              return pv;
+            });
+    when(viewFactory.create(any(), eq(platformViewId1), any()))
+        .thenAnswer(
+            inv -> {
+              PlatformView pv = mock(PlatformView.class);
+              when(pv.getView()).thenReturn(mock(View.class));
+              return pv;
+            });
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    final FlutterView flutterView = spy(attach(jni, controller));
+    controller.attachToView(flutterView);
+    createPlatformView(jni, controller, platformViewId0, "testType", /* hybrid=*/ true);
+    createPlatformView(jni, controller, platformViewId1, "testType", /* hybrid=*/ true);
+
+    // Two platform views in the same uncommitted hybrid frame must post conversion only once.
+    controller.onBeginHybridCompositionFrame();
+    controller.onDisplayPlatformView(
+        platformViewId0, 0, 0, 10, 10, 10, 10, new FlutterMutatorsStack());
+    controller.onDisplayPlatformView(
+        platformViewId1, 10, 10, 10, 10, 10, 10, new FlutterMutatorsStack());
+    controller.onEndHybridCompositionFrame();
+
+    ArgumentCaptor<Runnable> postCaptor = ArgumentCaptor.forClass(Runnable.class);
+    verify(flutterView, times(1)).post(postCaptor.capture());
+
+    // Reverting cancels the pending posted runnable so running it later is a no-op.
+    controller.revertImageViewIfNeeded();
+    verify(flutterView, times(1)).removeCallbacks(postCaptor.getValue());
+    postCaptor.getValue().run();
+    verify(flutterView, never()).convertToImageView();
+
+    // Detaching also cancels a pending posted conversion runnable.
+    clearInvocations(flutterView);
+    controller.onBeginHybridCompositionFrame();
+    controller.onDisplayPlatformView(
+        platformViewId0, 0, 0, 10, 10, 10, 10, new FlutterMutatorsStack());
+    controller.onEndHybridCompositionFrame();
+    ArgumentCaptor<Runnable> detachPostCaptor = ArgumentCaptor.forClass(Runnable.class);
+    verify(flutterView, times(1)).post(detachPostCaptor.capture());
+    controller.detachFromView();
+    verify(flutterView, times(1)).removeCallbacks(detachPostCaptor.getValue());
+    detachPostCaptor.getValue().run();
+    verify(flutterView, never()).convertToImageView();
+  }
+
+  @Test
+  public void createOverlaySurface_returnsNullWhenDetached() {
+    final PlatformViewsController controller = new PlatformViewsController();
+    assertNull(controller.createOverlaySurface());
+  }
+
+  @Test
+  public void destroyOverlaySurfaces_avoidsDoubleCloseIgnoresStaleDisplayAndPrunesOnFinishFrame() {
+    final PlatformViewsController controller = new PlatformViewsController();
+    final FlutterView flutterView = mock(FlutterView.class);
+    controller.attachToView(flutterView);
+
+    final PlatformOverlayView overlayView = mock(PlatformOverlayView.class);
+    final FlutterOverlaySurface surface = controller.createOverlaySurface(overlayView);
+    final int overlayId = surface.getId();
+
+    controller.destroyOverlaySurfaces();
+    controller.destroyOverlaySurfaces();
+    verify(overlayView, times(1)).detachFromRenderer();
+    verify(overlayView, times(1)).closeImageReader();
+
+    // Stale display calls for a tombstoned overlay must be ignored.
+    controller.onDisplayOverlaySurface(overlayId, 0, 0, 10, 10);
+    verify(flutterView, never()).addView(overlayView);
+
+    // Next frame commit prunes the destroyed overlay from FlutterView and overlayLayerViews.
+    controller.onBeginHybridCompositionFrame();
+    controller.onEndHybridCompositionFrame();
+    verify(flutterView, times(1)).removeView(overlayView);
+    assertEquals(0, controller.getOverlayLayerViews().size());
+  }
+
+  @Test
   @Config(shadows = {ShadowFlutterSurfaceView.class, ShadowFlutterJNI.class})
   public void destroyOverlaySurfaces_doesNotRemoveOverlayView() {
     final PlatformViewsController platformViewsController = new PlatformViewsController();

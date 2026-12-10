@@ -129,6 +129,10 @@ class MockPlatformViewAndroidJNI : public PlatformViewAndroidJNI {
               (override));
   MOCK_METHOD(void, FlutterViewBeginFrame, (), (override));
   MOCK_METHOD(void, FlutterViewEndFrame, (), (override));
+  MOCK_METHOD(void, FlutterViewBeginHybridCompositionFrame, (), (override));
+  MOCK_METHOD(void, FlutterViewEndHybridCompositionFrame, (), (override));
+  MOCK_METHOD(bool, FlutterViewConvertToImageView, (), (override));
+  MOCK_METHOD(void, FlutterViewRevertImageView, (), (override));
   MOCK_METHOD(std::unique_ptr<PlatformViewAndroidJNI::OverlayMetadata>,
               FlutterViewCreateOverlaySurface,
               (),

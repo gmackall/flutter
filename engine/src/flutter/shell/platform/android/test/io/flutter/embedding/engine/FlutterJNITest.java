@@ -268,6 +268,59 @@ public class FlutterJNITest {
   }
 
   @Test
+  public void onBeginHybridCompositionFrame_callsPlatformViewsController() {
+    PlatformViewsController platformViewsController = mock(PlatformViewsController.class);
+
+    FlutterJNI flutterJNI = new FlutterJNI();
+    flutterJNI.setPlatformViewsController(platformViewsController);
+
+    flutterJNI.onBeginHybridCompositionFrame();
+
+    verify(platformViewsController, times(1)).onBeginHybridCompositionFrame();
+  }
+
+  @Test
+  public void onEndHybridCompositionFrame_callsPlatformViewsController() {
+    PlatformViewsController platformViewsController = mock(PlatformViewsController.class);
+
+    FlutterJNI flutterJNI = new FlutterJNI();
+    flutterJNI.setPlatformViewsController(platformViewsController);
+
+    flutterJNI.onEndHybridCompositionFrame();
+
+    verify(platformViewsController, times(1)).onEndHybridCompositionFrame();
+  }
+
+  @Test
+  public void convertToImageView_callsPlatformViewsController() {
+    FlutterJNI flutterJNI = new FlutterJNI();
+    PlatformViewsController platformViewsController = mock(PlatformViewsController.class);
+    when(platformViewsController.convertToImageViewIfNeeded()).thenReturn(true);
+    flutterJNI.setPlatformViewsController(platformViewsController);
+
+    assertTrue(flutterJNI.convertToImageView());
+    verify(platformViewsController, times(1)).convertToImageViewIfNeeded();
+  }
+
+  @Test(expected = RuntimeException.class)
+  public void convertToImageView_throwsWithoutPlatformViewsController() {
+    FlutterJNI flutterJNI = new FlutterJNI();
+    flutterJNI.convertToImageView();
+  }
+
+  @Test
+  public void revertImageView_callsPlatformViewsController() {
+    PlatformViewsController platformViewsController = mock(PlatformViewsController.class);
+
+    FlutterJNI flutterJNI = new FlutterJNI();
+    flutterJNI.setPlatformViewsController(platformViewsController);
+
+    flutterJNI.revertImageView();
+
+    verify(platformViewsController, times(1)).revertImageViewIfNeeded();
+  }
+
+  @Test
   public void createOverlaySurface_callsPlatformViewsController() {
     PlatformViewsController platformViewsController = mock(PlatformViewsController.class);
 

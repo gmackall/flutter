@@ -2,18 +2,41 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
 #include "flutter/shell/platform/android/external_view_embedder/surface_pool.h"
 
 #include "flutter/fml/make_copyable.h"
+#include "flutter/fml/synchronization/waitable_event.h"
+#include "flutter/fml/thread.h"
 #include "flutter/shell/platform/android/jni/jni_mock.h"
 #include "flutter/shell/platform/android/surface/android_surface_mock.h"
+#include "flutter/testing/post_task_sync.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "third_party/skia/include/gpu/ganesh/GrDirectContext.h"
 
 namespace flutter {
 namespace testing {
+
+namespace {
+
+template <typename Predicate>
+bool WaitUntil(Predicate&& pred,
+               std::chrono::seconds timeout = std::chrono::seconds(5)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+}  // namespace
 
 using ::testing::_;
 using ::testing::ByMove;
@@ -564,6 +587,262 @@ TEST(SurfacePool, DoesNotDestroyLayersFrameSizeChangedNew) {
   ASSERT_TRUE(pool->GetUnusedLayers().empty());
   ASSERT_TRUE(pool->HasLayers());
   ASSERT_EQ(layer_1, layer_2);
+}
+
+TEST(SurfacePool,
+     GetLayerPreemptedByPlatformWaitReturnsNullAndPreservesPendingDestroy) {
+  auto pool = std::make_shared<SurfacePool>(/*use_new_surface_methods=*/false);
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto gr_context = GrDirectContext::MakeMock(nullptr);
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  auto window = fml::MakeRefCounted<AndroidNativeWindow>(nullptr);
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([gr_context, window]() {
+        auto android_surface_mock = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface_mock, CreateGPUSurface(gr_context.get()))
+            .WillRepeatedly(Return(ByMove(nullptr)));
+        EXPECT_CALL(*android_surface_mock, SetNativeWindow(window, _))
+            .WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface_mock, IsValid())
+            .WillRepeatedly(Return(true));
+        return android_surface_mock;
+      });
+
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+
+  // Allocate one layer and take it so pending_java_destroy is true.
+  EXPECT_CALL(*jni_mock, FlutterViewCreateOverlaySurface())
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, window))));
+  PostTaskSync(raster_thread.GetTaskRunner(), [&]() {
+    auto layer =
+        pool->GetLayer(gr_context.get(), *android_context, jni_mock,
+                       surface_factory, platform_thread.GetTaskRunner());
+    ASSERT_NE(layer, nullptr);
+    ASSERT_EQ(1UL, pool->TakeLayers().size());
+    ASSERT_TRUE(pool->HasPendingDestroy());
+  });
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Platform thread enters a blocking fml wait (simulating NotifyDestroyed /
+  // NotifySurfaceWindowChanged).
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent release_platform;
+  platform_thread.GetTaskRunner()->PostTask([&]() {
+    platform_blocked.Signal();
+    release_platform.Wait();
+  });
+  platform_blocked.Wait();
+  ASSERT_TRUE(WaitUntil([&]() {
+    return platform_thread.GetTaskRunner()
+        ->GetWaitPreemptorForTesting()
+        ->IsPreempted();
+  }));
+
+  // GetLayer on raster must immediately preempt, return nullptr, invoke no JNI,
+  // and preserve pending_java_destroy.
+  EXPECT_CALL(*jni_mock, FlutterViewDestroyOverlaySurfaces()).Times(0);
+  EXPECT_CALL(*jni_mock, FlutterViewCreateOverlaySurface()).Times(0);
+  bool was_preempted = false;
+  std::shared_ptr<OverlayLayer> preempted_layer;
+  fml::AutoResetWaitableEvent raster_done;
+  raster_thread.GetTaskRunner()->PostTask([&]() {
+    preempted_layer = pool->GetLayer(
+        gr_context.get(), *android_context, jni_mock, surface_factory,
+        platform_thread.GetTaskRunner(), &was_preempted);
+    raster_done.Signal();
+  });
+  ASSERT_FALSE(raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  EXPECT_TRUE(was_preempted);
+  EXPECT_EQ(preempted_layer, nullptr);
+  EXPECT_TRUE(pool->HasPendingDestroy());
+
+  release_platform.Signal();
+  PostTaskSync(platform_thread.GetTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Subsequent DestroyLayers flushes the preserved pending destroy.
+  EXPECT_CALL(*jni_mock, FlutterViewDestroyOverlaySurfaces()).Times(1);
+  PostTaskSync(platform_thread.GetTaskRunner(),
+               [&]() { pool->DestroyLayers(jni_mock); });
+}
+
+TEST(SurfacePool, GetLayerNullWindowReturnsNullWithoutCrashing) {
+  auto pool = std::make_unique<SurfacePool>(/*use_new_surface_methods=*/false);
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto gr_context = GrDirectContext::MakeMock(nullptr);
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  auto surface_factory = std::make_shared<TestAndroidSurfaceFactory>([]() {
+    ADD_FAILURE() << "CreateSurface should not run when Java overlay is null";
+    return nullptr;
+  });
+
+  EXPECT_CALL(*jni_mock, FlutterViewCreateOverlaySurface())
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, nullptr))));
+
+  bool was_preempted = true;
+  auto layer = pool->GetLayer(gr_context.get(), *android_context, jni_mock,
+                              surface_factory, nullptr, &was_preempted);
+  EXPECT_EQ(layer, nullptr);
+  EXPECT_FALSE(was_preempted);
+  EXPECT_FALSE(pool->HasLayers());
+}
+
+TEST(SurfacePool,
+     DestroyLayersOffPlatformThreadPreemptedStillDestroysAsynchronously) {
+  auto pool = std::make_shared<SurfacePool>(/*use_new_surface_methods=*/false);
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto gr_context = GrDirectContext::MakeMock(nullptr);
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  auto window = fml::MakeRefCounted<AndroidNativeWindow>(nullptr);
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([gr_context, window]() {
+        auto android_surface_mock = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface_mock, CreateGPUSurface(gr_context.get()))
+            .WillOnce(Return(ByMove(nullptr)));
+        EXPECT_CALL(*android_surface_mock, SetNativeWindow(window, _))
+            .WillOnce(Return(true));
+        EXPECT_CALL(*android_surface_mock, IsValid()).WillOnce(Return(true));
+        return android_surface_mock;
+      });
+
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+
+  EXPECT_CALL(*jni_mock, FlutterViewCreateOverlaySurface())
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, window))));
+  PostTaskSync(raster_thread.GetTaskRunner(), [&]() {
+    ASSERT_NE(pool->GetLayer(gr_context.get(), *android_context, jni_mock,
+                             surface_factory, platform_thread.GetTaskRunner()),
+              nullptr);
+  });
+
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent release_platform;
+  platform_thread.GetTaskRunner()->PostTask([&]() {
+    platform_blocked.Signal();
+    release_platform.Wait();
+  });
+  platform_blocked.Wait();
+  ASSERT_TRUE(WaitUntil([&]() {
+    return platform_thread.GetTaskRunner()
+        ->GetWaitPreemptorForTesting()
+        ->IsPreempted();
+  }));
+
+  fml::AutoResetWaitableEvent java_destroyed;
+  EXPECT_CALL(*jni_mock, FlutterViewDestroyOverlaySurfaces()).WillOnce([&]() {
+    java_destroyed.Signal();
+  });
+
+  // Calling DestroyLayers from raster while platform is blocked must return
+  // immediately without deadlocking, and still run Java cleanup once platform
+  // unblocks.
+  fml::AutoResetWaitableEvent destroy_returned;
+  raster_thread.GetTaskRunner()->PostTask([&]() {
+    pool->DestroyLayers(jni_mock, platform_thread.GetTaskRunner());
+    destroy_returned.Signal();
+  });
+  ASSERT_FALSE(
+      destroy_returned.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  EXPECT_FALSE(pool->HasLayers());
+
+  release_platform.Signal();
+  ASSERT_FALSE(java_destroyed.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+}
+
+TEST(SurfacePool, GetLayerDestroysStaleOverlayIfGenerationChangesMidCreation) {
+  auto pool = std::make_shared<SurfacePool>(/*use_new_surface_methods=*/false);
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto gr_context = GrDirectContext::MakeMock(nullptr);
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  auto window = fml::MakeRefCounted<AndroidNativeWindow>(nullptr);
+  auto surface_factory = std::make_shared<TestAndroidSurfaceFactory>([]() {
+    ADD_FAILURE() << "CreateSurface should not run for a stale overlay";
+    return nullptr;
+  });
+
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+
+  // Simulate TakeLayers()/generation bump occurring while
+  // FlutterViewCreateOverlaySurface is running on the platform thread.
+  {
+    ::testing::InSequence seq;
+    EXPECT_CALL(*jni_mock, FlutterViewCreateOverlaySurface())
+        .WillOnce([pool, window]() {
+          // Bump generation mid-creation.
+          (void)pool->TakeLayers();
+          return std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, window);
+        });
+    EXPECT_CALL(*jni_mock, FlutterViewDestroyOverlaySurfaces()).Times(1);
+  }
+
+  std::shared_ptr<OverlayLayer> layer;
+  PostTaskSync(raster_thread.GetTaskRunner(), [&]() {
+    layer = pool->GetLayer(gr_context.get(), *android_context, jni_mock,
+                           surface_factory, platform_thread.GetTaskRunner());
+  });
+  EXPECT_EQ(layer, nullptr);
+  EXPECT_FALSE(pool->HasLayers());
+  EXPECT_FALSE(pool->HasPendingDestroy());
+}
+
+TEST(SurfacePool,
+     GetLayerDestroysStaleOverlayIfGenerationChangesDuringSurfaceSetup) {
+  auto pool = std::make_shared<SurfacePool>(/*use_new_surface_methods=*/false);
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto gr_context = GrDirectContext::MakeMock(nullptr);
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  auto window = fml::MakeRefCounted<AndroidNativeWindow>(nullptr);
+
+  // Generation changes on another thread while CreateSurface() runs on raster
+  // (after FlutterViewCreateOverlaySurface has already returned).
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([pool, gr_context, window]() {
+        auto android_surface_mock = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface_mock, CreateGPUSurface(gr_context.get()))
+            .WillOnce(Return(ByMove(nullptr)));
+        EXPECT_CALL(*android_surface_mock, SetNativeWindow(window, _))
+            .WillOnce(Return(true));
+        EXPECT_CALL(*android_surface_mock, IsValid()).WillOnce(Return(true));
+        (void)pool->TakeLayers();
+        return android_surface_mock;
+      });
+
+  fml::Thread platform_thread("platform");
+  fml::Thread raster_thread("raster");
+
+  {
+    ::testing::InSequence seq;
+    EXPECT_CALL(*jni_mock, FlutterViewCreateOverlaySurface())
+        .WillOnce(Return(
+            ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+                0, window))));
+    EXPECT_CALL(*jni_mock, FlutterViewDestroyOverlaySurfaces()).Times(1);
+  }
+
+  std::shared_ptr<OverlayLayer> layer;
+  PostTaskSync(raster_thread.GetTaskRunner(), [&]() {
+    layer = pool->GetLayer(gr_context.get(), *android_context, jni_mock,
+                           surface_factory, platform_thread.GetTaskRunner());
+  });
+  PostTaskSync(platform_thread.GetTaskRunner(), []() {});
+  EXPECT_EQ(layer, nullptr);
+  EXPECT_FALSE(pool->HasLayers());
+  EXPECT_FALSE(pool->HasPendingDestroy());
 }
 
 }  // namespace testing
