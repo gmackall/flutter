@@ -1695,15 +1695,41 @@ mixin WidgetsBinding
     );
   }
 
+  List<VoidCallback>? _pendingAttachRootWidgets;
+
   /// Schedules a [Timer] for attaching the root widget.
   ///
   /// This is called by [runApp] to configure the widget tree. Consider using
   /// [attachRootWidget] if you want to build the widget tree synchronously.
   @protected
   void scheduleAttachRootWidget(Widget rootWidget) {
-    Timer.run(() {
+    var attached = false;
+    void attach() {
+      if (attached) {
+        return;
+      }
+      attached = true;
+      _pendingAttachRootWidgets?.remove(attach);
+      if (_pendingAttachRootWidgets?.isEmpty ?? false) {
+        _pendingAttachRootWidgets = null;
+      }
       attachRootWidget(rootWidget);
-    });
+    }
+
+    (_pendingAttachRootWidgets ??= <VoidCallback>[]).add(attach);
+    Timer.run(attach);
+  }
+
+  @override
+  void flushPendingWarmUpFramePreparation() {
+    final List<VoidCallback>? pending = _pendingAttachRootWidgets;
+    if (pending == null || pending.isEmpty) {
+      return;
+    }
+    _pendingAttachRootWidgets = null;
+    for (final VoidCallback attach in pending) {
+      attach();
+    }
   }
 
   /// Takes a widget and attaches it to the [rootElement], creating it if

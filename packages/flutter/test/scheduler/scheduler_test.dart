@@ -358,6 +358,51 @@ void main() {
 
     assert(!scheduler.hasScheduledFrame);
   });
+
+  test('Engine frame arriving before unstarted warm-up frame adopts it synchronously', () async {
+    expect(scheduler.schedulerPhase, SchedulerPhase.idle);
+    final timers = <VoidCallback>[];
+    var beginCount = 0;
+    var drawCount = 0;
+    scheduler.additionalHandleBeginFrame = () => beginCount++;
+    scheduler.additionalHandleDrawFrame = () => drawCount++;
+    addTearDown(() {
+      scheduler.additionalHandleBeginFrame = null;
+      scheduler.additionalHandleDrawFrame = null;
+      scheduler.handleEventLoopCallback();
+    });
+
+    final timerInterceptor = ZoneSpecification(
+      createTimer:
+          (Zone self, ZoneDelegate parent, Zone zone, Duration duration, void Function() callback) {
+            timers.add(callback);
+            return DummyTimer();
+          },
+    );
+
+    runZoned<void>(scheduler.scheduleWarmUpFrame, zoneSpecification: timerInterceptor);
+    expect(timers.length, 2);
+
+    // Calling scheduleFrame before the warm-up timers start marks a frame as
+    // scheduled without disrupting the queued warm-up frame.
+    scheduler.scheduleFrame();
+    expect(scheduler.hasScheduledFrame, isTrue);
+
+    // Simulate an engine frame arriving before the warm-up timers fire.
+    scheduler.registerFrameCallbacks();
+    SchedulerBinding.instance.platformDispatcher.onBeginFrame!(const Duration(milliseconds: 16));
+    SchedulerBinding.instance.platformDispatcher.onDrawFrame!();
+
+    expect(beginCount, 1);
+    expect(drawCount, 1);
+
+    // Firing the stale queued warm-up timers afterward is a safe no-op.
+    for (final timer in timers) {
+      timer();
+    }
+    expect(beginCount, 1);
+    expect(drawCount, 1);
+  });
 }
 
 class DummyTimer implements Timer {

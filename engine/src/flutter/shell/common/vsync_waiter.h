@@ -75,11 +75,20 @@ class VsyncWaiter : public std::enable_shared_from_this<VsyncWaiter> {
                     fml::TimePoint frame_target_time);
 
  private:
+  struct PendingUiCallback {
+    std::mutex mutex;
+    Callback callback;
+    fml::TimePoint frame_start_time;
+    fml::TimePoint frame_target_time;
+    uint64_t flow_identifier = 0;
+  };
+
   void PauseDartEventLoopTasks();
   static void ResumeDartEventLoopTasks(fml::TaskQueueId ui_task_queue_id);
 
   std::mutex callback_mutex_;
   Callback callback_;
+  std::shared_ptr<PendingUiCallback> queued_callback_;
 
   FML_DISALLOW_COPY_AND_ASSIGN(VsyncWaiter);
 };

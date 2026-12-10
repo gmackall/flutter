@@ -478,6 +478,54 @@ TEST_F(ShellTest, AnimatorBeginsScheduledFrameNowWithoutVsync) {
   PostTaskSync(task_runners.GetUITaskRunner(), [&] { animator.reset(); });
 }
 
+TEST_F(ShellTest, AnimatorBeginsScheduledFrameNowStealsQueuedVsyncCallback) {
+  FakeAnimatorDelegate delegate;
+  TaskRunners task_runners = {
+      "test",
+      CreateNewThread(),  // platform
+      CreateNewThread(),  // raster
+      CreateNewThread(),  // ui
+      CreateNewThread()   // io
+  };
+
+  auto clock = std::make_shared<ShellTestVsyncClock>();
+  std::shared_ptr<Animator> animator;
+
+  PostTaskSync(task_runners.GetUITaskRunner(), [&] {
+    auto vsync_waiter = static_cast<std::unique_ptr<VsyncWaiter>>(
+        std::make_unique<ShellTestVsyncWaiter>(task_runners, clock));
+    animator = std::make_unique<Animator>(delegate, task_runners,
+                                          std::move(vsync_waiter));
+  });
+
+  EXPECT_CALL(delegate, OnAnimatorUpdateLatestFrameTargetTime);
+  {
+    ::testing::InSequence seq;
+    EXPECT_CALL(delegate, OnAnimatorBeginFrame).WillOnce([&] {
+      auto layer_tree = std::make_unique<LayerTree>(nullptr, DlISize(600, 800));
+      animator->Render(kImplicitViewId, std::move(layer_tree), 1.0);
+    });
+    EXPECT_CALL(delegate, OnAnimatorDraw);
+    EXPECT_CALL(delegate, OnAnimatorFrameBuilt);
+  }
+
+  // Request a frame on the UI thread, then fire the vsync while the UI thread
+  // is still busy (simulating VsyncFireCallback posting behind Choreographer
+  // doFrame) before BeginScheduledFrameNow steals and runs it synchronously.
+  PostTaskSync(task_runners.GetUITaskRunner(), [&] {
+    animator->RequestFrame();
+    clock->SimulateVSync();
+    EXPECT_TRUE(animator->BeginScheduledFrameNow());
+    ::testing::Mock::VerifyAndClearExpectations(&delegate);
+    EXPECT_FALSE(animator->BeginScheduledFrameNow());
+  });
+
+  // The already-posted VsyncProcessCallback runs later as a safe no-op.
+  EXPECT_CALL(delegate, OnAnimatorBeginFrame).Times(0);
+  PostTaskSync(task_runners.GetUITaskRunner(), [] {});
+  PostTaskSync(task_runners.GetUITaskRunner(), [&] { animator.reset(); });
+}
+
 }  // namespace testing
 }  // namespace flutter
 
