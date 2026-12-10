@@ -134,6 +134,10 @@ class Paragraph {
   // before Painting and getting any statistics from this class.
   virtual void Layout(double width) = 0;
 
+  // Enqueues shaped glyph runs for asynchronous background strike pre-warming
+  // during initial startup when Impeller is active.
+  virtual void PrewarmStartupGlyphs(float device_pixel_ratio) {}
+
   // Paints the laid out text onto the supplied DisplayListBuilder at
   // (x, y) offset from the origin. Only valid after Layout() is called.
   virtual bool Paint(flutter::DisplayListBuilder* builder,

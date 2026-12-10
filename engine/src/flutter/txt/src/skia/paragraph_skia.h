@@ -50,6 +50,8 @@ class ParagraphSkia : public Paragraph {
 
   void Layout(double width) override;
 
+  void PrewarmStartupGlyphs(float device_pixel_ratio) override;
+
   bool Paint(flutter::DisplayListBuilder* builder, double x, double y) override;
 
   std::vector<TextBox> GetRectsForRange(

@@ -32,6 +32,7 @@
 #include "impeller/renderer/command_buffer.h"
 #include "impeller/renderer/render_pass.h"
 #include "impeller/renderer/render_target.h"
+#include "impeller/typographer/backends/skia/startup_glyph_prewarmer.h"
 #include "impeller/typographer/backends/skia/typeface_skia.h"
 #include "impeller/typographer/font_glyph_pair.h"
 #include "impeller/typographer/glyph.h"
@@ -1137,6 +1138,7 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
     const std::shared_ptr<GlyphAtlasContext>& atlas_context,
     const std::vector<RenderableText>& renderable_texts) const {
   TRACE_EVENT0("impeller", __FUNCTION__);
+  StartupGlyphPrewarmer::OnRasterCreateGlyphAtlas();
   if (!IsValid()) {
     return nullptr;
   }
@@ -1300,7 +1302,11 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
   descriptor.storage_mode = StorageMode::kDevicePrivate;
   descriptor.usage = TextureUsage::kShaderRead;
   std::shared_ptr<Texture> new_texture =
-      context.GetResourceAllocator()->CreateTexture(descriptor);
+      atlas_context->TakePreallocatedTexture(descriptor.size,
+                                             descriptor.format);
+  if (!new_texture) {
+    new_texture = context.GetResourceAllocator()->CreateTexture(descriptor);
+  }
   if (!new_texture) {
     // Keep rendering from the last atlas. Glyphs that couldn't be added are
     // skipped.

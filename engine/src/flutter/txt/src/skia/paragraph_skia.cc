@@ -10,6 +10,7 @@
 #include "display_list/dl_text_skia.h"
 #include "display_list/geometry/dl_geometry_conversions.h"
 #include "fml/logging.h"
+#include "impeller/typographer/backends/skia/startup_glyph_prewarmer.h"
 #include "impeller/typographer/backends/skia/text_frame_skia.h"
 #include "third_party/skia/include/core/SkMatrix.h"
 #include "third_party/skia/src/core/SkTextBlobPriv.h"  // nogncheck
@@ -89,9 +90,22 @@ class DisplayListParagraphPainter : public skt::ParagraphPainter {
         builder_->DrawPath(DlPath(transformed), dl_paints_[paint_id]);
         return;
       }
-      builder_->DrawText(
-          DlTextImpeller::Make(impeller::MakeTextFrameFromTextBlobSkia(blob)),
-          x, y, dl_paints_[paint_id]);
+      auto text_frame = impeller::MakeTextFrameFromTextBlobSkia(blob);
+      if (impeller::StartupGlyphPrewarmer::IsActive()) {
+        const float dpr =
+            impeller::StartupGlyphPrewarmer::CurrentPaintDevicePixelRatio();
+        if (dpr > 0.0f &&
+            dl_paints_[paint_id].getDrawStyle() != DlDrawStyle::kStroke) {
+          const impeller::Matrix approx_transform =
+              impeller::Matrix::MakeScale({dpr, dpr, 1.0f}) *
+              builder_->GetMatrix() *
+              impeller::Matrix::MakeTranslation({x, y, 0.0f});
+          impeller::StartupGlyphPrewarmer::EnqueuePaintTextFrame(
+              text_frame, approx_transform);
+        }
+      }
+      builder_->DrawText(DlTextImpeller::Make(std::move(text_frame)), x, y,
+                         dl_paints_[paint_id]);
       return;
     }
 #endif  // IMPELLER_SUPPORTS_RENDERING
@@ -295,6 +309,34 @@ void ParagraphSkia::Layout(double width) {
   line_metrics_.reset();
   line_metrics_styles_.clear();
   paragraph_->layout(width);
+}
+
+void ParagraphSkia::PrewarmStartupGlyphs(float device_pixel_ratio) {
+  if (!impeller_enabled_ || device_pixel_ratio <= 0.0f ||
+      !impeller::StartupGlyphPrewarmer::IsActive()) {
+    return;
+  }
+  std::vector<impeller::StartupGlyphPrewarmer::LayoutRun> runs;
+  paragraph_->visit(
+      [&runs](int /*line_number*/,
+              const skt::Paragraph::VisitorInfo* info) {
+        if (!info || info->count <= 0 || !info->glyphs ||
+            !info->font.getTypeface()) {
+          return;
+        }
+        impeller::StartupGlyphPrewarmer::LayoutRun run;
+        run.typeface = info->font.refTypeface();
+        run.point_size = info->font.getSize();
+        run.scale_x = info->font.getScaleX();
+        run.skew_x = info->font.getSkewX();
+        run.embolden = info->font.isEmbolden();
+        run.glyphs.assign(info->glyphs, info->glyphs + info->count);
+        runs.push_back(std::move(run));
+      });
+  if (!runs.empty()) {
+    impeller::StartupGlyphPrewarmer::EnqueueLayoutRuns(std::move(runs),
+                                                       device_pixel_ratio);
+  }
 }
 
 bool ParagraphSkia::Paint(DisplayListBuilder* builder, double x, double y) {

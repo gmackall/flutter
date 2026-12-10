@@ -4,10 +4,14 @@
 
 #include "flutter/lib/ui/text/paragraph.h"
 
+#include "flutter/common/constants.h"
 #include "flutter/common/settings.h"
 #include "flutter/common/task_runners.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/task_runner.h"
+#include "flutter/lib/ui/ui_dart_state.h"
+#include "flutter/lib/ui/window/platform_configuration.h"
+#include "impeller/typographer/backends/skia/startup_glyph_prewarmer.h"
 #include "third_party/dart/runtime/include/dart_api.h"
 #include "third_party/skia/modules/skparagraph/include/DartTypes.h"
 #include "third_party/skia/modules/skparagraph/include/Paragraph.h"
@@ -58,8 +62,36 @@ bool Paragraph::didExceedMaxLines() {
   return m_paragraph_->DidExceedMaxLines();
 }
 
+namespace {
+
+float GetStartupGlyphPrewarmDpr() {
+  if (!impeller::StartupGlyphPrewarmer::IsActive()) {
+    return 0.0f;
+  }
+  UIDartState* dart_state = UIDartState::Current();
+  if (!dart_state || !dart_state->IsImpellerEnabled()) {
+    return 0.0f;
+  }
+  PlatformConfiguration* platform_config = dart_state->platform_configuration();
+  if (!platform_config) {
+    return 0.0f;
+  }
+  const ViewportMetrics* metrics =
+      platform_config->GetMetrics(kFlutterImplicitViewId);
+  if (!metrics || metrics->device_pixel_ratio <= 0.0) {
+    return 0.0f;
+  }
+  return static_cast<float>(metrics->device_pixel_ratio);
+}
+
+}  // namespace
+
 void Paragraph::layout(double width) {
   m_paragraph_->Layout(width);
+  const float dpr = GetStartupGlyphPrewarmDpr();
+  if (dpr > 0.0f) {
+    m_paragraph_->PrewarmStartupGlyphs(dpr);
+  }
 }
 
 void Paragraph::paint(Canvas* canvas, double x, double y) {
@@ -70,7 +102,13 @@ void Paragraph::paint(Canvas* canvas, double x, double y) {
 
   DisplayListBuilder* builder = canvas->builder();
   if (builder) {
-    m_paragraph_->Paint(builder, x, y);
+    const float dpr = GetStartupGlyphPrewarmDpr();
+    if (dpr > 0.0f) {
+      impeller::StartupGlyphPrewarmer::PaintScope scope(dpr);
+      m_paragraph_->Paint(builder, x, y);
+    } else {
+      m_paragraph_->Paint(builder, x, y);
+    }
   }
 }
 

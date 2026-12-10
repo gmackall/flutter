@@ -59,12 +59,17 @@ void AndroidSurfaceVKImpeller::TeardownOnScreenContext() {
 }
 
 void AndroidSurfaceVKImpeller::PrewarmImpellerSurface() {
-  if (!is_valid_ || !surface_context_vk_ || !surface_context_vk_->IsValid() ||
-      aiks_context_) {
+  if (!is_valid_ || !surface_context_vk_ || !surface_context_vk_->IsValid()) {
     return;
   }
   TRACE_EVENT0("flutter", "AndroidSurfaceVKImpeller::PrewarmImpellerSurface");
   SetupImpellerSurface();
+  if (aiks_context_) {
+    if (const auto& lazy_glyph_atlas =
+            aiks_context_->GetContentContext().GetLazyGlyphAtlas()) {
+      lazy_glyph_atlas->PreallocateInitialAlphaAtlas(*surface_context_vk_);
+    }
+  }
 }
 
 std::unique_ptr<Surface> AndroidSurfaceVKImpeller::CreateGPUSurface(

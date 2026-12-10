@@ -35,6 +35,9 @@
 #include "flutter/txt/src/skia/fast_sk_unicode.h"
 #include "flutter/shell/common/vsync_waiter.h"
 #include "impeller/renderer/pipeline_library.h"
+#ifdef IMPELLER_SUPPORTS_RENDERING
+#include "impeller/typographer/backends/skia/startup_glyph_prewarmer.h"
+#endif  // IMPELLER_SUPPORTS_RENDERING
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 #include "third_party/dart/runtime/include/dart_api.h"
@@ -649,6 +652,9 @@ Shell::Shell(
 }
 
 Shell::~Shell() {
+#ifdef IMPELLER_SUPPORTS_RENDERING
+  impeller::StartupGlyphPrewarmer::OnShellDestroyed();
+#endif  // IMPELLER_SUPPORTS_RENDERING
   WaitForLaunchMergeIfNeeded();
 
 #if !SLIMPELLER
@@ -1068,6 +1074,13 @@ bool Shell::Setup(std::unique_ptr<PlatformView> platform_view,
   }
 
   is_set_up_ = true;
+
+#ifdef IMPELLER_SUPPORTS_RENDERING
+  if (settings_.enable_impeller) {
+    impeller::StartupGlyphPrewarmer::BeginStartup(
+        vm_->GetConcurrentWorkerTaskRunner());
+  }
+#endif  // IMPELLER_SUPPORTS_RENDERING
 
 #if !SLIMPELLER
   PersistentCache::GetCacheForProcess()->AddWorkerTaskRunner(
