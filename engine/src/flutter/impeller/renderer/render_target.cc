@@ -32,6 +32,15 @@ RenderTarget::RenderTarget() = default;
 
 RenderTarget::~RenderTarget() = default;
 
+RenderTarget& RenderTarget::SetEnableInputAttachments(bool enable) {
+  enable_input_attachments_ = enable;
+  return *this;
+}
+
+bool RenderTarget::GetEnableInputAttachments() const {
+  return enable_input_attachments_;
+}
+
 bool RenderTarget::IsValid() const {
   // Validate that there is a color attachment at zero index.
   if (!HasColorAttachment(0u)) {
@@ -385,6 +394,7 @@ RenderTarget RenderTargetAllocator::CreateOffscreen(
     target.SetDepthAttachment(std::nullopt);
   }
 
+  target.SetEnableInputAttachments(false);
   return target;
 }
 
@@ -488,6 +498,7 @@ RenderTarget RenderTargetAllocator::CreateOffscreenMSAA(
     target.SetStencilAttachment(std::nullopt);
   }
 
+  target.SetEnableInputAttachments(false);
   return target;
 }
 

@@ -505,7 +505,8 @@ std::unique_ptr<PipelineVK> PipelineVK::Create(
 
   const auto* caps = pso_cache->GetCapabilities();
   const bool enable_input_attachments =
-      !caps || caps->SupportsFramebufferFetch();
+      (!caps || caps->SupportsFramebufferFetch()) &&
+      desc.UsesInputAttachments();
   vk::UniqueRenderPass render_pass = CreateCompatRenderPassForPipeline(
       device_holder->GetDevice(), desc, enable_input_attachments);
   if (!render_pass) {

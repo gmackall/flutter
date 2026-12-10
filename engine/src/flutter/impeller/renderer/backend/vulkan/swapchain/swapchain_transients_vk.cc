@@ -6,10 +6,6 @@
 
 #include "flutter/fml/trace_event.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
-#include "impeller/renderer/backend/vulkan/driver_info_vk.h"
-#include "impeller/renderer/backend/vulkan/queue_vk.h"
-#include "impeller/renderer/backend/vulkan/render_pass_builder_vk.h"
-#include "impeller/renderer/backend/vulkan/texture_vk.h"
 
 namespace impeller {
 
@@ -49,12 +45,6 @@ void SwapchainTransientsVK::PrewarmAsync() {
     return;
   }
   const auto& context_vk = ContextVK::Cast(*context);
-  const auto& driver_info = context_vk.GetDriverInfo();
-  const auto& caps = context_vk.GetCapabilities();
-  const bool needs_adreno_msaa_commit =
-      enable_msaa_ && driver_info &&
-      driver_info->GetVendor() == VendorVK::kQualcomm && caps &&
-      caps->SupportsFramebufferFetch();
   auto worker = context_vk.GetConcurrentWorkerTaskRunner();
   if (!worker) {
     return;
@@ -68,7 +58,7 @@ void SwapchainTransientsVK::PrewarmAsync() {
     prewarm_started_ = true;
   }
 
-  worker->PostTask([weak = weak_from_this(), needs_adreno_msaa_commit]() {
+  worker->PostTask([weak = weak_from_this()]() {
     auto self = weak.lock();
     if (!self) {
       return;
@@ -77,7 +67,6 @@ void SwapchainTransientsVK::PrewarmAsync() {
     if (!ctx || !ctx->IsValid()) {
       return;
     }
-    const auto& ctx_vk = ContextVK::Cast(*ctx);
 
     Lock lock(self->mutex_);
     if ((!self->enable_msaa_ || self->cached_msaa_texture_) &&
@@ -86,83 +75,11 @@ void SwapchainTransientsVK::PrewarmAsync() {
     }
 
     TRACE_EVENT0("impeller", "SwapchainTransientsVK::PrewarmTransients");
-    std::shared_ptr<Texture> msaa_texture = self->cached_msaa_texture_;
-    if (self->enable_msaa_ && !msaa_texture) {
-      msaa_texture = self->CreateMSAATexture();
+    if (self->enable_msaa_ && !self->cached_msaa_texture_) {
+      self->cached_msaa_texture_ = self->CreateMSAATexture();
     }
     if (!self->cached_depth_stencil_) {
       self->cached_depth_stencil_ = self->CreateDepthStencilTexture();
-    }
-
-    if (needs_adreno_msaa_commit && msaa_texture) {
-      auto device_holder = ctx_vk.GetDeviceHolder();
-      auto graphics_queue = ctx_vk.GetGraphicsQueue();
-      if (device_holder && device_holder->GetDevice() && graphics_queue) {
-        TRACE_EVENT0("impeller", "SwapchainTransientsVK::PrewarmAdrenoMSAA");
-        // On Qualcomm Adreno, declaring a LAZILY_ALLOCATED 4x MSAA color
-        // attachment in subpass0.pInputAttachments forces kgsl_sharedmem_alloc
-        // to commit physical DRAM on the first vkEndCommandBuffer() (~8-10ms).
-        // Record a 0-draw, 0-submit command buffer here on the worker thread so
-        // the backing pages are already committed before Frame 1 rasterization.
-        const auto device = device_holder->GetDevice();
-        const auto& msaa_vk = TextureVK::Cast(*msaa_texture);
-        RenderPassBuilderVK rp_builder;
-        rp_builder.SetEnableInputAttachments(true);
-        rp_builder.SetColorAttachment(
-            /*index=*/0u, self->desc_.format, SampleCount::kCount4,
-            LoadAction::kClear, StoreAction::kStore, vk::ImageLayout::eUndefined,
-            /*is_swapchain=*/true);
-        auto render_pass = ctx_vk.GetOrCreateRenderPass(
-            rp_builder, "PrewarmAdrenoMSAARenderPass");
-        if (render_pass) {
-          vk::ImageView view = msaa_vk.GetRenderTargetView();
-          vk::FramebufferCreateInfo fb_info;
-          fb_info.renderPass = *render_pass;
-          fb_info.width = static_cast<uint32_t>(self->desc_.size.width);
-          fb_info.height = static_cast<uint32_t>(self->desc_.size.height);
-          fb_info.layers = 1u;
-          fb_info.setAttachmentCount(1u);
-          fb_info.setPAttachments(&view);
-          auto [fb_res, fb] = device.createFramebufferUnique(fb_info);
-
-          vk::CommandPoolCreateInfo pool_info;
-          pool_info.queueFamilyIndex = graphics_queue->GetIndex().family;
-          pool_info.flags = vk::CommandPoolCreateFlagBits::eTransient;
-          auto [pool_res, cmd_pool] = device.createCommandPoolUnique(pool_info);
-
-          if (fb_res == vk::Result::eSuccess &&
-              pool_res == vk::Result::eSuccess) {
-            vk::CommandBufferAllocateInfo alloc_info;
-            alloc_info.commandPool = *cmd_pool;
-            alloc_info.level = vk::CommandBufferLevel::ePrimary;
-            alloc_info.commandBufferCount = 1u;
-            auto [cb_res, cbs] =
-                device.allocateCommandBuffersUnique(alloc_info);
-            if (cb_res == vk::Result::eSuccess && !cbs.empty()) {
-              vk::CommandBuffer cb = *cbs[0];
-              vk::CommandBufferBeginInfo begin_info;
-              begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-              if (cb.begin(begin_info) == vk::Result::eSuccess) {
-                vk::ClearValue clear_val;
-                clear_val.color.setFloat32({0.f, 0.f, 0.f, 0.f});
-                vk::RenderPassBeginInfo rp_begin;
-                rp_begin.renderPass = *render_pass;
-                rp_begin.framebuffer = *fb;
-                rp_begin.renderArea.extent.width = fb_info.width;
-                rp_begin.renderArea.extent.height = fb_info.height;
-                rp_begin.setClearValueCount(1u);
-                rp_begin.setPClearValues(&clear_val);
-                cb.beginRenderPass(rp_begin, vk::SubpassContents::eInline);
-                cb.endRenderPass();
-                (void)cb.end();
-              }
-            }
-          }
-        }
-      }
-    }
-    if (msaa_texture && !self->cached_msaa_texture_) {
-      self->cached_msaa_texture_ = std::move(msaa_texture);
     }
   });
 }

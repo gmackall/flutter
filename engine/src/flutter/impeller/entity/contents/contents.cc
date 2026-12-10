@@ -28,6 +28,10 @@ ContentContextOptions OptionsFromPass(const RenderPass& pass) {
   opts.has_depth_stencil_attachments = has_depth_stencil_attachments;
   opts.depth_compare = CompareFunction::kGreaterEqual;
   opts.stencil_mode = ContentContextOptions::StencilMode::kIgnore;
+  const auto& context = pass.GetContext();
+  opts.uses_input_attachments =
+      pass.GetRenderTarget().GetEnableInputAttachments() && context &&
+      context->GetCapabilities()->SupportsFramebufferFetch();
   return opts;
 }
 

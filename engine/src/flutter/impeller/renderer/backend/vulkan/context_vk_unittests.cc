@@ -317,6 +317,7 @@ TEST(ContextVKTest, RenderPassCacheDeduplicatesIdenticalPasses) {
   const auto& caps = context->GetCapabilities();
   const auto& stencil_config = RenderTarget::kDefaultStencilAttachmentConfig;
   RenderPassBuilderVK onscreen_builder;
+  onscreen_builder.SetEnableInputAttachments(false);
   onscreen_builder.SetColorAttachment(
       0u, caps->GetDefaultColorFormat(), SampleCount::kCount4,
       LoadAction::kClear, StoreAction::kMultisampleResolve,
@@ -342,6 +343,16 @@ TEST(ContextVKTest, RenderPassCacheDeduplicatesIdenticalPasses) {
       functions->begin(), functions->end(), "vkCreateRenderPass");
   EXPECT_EQ(creates_before, creates_after_hit);
 
+  // Enabling input attachments must produce a distinct cached render pass.
+  onscreen_builder.SetEnableInputAttachments(true);
+  auto pass_fbf =
+      context->GetOrCreateRenderPass(onscreen_builder, "OnscreenFBF");
+  ASSERT_NE(pass_fbf, nullptr);
+  EXPECT_NE(pass_fbf.get(), pass1.get());
+  const size_t creates_after_fbf = std::count(
+      functions->begin(), functions->end(), "vkCreateRenderPass");
+  EXPECT_EQ(creates_after_fbf, creates_before + 1u);
+
   // A different attachment spec must create a distinct render pass.
   RenderPassBuilderVK single_sample_builder;
   single_sample_builder.SetColorAttachment(
@@ -354,7 +365,7 @@ TEST(ContextVKTest, RenderPassCacheDeduplicatesIdenticalPasses) {
   EXPECT_NE(pass3.get(), pass1.get());
   const size_t creates_after_miss = std::count(
       functions->begin(), functions->end(), "vkCreateRenderPass");
-  EXPECT_EQ(creates_after_miss, creates_before + 1u);
+  EXPECT_EQ(creates_after_miss, creates_before + 2u);
 }
 
 TEST(ContextVKTest, FatalMissingValidations) {

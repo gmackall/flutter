@@ -125,7 +125,7 @@ enum class StartupPipelineId : uint16_t {
 constexpr size_t kStartupPipelineCount =
     static_cast<size_t>(StartupPipelineId::kCount);
 constexpr uint32_t kStartupManifestMagic = 0x4631504Du;  // 'F1PM'
-constexpr uint32_t kStartupManifestVersion = 1u;
+constexpr uint32_t kStartupManifestVersion = 2u;
 constexpr size_t kMaxStartupManifestEntries = 64u;
 
 struct StartupManifestHeader {
@@ -568,6 +568,7 @@ std::optional<ContentContextOptions> ContentContextOptions::FromKey(
     uint64_t key) {
   ContentContextOptions opts;
   opts.is_for_rrect_blur_clear = ((key >> 0) & 1ull) != 0;
+  opts.uses_input_attachments = ((key >> 1) & 1ull) != 0;
   opts.has_depth_stencil_attachments = ((key >> 2) & 1ull) != 0;
   opts.depth_write_enabled = ((key >> 3) & 1ull) != 0;
   const uint8_t color_fmt = static_cast<uint8_t>((key >> 8) & 0xFFu);
@@ -617,6 +618,7 @@ void ContentContextOptions::ApplyToPipelineDescriptor(
   }
 
   desc.SetSampleCount(sample_count);
+  desc.SetUsesInputAttachments(uses_input_attachments);
 
   ColorAttachmentDescriptor color0 = *desc.GetColorAttachmentDescriptor(0u);
   // Variants are created from the descriptor of the default variant, so reset
@@ -904,7 +906,8 @@ std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
       .blend_mode = BlendMode::kSrc,
       .depth_compare = CompareFunction::kGreaterEqual,
       .primitive_type = PrimitiveType::kTriangleStrip,
-      .color_attachment_pixel_format = default_color_format};
+      .color_attachment_pixel_format = default_color_format,
+      .uses_input_attachments = true};
   const auto supports_decal = static_cast<Scalar>(
       context.GetCapabilities()->SupportsDecalSamplerAddressMode());
 
@@ -1511,7 +1514,8 @@ absl::StatusOr<RenderTarget> ContentContext::MakeSubpass(
     const SubpassCallback& subpass_callback,
     bool msaa_enabled,
     bool depth_stencil_enabled,
-    int32_t mip_count) const {
+    int32_t mip_count,
+    bool enable_input_attachments) const {
   const std::shared_ptr<Context>& context = GetContext();
   RenderTarget subpass_target;
 
@@ -1538,6 +1542,7 @@ absl::StatusOr<RenderTarget> ContentContext::MakeSubpass(
         /*mip_count=*/mip_count, label,
         RenderTarget::kDefaultColorAttachmentConfig, depth_stencil_config);
   }
+  subpass_target.SetEnableInputAttachments(enable_input_attachments);
   return MakeSubpass(label, subpass_target, command_buffer, subpass_callback);
 }
 

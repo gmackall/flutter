@@ -130,6 +130,10 @@ class RenderTarget final {
   void IterateAllAttachments(
       const std::function<bool(const Attachment& attachment)>& iterator) const;
 
+  RenderTarget& SetEnableInputAttachments(bool enable);
+
+  bool GetEnableInputAttachments() const;
+
   std::string ToString() const;
 
   RenderTargetConfig ToConfig() const;
@@ -142,6 +146,7 @@ class RenderTarget final {
   // to avoid heap allocations for the commonly created render target formats
   // in Flutter.
   std::map<size_t, ColorAttachment> colors_;
+  bool enable_input_attachments_ = true;
 };
 
 /// @brief a wrapper around the impeller [Allocator] instance that can be used

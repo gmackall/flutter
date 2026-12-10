@@ -1082,7 +1082,7 @@ void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
 
     auto warm_pass = [&](bool is_swapchain, std::string_view label) {
       RenderPassBuilderVK builder;
-      builder.SetEnableInputAttachments(caps->SupportsFramebufferFetch());
+      builder.SetEnableInputAttachments(false);
       builder.SetColorAttachment(
           /*index=*/0u,
           /*format=*/color_format,
