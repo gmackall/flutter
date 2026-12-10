@@ -98,7 +98,6 @@ import java.util.List;
   private boolean isFlutterEngineFromHost;
   private boolean isFlutterUiDisplayed;
   private boolean isFirstFrameRendered;
-  private boolean hasFlushedStartupFrame;
   private boolean isAttached;
   private Integer previousVisibility;
   @Nullable private FlutterEngineGroup engineGroup;
@@ -156,7 +155,6 @@ import java.util.List;
     this.flutterView = null;
     this.platformPlugin = null;
     this.sensitiveContentPlugin = null;
-    this.hasFlushedStartupFrame = false;
   }
 
   /**
@@ -706,10 +704,6 @@ import java.util.List;
     if (flutterEngine != null) {
       updateSystemUiOverlays();
       flutterEngine.getPlatformViewsController().onResume();
-      if (!hasFlushedStartupFrame && !isFirstFrameRendered && !isFlutterUiDisplayed) {
-        hasFlushedStartupFrame = true;
-        flutterEngine.flushStartupFrameOnPlatformThread();
-      }
     } else {
       Log.w(TAG, "onPostResume() invoked before FlutterFragment was attached to an Activity.");
     }

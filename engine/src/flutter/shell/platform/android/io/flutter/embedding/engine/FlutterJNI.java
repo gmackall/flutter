@@ -1147,20 +1147,6 @@ public class FlutterJNI {
   private native boolean nativeEnsureFrameSubmitted(long nativeShellHolderId);
 
   /**
-   * Synchronously drains ready startup tasks on the Android main thread when platform and UI task
-   * queues are merged, overlapping initial Dart startup with ViewRootImpl/RenderThread setup.
-   */
-  @UiThread
-  public void flushStartupFrameOnPlatformThread() {
-    ensureRunningOnMainThread();
-    if (nativeShellHolderId != null) {
-      nativeFlushStartupFrame(nativeShellHolderId);
-    }
-  }
-
-  private native void nativeFlushStartupFrame(long nativeShellHolderId);
-
-  /**
    * Unregisters a texture that was registered with {@link #registerTexture(long,
    * SurfaceTextureWrapper)}.
    */

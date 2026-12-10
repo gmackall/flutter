@@ -573,16 +573,6 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     return renderer;
   }
 
-  /**
-   * Synchronously drains ready startup tasks on the Android main thread when platform and UI task
-   * queues are merged, overlapping initial Dart execution with ViewRootImpl/RenderThread setup.
-   */
-  public void flushStartupFrameOnPlatformThread() {
-    if (flutterJNI != null && flutterJNI.isAttached()) {
-      flutterJNI.flushStartupFrameOnPlatformThread();
-    }
-  }
-
   /** System channel that sends accessibility requests and events from Flutter to Android. */
   @NonNull
   public AccessibilityChannel getAccessibilityChannel() {

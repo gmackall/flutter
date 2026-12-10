@@ -393,9 +393,8 @@ bool Engine::HandleLifecyclePlatformMessage(PlatformMessage* message) {
   // Always schedule a frame when the app does become active as per API
   // recommendation
   // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/1622956-applicationdidbecomeactive?language=objc
-  if ((state == "AppLifecycleState.resumed" ||
-       state == "AppLifecycleState.inactive") &&
-      runtime_controller_->IsRootIsolateRunning()) {
+  if (state == "AppLifecycleState.resumed" ||
+      state == "AppLifecycleState.inactive") {
     ScheduleFrame();
   }
   runtime_controller_->SetInitialLifecycleState(state);
