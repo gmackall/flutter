@@ -1,10 +1,13 @@
 package io.flutter.embedding.android;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.app.Activity;
@@ -170,5 +173,25 @@ public class IntentUtilsTest {
     int myUid = android.os.Process.myUid();
     when(mockActivity.getLaunchedFromUid()).thenReturn(myUid + 1);
     assertFalse(IntentUtils.checkIntentSource(mockActivity));
+  }
+
+  @Test
+  @Config(sdk = 34)
+  public void safeGetStringExtra_skipsBinderChecksWhenKeyAbsent() {
+    Intent intent = new Intent(Intent.ACTION_MAIN);
+    when(mockActivity.getIntent()).thenReturn(intent);
+    assertNull(IntentUtils.safeGetStringExtra(mockActivity, "route"));
+    verify(mockActivity, never()).getPackageManager();
+    verify(mockActivity, never()).getLaunchedFromUid();
+  }
+
+  @Test
+  @Config(sdk = 34)
+  public void safeGetSerializableExtra_skipsBinderChecksWhenKeyAbsent() {
+    Intent intent = new Intent(Intent.ACTION_MAIN);
+    when(mockActivity.getIntent()).thenReturn(intent);
+    assertNull(IntentUtils.safeGetSerializableExtra(mockActivity, "dart_entrypoint_args"));
+    verify(mockActivity, never()).getPackageManager();
+    verify(mockActivity, never()).getLaunchedFromUid();
   }
 }

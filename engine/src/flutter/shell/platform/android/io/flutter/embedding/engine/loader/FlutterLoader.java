@@ -16,6 +16,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import androidx.annotation.NonNull;
@@ -252,14 +254,25 @@ public class FlutterLoader {
 
                 long totalMemBytes = -1L;
                 try {
-                  ActivityManager activityManager =
-                      (ActivityManager) appContext.getSystemService(Context.ACTIVITY_SERVICE);
-                  if (activityManager != null) {
-                    ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
-                    activityManager.getMemoryInfo(memInfo);
-                    totalMemBytes = memInfo.totalMem;
+                  long physPages = Os.sysconf(OsConstants._SC_PHYS_PAGES);
+                  long pageSize = Os.sysconf(OsConstants._SC_PAGE_SIZE);
+                  if (physPages > 0 && pageSize > 0) {
+                    totalMemBytes = physPages * pageSize;
                   }
                 } catch (Throwable ignored) {
+                  // Fall back to ActivityManager below.
+                }
+                if (totalMemBytes <= 0) {
+                  try {
+                    ActivityManager activityManager =
+                        (ActivityManager) appContext.getSystemService(Context.ACTIVITY_SERVICE);
+                    if (activityManager != null) {
+                      ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
+                      activityManager.getMemoryInfo(memInfo);
+                      totalMemBytes = memInfo.totalMem;
+                    }
+                  } catch (Throwable ignored) {
+                  }
                 }
 
                 boolean preInitialized = false;
@@ -760,7 +773,20 @@ public class FlutterLoader {
 
     if (!oldGenHeapSizeSet) {
       long totalMem = cachedTotalMemBytes;
-      if (totalMem < 0) {
+      if (totalMem <= 0) {
+        // Default to half of total memory. Read via Os.sysconf() to avoid a
+        // synchronous ActivityManager.getMemoryInfo() Binder IPC on startup.
+        try {
+          long physPages = Os.sysconf(OsConstants._SC_PHYS_PAGES);
+          long pageSize = Os.sysconf(OsConstants._SC_PAGE_SIZE);
+          if (physPages > 0 && pageSize > 0) {
+            totalMem = physPages * pageSize;
+          }
+        } catch (Throwable ignored) {
+          // Fall back to ActivityManager below.
+        }
+      }
+      if (totalMem <= 0) {
         ActivityManager activityManager =
             (ActivityManager) applicationContext.getSystemService(Context.ACTIVITY_SERVICE);
         ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();

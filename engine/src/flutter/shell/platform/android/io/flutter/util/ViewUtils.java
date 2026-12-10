@@ -9,8 +9,10 @@ import static io.flutter.Build.API_LEVELS;
 import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.graphics.Point;
 import android.graphics.Rect;
 import android.os.Build;
+import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -29,13 +31,42 @@ public final class ViewUtils {
    * Calculates the maximum display metrics for the given context, and pushes the metric data to the
    * updater.
    */
+  @SuppressWarnings("deprecation")
   public static void calculateMaximumDisplayMetrics(
       @Nullable Context context, @NonNull DisplayUpdater updater) {
     Activity activity = getActivity(context);
     if (activity != null) {
-      final Rect bounds = getMaximumWindowBounds(activity);
-      float width = bounds.width();
-      float height = bounds.height();
+      float width = 0;
+      float height = 0;
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_30) {
+        // Read full display bounds from DisplayManagerGlobal's in-process DisplayInfo cache
+        // instead of WindowManager.getMaximumWindowMetrics(), which makes a synchronous
+        // WindowManagerService.getWindowInsets() Binder IPC and contends on WindowManagerGlobalLock
+        // during cold-start launch transitions even though we discard the WindowInsets.
+        Display display = activity.getDisplay();
+        if (display != null) {
+          Point size = new Point();
+          display.getRealSize(size);
+          if (size.x > 0 && size.y > 0) {
+            width = size.x;
+            height = size.y;
+          }
+        }
+        if (width <= 0 || height <= 0) {
+          WindowManager wm = activity.getSystemService(WindowManager.class);
+          if (wm != null) {
+            Rect bounds = wm.getMaximumWindowMetrics().getBounds();
+            width = bounds.width();
+            height = bounds.height();
+          }
+        }
+      }
+      if (width <= 0 || height <= 0) {
+        WindowMetrics metrics =
+            WindowMetricsCalculator.getOrCreate().computeMaximumWindowMetrics(activity);
+        width = metrics.getBounds().width();
+        height = metrics.getBounds().height();
+      }
       float density = context.getResources().getDisplayMetrics().density;
       updater.updateDisplayMetrics(width, height, density);
     }
