@@ -4,7 +4,10 @@
 
 #include "flutter/lib/ui/text/font_collection.h"
 
+#include <algorithm>
 #include <mutex>
+#include <optional>
+#include <string_view>
 
 #include "flutter/lib/ui/text/asset_manager_font_provider.h"
 #include "flutter/lib/ui/ui_dart_state.h"
@@ -123,14 +126,49 @@ void FontCollection::RegisterFonts(
         continue;
       }
 
-      // TODO(chinmaygarde): Handle weights and styles.
+      std::optional<SkFontStyle> declared_style;
+      auto weight_it = family_font.FindMember("weight");
+      auto style_it = family_font.FindMember("style");
+      const bool has_weight =
+          weight_it != family_font.MemberEnd() && weight_it->value.IsInt();
+      const bool has_style =
+          style_it != family_font.MemberEnd() && style_it->value.IsString();
+      if (has_weight || has_style) {
+        int weight = SkFontStyle::kNormal_Weight;
+        if (has_weight) {
+          weight = std::clamp(weight_it->value.GetInt(), 1, 1000);
+        }
+        SkFontStyle::Slant slant = SkFontStyle::kUpright_Slant;
+        if (has_style) {
+          std::string_view style_str(style_it->value.GetString(),
+                                     style_it->value.GetStringLength());
+          if (style_str == "italic") {
+            slant = SkFontStyle::kItalic_Slant;
+          } else if (style_str == "oblique") {
+            slant = SkFontStyle::kOblique_Slant;
+          }
+        }
+        declared_style =
+            SkFontStyle(weight, SkFontStyle::kNormal_Width, slant);
+      }
+
       font_provider->RegisterAsset(family_name->value.GetString(),
-                                   font_asset->value.GetString());
+                                   font_asset->value.GetString(),
+                                   declared_style);
     }
   }
 
-  collection_->SetAssetFontManager(
-      sk_make_sp<txt::AssetFontManager>(std::move(font_provider)));
+  asset_font_provider_ = font_provider.get();
+  asset_font_manager_ =
+      sk_make_sp<txt::AssetFontManager>(std::move(font_provider));
+  collection_->SetAssetFontManager(asset_font_manager_);
+}
+
+void FontCollection::PrewarmAssetFonts(
+    const std::shared_ptr<fml::ConcurrentTaskRunner>& task_runner) {
+  if (asset_font_provider_ && task_runner) {
+    asset_font_provider_->PrewarmAssets(task_runner);
+  }
 }
 
 void FontCollection::RegisterTestFonts() {

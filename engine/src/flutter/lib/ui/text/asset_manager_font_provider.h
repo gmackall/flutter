@@ -5,14 +5,19 @@
 #ifndef FLUTTER_LIB_UI_TEXT_ASSET_MANAGER_FONT_PROVIDER_H_
 #define FLUTTER_LIB_UI_TEXT_ASSET_MANAGER_FONT_PROVIDER_H_
 
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "flutter/assets/asset_manager.h"
+#include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/macros.h"
 #include "third_party/skia/include/core/SkFontMgr.h"
+#include "third_party/skia/include/core/SkFontStyle.h"
 #include "third_party/skia/include/core/SkTypeface.h"
 #include "txt/font_asset_provider.h"
 
@@ -25,7 +30,15 @@ class AssetManagerFontStyleSet : public SkFontStyleSet {
 
   ~AssetManagerFontStyleSet() override;
 
-  void registerAsset(const std::string& asset);
+  void registerAsset(const std::string& asset,
+                     std::optional<SkFontStyle> declared_style = std::nullopt);
+
+  // Schedules parallel off-thread loading of up to |remaining_budget|
+  // registered font assets on |task_runner|, decrementing |remaining_budget|
+  // for each queued asset.
+  void PrewarmAssets(
+      const std::shared_ptr<fml::ConcurrentTaskRunner>& task_runner,
+      size_t& remaining_budget);
 
   // |SkFontStyleSet|
   int count() override;
@@ -48,16 +61,22 @@ class AssetManagerFontStyleSet : public SkFontStyleSet {
   std::string family_name_;
 
   struct TypefaceAsset {
-    explicit TypefaceAsset(std::string a);
-
-    TypefaceAsset(const TypefaceAsset& other);
+    TypefaceAsset(std::string a, std::optional<SkFontStyle> style);
 
     ~TypefaceAsset();
 
     std::string asset;
-    sk_sp<SkTypeface> typeface;
+    std::optional<SkFontStyle> declared_style;
+    mutable std::once_flag load_once;
+    mutable std::atomic<bool> loaded{false};
+    mutable sk_sp<SkTypeface> typeface;
   };
-  std::vector<TypefaceAsset> assets_;
+
+  static void EnsureLoaded(const std::shared_ptr<AssetManager>& asset_manager,
+                           const std::shared_ptr<TypefaceAsset>& entry,
+                           const std::string& family_name);
+
+  std::vector<std::shared_ptr<TypefaceAsset>> assets_;
 
   FML_DISALLOW_COPY_AND_ASSIGN(AssetManagerFontStyleSet);
 };
@@ -69,7 +88,12 @@ class AssetManagerFontProvider : public txt::FontAssetProvider {
 
   ~AssetManagerFontProvider() override;
 
-  void RegisterAsset(const std::string& family_name, const std::string& asset);
+  void RegisterAsset(const std::string& family_name,
+                     const std::string& asset,
+                     std::optional<SkFontStyle> declared_style = std::nullopt);
+
+  void PrewarmAssets(
+      const std::shared_ptr<fml::ConcurrentTaskRunner>& task_runner);
 
   // |FontAssetProvider|
   size_t GetFamilyCount() const override;
