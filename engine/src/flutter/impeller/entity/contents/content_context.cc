@@ -1477,8 +1477,26 @@ void ContentContext::OnFirstFramePresented() const {
       pipeline_library->PersistStartupManifest(std::move(encoded));
     }
   }
-  pipeline_library->ReleaseLowPriorityCompiles();
-  pipeline_library->PersistCacheToDisk();
+  if (fml::MessageLoop::IsInitializedForCurrentThread()) {
+    // Under surface-independent first frame (SIFF), OnFirstFramePresented()
+    // runs when Frame 1 GPU encoding finishes, ~2-12 ms before HWUI's
+    // RenderThread DrawFrames + reportDrawFinished completes. Defer releasing
+    // Wave-2 background pipeline compiles by 15 ms so io.worker threads never
+    // contend with Frame 1 display.
+    auto queue_id = fml::MessageLoop::GetCurrentTaskQueueId();
+    fml::MessageLoopTaskQueues::GetInstance()->RegisterTask(
+        queue_id,
+        [weak_lib = std::weak_ptr<PipelineLibrary>(pipeline_library)]() {
+          if (auto lib = weak_lib.lock()) {
+            lib->ReleaseLowPriorityCompiles();
+            lib->PersistCacheToDisk();
+          }
+        },
+        fml::TimePoint::Now() + fml::TimeDelta::FromMilliseconds(15));
+  } else {
+    pipeline_library->ReleaseLowPriorityCompiles();
+    pipeline_library->PersistCacheToDisk();
+  }
 }
 
 absl::StatusOr<RenderTarget> ContentContext::MakeSubpass(

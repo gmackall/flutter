@@ -4,6 +4,8 @@
 
 #include "impeller/renderer/backend/vulkan/pipeline_compile_queue_vulkan.h"
 
+#include "flutter/fml/closure.h"
+#include "flutter/fml/cpu_affinity.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/trace_event.h"
 
@@ -135,6 +137,14 @@ void PipelineCompileQueueVulkan::DrainOneHighPriorityJob() {
 }
 
 void PipelineCompileQueueVulkan::DrainNormalPriorityJobs() {
+  // Temporarily allow post-first-frame Wave-2 compilation to run on big+mid
+  // cores so cold shader caches finish warming all remaining Impeller shaders
+  // in ~140 ms (well before first user interaction), then restore io.worker's
+  // default non-performance affinity on exit.
+  fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+  fml::ScopedCleanupClosure restore_affinity([]() {
+    fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
+  });
   while (true) {
     fml::closure job;
     bool notify_drained = false;
