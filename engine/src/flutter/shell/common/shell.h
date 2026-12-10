@@ -320,6 +320,19 @@ class Shell final : public PlatformView::Delegate,
   void ClearRenderTargetCache() const;
 
   //----------------------------------------------------------------------------
+  /// @brief      Returns true if the shell has already submitted its first
+  ///             frame to the rasterizer via |OnAnimatorDraw|.
+  bool HasSubmittedFirstFrame() const {
+    return has_submitted_first_frame_.load(std::memory_order_acquire);
+  }
+
+  //----------------------------------------------------------------------------
+  /// @brief      Returns true if it is safe to synchronously drain startup
+  ///             tasks on the platform thread (platform & UI queues are merged,
+  ///             not currently inside Dart, and first frame not yet submitted).
+  bool CanFlushStartupFrameOnPlatformThread() const;
+
+  //----------------------------------------------------------------------------
   /// @brief      Used by embedders to flush the microtask queue. Required
   ///             when running with merged platform and UI threads, in which
   ///             case the embedder is responsible for flushing the microtask
@@ -965,6 +978,7 @@ class Shell final : public PlatformView::Delegate,
   void RunNowAndFlushUITask(const fml::closure& task) const;
 
   std::shared_ptr<LaunchMergeState> launch_merge_state_;
+  std::atomic<bool> has_submitted_first_frame_{false};
 
   // For accessing the Shell via the raster thread, necessary for various
   // rasterizer callbacks.

@@ -17,6 +17,8 @@
 #include "flutter/fml/cpu_affinity.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/message_loop.h"
+#include "flutter/fml/message_loop_task_queues.h"
+#include "flutter/fml/trace_event.h"
 #include "flutter/lib/ui/painting/image_generator_registry.h"
 #include "flutter/shell/common/rasterizer.h"
 #include "flutter/shell/common/run_configuration.h"
@@ -321,6 +323,37 @@ fml::WeakPtr<PlatformViewAndroid> AndroidShellHolder::GetPlatformView() {
 void AndroidShellHolder::NotifyLowMemoryWarning() {
   FML_DCHECK(shell_);
   shell_->NotifyLowMemoryWarning();
+}
+
+void AndroidShellHolder::FlushStartupFrameOnPlatformThread() {
+  if (!shell_ || !shell_->CanFlushStartupFrameOnPlatformThread()) {
+    return;
+  }
+  TRACE_EVENT0("flutter", "AndroidShellHolder::FlushStartupFrameOnPlatformThread");
+  auto* queues = fml::MessageLoopTaskQueues::GetInstance();
+  const auto platform_q = fml::MessageLoop::GetCurrentTaskQueueId();
+  size_t tasks_run = 0;
+  const intptr_t observer_key = reinterpret_cast<intptr_t>(&tasks_run);
+  queues->AddTaskObserver(platform_q, observer_key,
+                          [&tasks_run]() { ++tasks_run; });
+  struct ObserverCleanup {
+    fml::MessageLoopTaskQueues* queues;
+    fml::TaskQueueId queue_id;
+    intptr_t key;
+    ~ObserverCleanup() { queues->RemoveTaskObserver(queue_id, key); }
+  } cleanup{queues, platform_q, observer_key};
+
+  constexpr int kMaxStartupFlushPasses = 12;
+  for (int pass = 0; pass < kMaxStartupFlushPasses; ++pass) {
+    if (!shell_ || shell_->HasSubmittedFirstFrame()) {
+      break;
+    }
+    const size_t before = tasks_run;
+    fml::MessageLoop::GetCurrent().RunExpiredTasksNow();
+    if (tasks_run == before) {
+      break;
+    }
+  }
 }
 
 std::optional<RunConfiguration> AndroidShellHolder::BuildRunConfiguration(

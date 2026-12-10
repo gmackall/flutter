@@ -852,6 +852,25 @@ void Shell::ClearRenderTargetCache() const {
       });
 }
 
+bool Shell::CanFlushStartupFrameOnPlatformThread() const {
+  if (!is_set_up_ ||
+      !task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread()) {
+    return false;
+  }
+  if (has_submitted_first_frame_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (Dart_CurrentIsolate() != nullptr ||
+      !fml::MessageLoop::IsInitializedForCurrentThread()) {
+    return false;
+  }
+  auto* queues = fml::MessageLoopTaskQueues::GetInstance();
+  const auto platform_q =
+      task_runners_.GetPlatformTaskRunner()->GetTaskQueueId();
+  const auto ui_q = task_runners_.GetUITaskRunner()->GetTaskQueueId();
+  return platform_q == ui_q || queues->Owns(platform_q, ui_q);
+}
+
 void Shell::FlushMicrotaskQueue() const {
   if (engine_) {
     engine_->FlushMicrotaskQueue();
@@ -1889,6 +1908,7 @@ void Shell::OnAnimatorFrameBuilt(fml::TimePoint build_start,
 // |Animator::Delegate|
 void Shell::OnAnimatorDraw(std::shared_ptr<FramePipeline> pipeline) {
   FML_DCHECK(is_set_up_);
+  has_submitted_first_frame_.store(true, std::memory_order_release);
 
   task_runners_.GetRasterTaskRunner()->PostTask(fml::MakeCopyable(
       [&waiting_for_first_frame = waiting_for_first_frame_,
