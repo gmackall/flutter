@@ -146,6 +146,7 @@ class ContextVK final : public Context,
     std::shared_ptr<DeviceHolderImpl> device_holder;
     std::unique_ptr<DebugReportVK> debug_report;
     std::unique_ptr<DriverInfoVK> driver_info;
+    std::optional<CapabilitiesVK::PhysicalDeviceFeatures> enabled_features;
 
     /// Finish initializing the `ContextVK` for the selected physical device.
     /// Consumes this `DeviceSelection`.
