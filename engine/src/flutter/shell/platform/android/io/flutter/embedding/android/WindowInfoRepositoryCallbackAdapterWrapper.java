@@ -10,6 +10,9 @@ import android.app.Activity;
 import android.content.Context;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
 import android.view.WindowManager;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -21,6 +24,7 @@ import androidx.window.layout.FoldingFeature;
 import androidx.window.layout.WindowInfoTracker;
 import androidx.window.layout.WindowLayoutInfo;
 import io.flutter.FlutterInjector;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -68,7 +72,9 @@ public class WindowInfoRepositoryCallbackAdapterWrapper {
    * <p>Calling this more than once has no effect.
    */
   public static void preload(@NonNull Context context) {
-    if (Build.VERSION.SDK_INT < API_LEVELS.API_31 || !preloadStarted.compareAndSet(false, true)) {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_31
+        || !FlutterStartupPrewarmer.hasHardwareHingeSensor(context)
+        || !preloadStarted.compareAndSet(false, true)) {
       return;
     }
     FlutterInjector.instance()
@@ -79,6 +85,49 @@ public class WindowInfoRepositoryCallbackAdapterWrapper {
                 resolveDirectBackend();
               } catch (Throwable ignored) {
                 // Preloading is strictly best-effort; create() resolves cleanly on demand.
+              }
+            });
+  }
+
+  /**
+   * Probes platform window extensions off the main thread and invokes {@code onReadyOnMainThread}
+   * on the main Looper only if fold features may be present (or fallback is needed). When the
+   * platform reports zero hardware fold features, skips main-thread registration work completely.
+   */
+  static void preloadAndThen(
+      @NonNull Context context, @NonNull Runnable onReadyOnMainThread) {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_31) {
+      onReadyOnMainThread.run();
+      return;
+    }
+    if (directProbeDone) {
+      final DirectExtensionBackend cached = directBackend;
+      if (cached == null || !cached.noHardwareFoldFeatures) {
+        onReadyOnMainThread.run();
+      }
+      return;
+    }
+    preloadStarted.set(true);
+    final Handler mainHandler = new Handler(Looper.getMainLooper());
+    FlutterInjector.instance()
+        .executorService()
+        .execute(
+            () -> {
+              final int prevPriority = Process.getThreadPriority(Process.myTid());
+              DirectExtensionBackend resolved = null;
+              try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                resolved = resolveDirectBackend();
+              } catch (Throwable ignored) {
+                resolved = null;
+              } finally {
+                try {
+                  Process.setThreadPriority(prevPriority);
+                } catch (Throwable ignored) {
+                }
+              }
+              if (resolved == null || !resolved.noHardwareFoldFeatures) {
+                mainHandler.post(onReadyOnMainThread);
               }
             });
   }

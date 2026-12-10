@@ -156,6 +156,7 @@ public class FlutterView extends FrameLayout
 
   // Provides access to foldable/hinge information
   @Nullable private WindowInfoRepositoryCallbackAdapterWrapper windowInfoRepo;
+  private boolean windowInfoListenerDeferred = false;
   // Directly implemented View behavior that communicates with Flutter.
   // Whether Flutter was sent predicted viewport metrics, and Android has not given this view its
   // size since. See applyPredictedViewportMetrics.
@@ -584,15 +585,8 @@ public class FlutterView extends FrameLayout
     }
   }
 
-  /**
-   * Invoked when this is attached to the window.
-   *
-   * <p>We register for {@link androidx.window.layout.WindowInfoTracker} updates.
-   */
-  @Override
   @RequiresApi(API_LEVELS.API_28)
-  protected void onAttachedToWindow() {
-    super.onAttachedToWindow();
+  private void registerWindowInfoListener() {
     this.windowInfoRepo = createWindowInfoRepo();
     Activity activity = ViewUtils.getActivity(getContext());
     if (windowInfoRepo != null && activity != null) {
@@ -606,12 +600,33 @@ public class FlutterView extends FrameLayout
   }
 
   /**
+   * Invoked when this is attached to the window.
+   *
+   * <p>We register for {@link androidx.window.layout.WindowInfoTracker} updates.
+   */
+  @Override
+  @RequiresApi(API_LEVELS.API_28)
+  protected void onAttachedToWindow() {
+    super.onAttachedToWindow();
+    if (!isFlutterUiDisplayed
+        && Build.VERSION.SDK_INT >= API_LEVELS.API_31
+        && FlutterStartupPrewarmer.isStarted()
+        && !FlutterStartupPrewarmer.hasHardwareHingeSensor(getContext())) {
+      windowInfoListenerDeferred = true;
+    } else {
+      windowInfoListenerDeferred = false;
+      registerWindowInfoListener();
+    }
+  }
+
+  /**
    * Invoked when this is detached from the window.
    *
    * <p>We unregister from {@link androidx.window.layout.WindowInfoTracker} updates.
    */
   @Override
   protected void onDetachedFromWindow() {
+    windowInfoListenerDeferred = false;
     if (windowInfoRepo != null && windowInfoListener != null) {
       windowInfoRepo.removeWindowLayoutInfoListener(windowInfoListener);
     }
@@ -1582,6 +1597,21 @@ public class FlutterView extends FrameLayout
     registerSystemSettingsObservers();
     if (accessibilityBridge != null) {
       accessibilityBridge.registerDeferredObservers();
+    }
+    FlutterStartupPrewarmer.prewarmInputServicesPostFirstFrame(getContext());
+    if (windowInfoListenerDeferred && isAttachedToWindow() && windowInfoRepo == null) {
+      windowInfoListenerDeferred = false;
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
+        WindowInfoRepositoryCallbackAdapterWrapper.preloadAndThen(
+            getContext(),
+            () -> {
+              if (isAttachedToWindow() && windowInfoRepo == null) {
+                registerWindowInfoListener();
+              }
+            });
+      } else if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+        registerWindowInfoListener();
+      }
     }
   }
 

@@ -11,6 +11,7 @@ import android.app.UiModeManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -79,12 +80,14 @@ public final class FlutterStartupPrewarmer {
 
   private static final AtomicBoolean started = new AtomicBoolean(false);
   private static final AtomicBoolean settingsConsumed = new AtomicBoolean(false);
+  private static final AtomicBoolean inputPrewarmed = new AtomicBoolean(false);
   private static final AtomicReference<AssetManager> cachedPackageAssets =
       new AtomicReference<>(null);
   @Nullable private static volatile Context prewarmedAppContext;
   @Nullable private static volatile ApplicationInfo cachedApplicationInfo;
   @Nullable private static volatile Future<SettingsSnapshot> settingsFuture;
   private static volatile float cachedRefreshRateFps = -1.0f;
+  @Nullable private static volatile Boolean cachedHasHingeSensor;
 
   private FlutterStartupPrewarmer() {}
 
@@ -128,12 +131,71 @@ public final class FlutterStartupPrewarmer {
     // 1. Pre-boot FlutterLoader + libflutter.so + FlutterMain::Init + DartVM + Impeller Context.
     FlutterInjector.instance().flutterLoader().preloadAsync(appContext);
 
-    // 2. Pre-warm Jetpack WindowManager extensions + Kotlin Dispatchers.Main off-thread.
-    WindowInfoRepositoryCallbackAdapterWrapper.preload(appContext);
+    // 2. Pre-warm Jetpack WindowManager extensions off-thread only on foldable hardware with a
+    //    hinge sensor. On non-foldable devices, loading androidx.window.extensions.jar during
+    //    cold start holds ART's ClassLinker classes lock and stalls Activity.onCreate(); those
+    //    devices probe off-thread right after the first frame is displayed.
+    if (hasHardwareHingeSensor(appContext)) {
+      WindowInfoRepositoryCallbackAdapterWrapper.preload(appContext);
+    }
 
-    // 3. Pre-fetch PackageAssets + all synchronous Binder-backed settings needed by
-    //    FlutterEngine.<init>, FlutterView.attachToFlutterEngine, and AccessibilityBridge.
+    // 3. Pre-fetch synchronous Binder-backed settings needed by FlutterView.attachToFlutterEngine
+    //    and AccessibilityBridge.
     settingsFuture = executor.submit(() -> prefetchSettingsAndAssets(appContext));
+  }
+
+  /**
+   * Returns true if this device declares a hardware hinge-angle sensor (foldable hardware).
+   * Cached after the first query.
+   */
+  public static boolean hasHardwareHingeSensor(@NonNull Context context) {
+    final Boolean cached = cachedHasHingeSensor;
+    if (cached != null) {
+      return cached;
+    }
+    boolean result = false;
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_30) {
+      try {
+        final PackageManager pm = context.getPackageManager();
+        result = pm != null && pm.hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE);
+      } catch (Throwable ignored) {
+        result = false;
+      }
+    }
+    cachedHasHingeSensor = result;
+    return result;
+  }
+
+  /**
+   * Pre-warms InputMethodManager and AutofillManager service proxies at background priority after
+   * the first frame has rendered, avoiding InputMethodManager lock contention during cold start
+   * and restoring the pooled executor thread's original priority on exit.
+   */
+  public static void prewarmInputServicesPostFirstFrame(@NonNull Context context) {
+    if (FlutterInjector.isInstanceOverridden() || !inputPrewarmed.compareAndSet(false, true)) {
+      return;
+    }
+    final Context appContext =
+        context.getApplicationContext() != null ? context.getApplicationContext() : context;
+    FlutterInjector.instance()
+        .executorService()
+        .execute(
+            () -> {
+              final int prevPriority = Process.getThreadPriority(Process.myTid());
+              try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                appContext.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (Build.VERSION.SDK_INT >= API_LEVELS.API_26) {
+                  Api26Impl.prewarmAutofillManager(appContext);
+                }
+              } catch (Throwable ignored) {
+              } finally {
+                try {
+                  Process.setThreadPriority(prevPriority);
+                } catch (Throwable ignored) {
+                }
+              }
+            });
   }
 
   static void setCachedApplicationInfo(
@@ -195,22 +257,23 @@ public final class FlutterStartupPrewarmer {
   @Nullable
   private static SettingsSnapshot prefetchSettingsAndAssets(@NonNull Context appContext) {
     try (TraceSection e = TraceSection.scoped("FlutterStartupPrewarmer#prefetchSettings")) {
-      // Pre-fetch package AssetManager (used in FlutterEngine.<init>).
+      // Query AccessibilityManager first while still in bindApplication, well before
+      // FlutterView.<init> / AccessibilityBridge queries AccessibilityManager on the main thread.
+      boolean a11yEnabled = false;
+      boolean touchExplorationEnabled = false;
       try {
-        cachedPackageAssets.set(
-            appContext.createPackageContext(appContext.getPackageName(), 0).getAssets());
+        AccessibilityManager am =
+            (AccessibilityManager) appContext.getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (am != null) {
+          a11yEnabled = am.isEnabled();
+          touchExplorationEnabled = am.isTouchExplorationEnabled();
+        }
       } catch (Throwable ignored) {
       }
 
-      // Pre-fetch ApplicationInfo with GET_META_DATA if not already populated by FlutterLoader.
-      if (cachedApplicationInfo == null) {
-        try {
-          cachedApplicationInfo = ApplicationInfoLoader.getApplicationInfo(appContext);
-        } catch (Throwable ignored) {
-        }
-      }
-
-      // Pre-fetch primary display refresh rate in parallel with libflutter.so dlopen.
+      // Pre-fetch primary display refresh rate in parallel with libflutter.so dlopen so
+      // FlutterLoader.preloadAsync() and VsyncWaiter.getInstance() avoid a synchronous
+      // DisplayManager Binder IPC on the main thread.
       if (cachedRefreshRateFps <= 0.0f) {
         try {
           DisplayManager dm =
@@ -223,18 +286,6 @@ public final class FlutterStartupPrewarmer {
           }
         } catch (Throwable ignored) {
         }
-      }
-
-      boolean a11yEnabled = false;
-      boolean touchExplorationEnabled = false;
-      try {
-        AccessibilityManager am =
-            (AccessibilityManager) appContext.getSystemService(Context.ACCESSIBILITY_SERVICE);
-        if (am != null) {
-          a11yEnabled = am.isEnabled();
-          touchExplorationEnabled = am.isTouchExplorationEnabled();
-        }
-      } catch (Throwable ignored) {
       }
 
       ContentResolver cr = appContext.getContentResolver();
@@ -291,35 +342,15 @@ public final class FlutterStartupPrewarmer {
       } catch (Throwable ignored) {
       }
 
-      SettingsSnapshot snapshot =
-          new SettingsSnapshot(
-              a11yEnabled,
-              touchExplorationEnabled,
-              disableAnimations,
-              invertColors,
-              highContrast,
-              brieflyShowPassword,
-              use24HourFormat,
-              nativeSpellCheckServiceDefined);
-
-      // Pre-warm InputMethodManager and AutofillManager service proxies at low background
-      // priority after publishing SettingsSnapshot so lazy lookup in TextInputPlugin incurs
-      // zero first-tap Binder latency on first text-field interaction.
-      FlutterInjector.instance()
-          .executorService()
-          .execute(
-              () -> {
-                try {
-                  Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-                  appContext.getSystemService(Context.INPUT_METHOD_SERVICE);
-                  if (Build.VERSION.SDK_INT >= API_LEVELS.API_26) {
-                    Api26Impl.prewarmAutofillManager(appContext);
-                  }
-                } catch (Throwable ignored) {
-                }
-              });
-
-      return snapshot;
+      return new SettingsSnapshot(
+          a11yEnabled,
+          touchExplorationEnabled,
+          disableAnimations,
+          invertColors,
+          highContrast,
+          brieflyShowPassword,
+          use24HourFormat,
+          nativeSpellCheckServiceDefined);
     } catch (Throwable throwable) {
       return null;
     }

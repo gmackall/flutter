@@ -303,11 +303,16 @@ public class FlutterLoader {
                     // context bring-up starts at t~+4ms after Application.attachBaseContext().
                     executorService.execute(
                         () -> {
+                          final int prevPrewarmPriority = Process.getThreadPriority(Process.myTid());
                           try {
                             Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                          } catch (Throwable ignored) {
+                            flutterJNI.prewarmEngine(Build.VERSION.SDK_INT);
+                          } finally {
+                            try {
+                              Process.setThreadPriority(prevPrewarmPriority);
+                            } catch (Throwable ignored) {
+                            }
                           }
-                          flutterJNI.prewarmEngine(Build.VERSION.SDK_INT);
                         });
                     preInitialized = true;
                   } catch (Throwable throwable) {
@@ -339,11 +344,16 @@ public class FlutterLoader {
                 flutterJNI.updateRefreshRate();
                 executorService.execute(
                     () -> {
+                      final int prevFontPriority = Process.getThreadPriority(Process.myTid());
                       try {
                         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-                      } catch (Throwable ignored) {
+                        flutterJNI.prefetchDefaultFontManager();
+                      } finally {
+                        try {
+                          Process.setThreadPriority(prevFontPriority);
+                        } catch (Throwable ignored) {
+                        }
                       }
-                      flutterJNI.prefetchDefaultFontManager();
                     });
 
                 try {
