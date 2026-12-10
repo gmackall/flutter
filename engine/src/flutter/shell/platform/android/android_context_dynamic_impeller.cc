@@ -5,9 +5,13 @@
 #include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 
 #include <android/api-level.h>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -253,9 +257,42 @@ static void WriteBackendCacheChoice(
     default:
       return;
   }
-  std::string payload = cache_key + suffix;
-  fml::DataMapping mapping(payload);
-  fml::WriteAtomically(cache_dir, kBackendCacheFileName, mapping);
+  // Write via temp file + atomic rename WITHOUT fsync(). This file is a
+  // regenerable 64-byte backend hint; calling fml::WriteAtomically() triggers
+  // an f2fs checkpoint (::fsync) that stalls cold startup by 15-25 ms.
+  const std::string payload = cache_key + suffix;
+  const std::string tmp_name =
+      std::string(kBackendCacheFileName) + ".tmp." + std::to_string(::getpid());
+  const int dir_fd = cache_dir.get();
+  const int fd = ::openat(dir_fd, tmp_name.c_str(),
+                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return;
+  }
+  const char* data = payload.data();
+  size_t remaining = payload.size();
+  bool ok = true;
+  while (remaining > 0) {
+    const ssize_t written = ::write(fd, data, remaining);
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    data += written;
+    remaining -= static_cast<size_t>(written);
+  }
+  ::close(fd);
+  if (ok) {
+    if (::renameat(dir_fd, tmp_name.c_str(), dir_fd, kBackendCacheFileName) !=
+        0) {
+      ::unlinkat(dir_fd, tmp_name.c_str(), 0);
+    }
+  } else {
+    ::unlinkat(dir_fd, tmp_name.c_str(), 0);
+  }
 }
 
 // Bridges prewarmed AndroidContextGLImpeller's IO task runner to Shell's real
@@ -394,14 +431,14 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
       PublishEarlyBackend(settings, *cached->runtime_stage_backend);
     }
 
+    std::optional<impeller::RuntimeStageBackend> backend_to_cache;
     std::shared_ptr<AndroidContextVKImpeller> vk_ctx;
     if (!cached.has_value() || cached->use_vulkan) {
       vk_ctx = GetActualRenderingAPIForImpeller(api_level, settings);
       if (vk_ctx) {
         PublishEarlyBackend(settings, impeller::RuntimeStageBackend::kVulkan);
         if (!cached.has_value() || !cached->use_vulkan) {
-          WriteBackendCacheChoice(cache_key,
-                                  impeller::RuntimeStageBackend::kVulkan);
+          backend_to_cache = impeller::RuntimeStageBackend::kVulkan;
         }
         if (auto impeller_ctx = vk_ctx->GetImpellerContext()) {
           impeller_ctx->InitializeCommonlyUsedShadersAsync();
@@ -429,7 +466,7 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
           PublishEarlyBackend(settings, actual_backend);
           if (!cached.has_value() || cached->use_vulkan ||
               cached->runtime_stage_backend != actual_backend) {
-            WriteBackendCacheChoice(cache_key, actual_backend);
+            backend_to_cache = actual_backend;
           }
           gl_ctx = std::move(candidate_gl);
         } else {
@@ -454,6 +491,12 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
       }
     }
     s.ready.Signal();
+
+    if (backend_to_cache.has_value()) {
+      fml::RequestAffinity(fml::CpuAffinity::kEfficiency);
+      ::setpriority(PRIO_PROCESS, 0, 10);
+      WriteBackendCacheChoice(cache_key, *backend_to_cache);
+    }
 
     // Auto-reclaim prewarmed GPU resources & ThreadHost if the process was
     // started in the background (e.g. BroadcastReceiver/WorkManager) and never

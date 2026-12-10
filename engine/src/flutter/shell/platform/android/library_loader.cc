@@ -35,13 +35,21 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
   }
   const auto* phdrs =
       reinterpret_cast<const Elf64_Phdr*>(base + ehdr->e_phoff);
+  const auto symbol_addr = reinterpret_cast<uintptr_t>(symbol_in_self);
   uintptr_t text_addr = 0;
   size_t text_len = 0;
   constexpr size_t kMaxHotPrefixBytes = 2048 * 1024;  // 2.0 MiB orderfile hot prefix
   for (uint16_t i = 0; i < ehdr->e_phnum; ++i) {
     if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_X) != 0) {
-      text_addr = base + phdrs[i].p_vaddr;
-      text_len = std::min<size_t>(phdrs[i].p_memsz, kMaxHotPrefixBytes);
+      const uintptr_t seg_start = base + phdrs[i].p_vaddr;
+      const uintptr_t seg_end = seg_start + phdrs[i].p_memsz;
+      // With merged RX segments, PT_LOAD(PF_X) starts at vaddr 0x0 (.rodata +
+      // .eh_frame). Anchor the prefetch at JNI_OnLoad (start of the
+      // orderfile-packed hot .text prefix) when it lies in this segment.
+      text_addr = (symbol_addr >= seg_start && symbol_addr < seg_end)
+                      ? symbol_addr
+                      : seg_start;
+      text_len = std::min<size_t>(seg_end - text_addr, kMaxHotPrefixBytes);
       break;
     }
   }
