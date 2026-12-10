@@ -5,6 +5,8 @@
 #include "flutter/runtime/dart_snapshot.h"
 
 #include <sstream>
+#include <unordered_map>
+#include <utility>
 
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/native_library.h"
@@ -26,6 +28,9 @@ const char* DartSnapshot::kIsolateInstructionsSymbol = "kDartSnapshotText";
 // On other platforms this data is obtained by a dynamic symbol lookup.
 #define DART_SNAPSHOT_STATIC_LINK \
   ((FML_OS_WIN || FML_OS_ANDROID) && FLUTTER_JIT_RUNTIME)
+
+using NativeLibraryCache =
+    std::unordered_map<std::string, fml::RefPtr<fml::NativeLibrary>>;
 
 #if !DART_SNAPSHOT_STATIC_LINK
 
@@ -50,12 +55,29 @@ static std::unique_ptr<const fml::Mapping> GetFileMapping(
 // embedder API, embedders could specify the mapping directly. Once everyone
 // moves to the embedder API, this method can effectively be reduced to just
 // invoking the embedder_mapping_callback directly.
+static fml::RefPtr<fml::NativeLibrary> OpenNativeLibraryCached(
+    const std::string& path,
+    NativeLibraryCache* cache) {
+  if (cache) {
+    auto it = cache->find(path);
+    if (it != cache->end()) {
+      return it->second;
+    }
+  }
+  auto lib = fml::NativeLibrary::Create(path.c_str());
+  if (cache) {
+    (*cache)[path] = lib;
+  }
+  return lib;
+}
+
 static std::shared_ptr<const fml::Mapping> SearchMapping(
     const MappingCallback& embedder_mapping_callback,
     const std::string& file_path,
     const std::vector<std::string>& native_library_paths,
     const char* native_library_symbol_name,
-    bool is_executable) {
+    bool is_executable,
+    NativeLibraryCache* library_cache = nullptr) {
   // Ask the embedder. There is no fallback as we expect the embedders (via
   // their embedding APIs) to just specify the mappings directly.
   if (embedder_mapping_callback) {
@@ -79,21 +101,24 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
     if (path.empty()) {
       continue;
     }
-    auto native_library = fml::NativeLibrary::Create(path.c_str());
+    auto native_library = OpenNativeLibraryCached(path, library_cache);
     if (!native_library) {
       auto directory = fml::paths::GetExecutableDirectoryPath();
       if (directory.first) {
         std::string path_relative_to_executable =
             fml::paths::JoinPaths({directory.second, path});
-        native_library =
-            fml::NativeLibrary::Create(path_relative_to_executable.c_str());
+        native_library = OpenNativeLibraryCached(path_relative_to_executable,
+                                                 library_cache);
         if (!native_library) {
           std::string path_relative_to_parent =
               fml::paths::JoinPaths({directory.second, "..", path});
           native_library =
-              fml::NativeLibrary::Create(path_relative_to_parent.c_str());
+              OpenNativeLibraryCached(path_relative_to_parent, library_cache);
         }
       }
+    }
+    if (!native_library) {
+      continue;
     }
     auto symbol_mapping = std::make_unique<const fml::SymbolMapping>(
         native_library, native_library_symbol_name);
@@ -118,7 +143,8 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
 #endif  // !DART_SNAPSHOT_STATIC_LINK
 
 static std::shared_ptr<const fml::Mapping> ResolveVMData(
-    const Settings& settings) {
+    const Settings& settings,
+    NativeLibraryCache* library_cache = nullptr) {
 #if DART_SNAPSHOT_STATIC_LINK
   return std::make_unique<fml::NonOwnedMapping>(kDartSnapshotData,
                                                 0,        // size
@@ -131,13 +157,15 @@ static std::shared_ptr<const fml::Mapping> ResolveVMData(
       settings.vm_snapshot_data_path,      // file_path
       settings.application_library_paths,  // native_library_paths
       DartSnapshot::kVMDataSymbol,         // native_library_symbol_name
-      false                                // is_executable
+      false,                               // is_executable
+      library_cache                        // library_cache
   );
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
 
 static std::shared_ptr<const fml::Mapping> ResolveVMInstructions(
-    const Settings& settings) {
+    const Settings& settings,
+    NativeLibraryCache* library_cache = nullptr) {
 #if DART_SNAPSHOT_STATIC_LINK
   return std::make_unique<fml::NonOwnedMapping>(kDartSnapshotText,
                                                 0,        // size
@@ -150,13 +178,15 @@ static std::shared_ptr<const fml::Mapping> ResolveVMInstructions(
       settings.vm_snapshot_instr_path,      // file_path
       settings.application_library_paths,   // native_library_paths
       DartSnapshot::kVMInstructionsSymbol,  // native_library_symbol_name
-      true                                  // is_executable
+      true,                                 // is_executable
+      library_cache                         // library_cache
   );
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
 
 static std::shared_ptr<const fml::Mapping> ResolveIsolateData(
-    const Settings& settings) {
+    const Settings& settings,
+    NativeLibraryCache* library_cache = nullptr) {
 #if DART_SNAPSHOT_STATIC_LINK
   return std::make_unique<fml::NonOwnedMapping>(kDartSnapshotData,
                                                 0,        // size
@@ -169,13 +199,15 @@ static std::shared_ptr<const fml::Mapping> ResolveIsolateData(
       settings.isolate_snapshot_data_path,  // file_path
       settings.application_library_paths,   // native_library_paths
       DartSnapshot::kIsolateDataSymbol,     // native_library_symbol_name
-      false                                 // is_executable
+      false,                                // is_executable
+      library_cache                         // library_cache
   );
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
 
 static std::shared_ptr<const fml::Mapping> ResolveIsolateInstructions(
-    const Settings& settings) {
+    const Settings& settings,
+    NativeLibraryCache* library_cache = nullptr) {
 #if DART_SNAPSHOT_STATIC_LINK
   return std::make_unique<fml::NonOwnedMapping>(kDartSnapshotText,
                                                 0,        // size
@@ -188,7 +220,8 @@ static std::shared_ptr<const fml::Mapping> ResolveIsolateInstructions(
       settings.isolate_snapshot_instr_path,      // file_path
       settings.application_library_paths,        // native_library_paths
       DartSnapshot::kIsolateInstructionsSymbol,  // native_library_symbol_name
-      true                                       // is_executable
+      true,                                      // is_executable
+      library_cache                              // library_cache
   );
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }
@@ -196,10 +229,15 @@ static std::shared_ptr<const fml::Mapping> ResolveIsolateInstructions(
 fml::RefPtr<const DartSnapshot> DartSnapshot::VMSnapshotFromSettings(
     const Settings& settings) {
   TRACE_EVENT0("flutter", "DartSnapshot::VMSnapshotFromSettings");
-  auto snapshot =
-      fml::MakeRefCounted<DartSnapshot>(ResolveVMData(settings),         //
-                                        ResolveVMInstructions(settings)  //
-      );
+#if !DART_SNAPSHOT_STATIC_LINK
+  NativeLibraryCache library_cache;
+  auto snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveVMData(settings, &library_cache),
+      ResolveVMInstructions(settings, &library_cache));
+#else
+  auto snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveVMData(settings), ResolveVMInstructions(settings));
+#endif
   if (snapshot->IsValid()) {
     return snapshot;
   }
@@ -209,14 +247,40 @@ fml::RefPtr<const DartSnapshot> DartSnapshot::VMSnapshotFromSettings(
 fml::RefPtr<const DartSnapshot> DartSnapshot::IsolateSnapshotFromSettings(
     const Settings& settings) {
   TRACE_EVENT0("flutter", "DartSnapshot::IsolateSnapshotFromSettings");
-  auto snapshot =
-      fml::MakeRefCounted<DartSnapshot>(ResolveIsolateData(settings),         //
-                                        ResolveIsolateInstructions(settings)  //
-      );
+#if !DART_SNAPSHOT_STATIC_LINK
+  NativeLibraryCache library_cache;
+  auto snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveIsolateData(settings, &library_cache),
+      ResolveIsolateInstructions(settings, &library_cache));
+#else
+  auto snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveIsolateData(settings), ResolveIsolateInstructions(settings));
+#endif
   if (snapshot->IsValid()) {
     return snapshot;
   }
   return nullptr;
+}
+
+std::pair<fml::RefPtr<const DartSnapshot>, fml::RefPtr<const DartSnapshot>>
+DartSnapshot::VMAndIsolateSnapshotsFromSettings(const Settings& settings) {
+  TRACE_EVENT0("flutter", "DartSnapshot::VMAndIsolateSnapshotsFromSettings");
+#if !DART_SNAPSHOT_STATIC_LINK
+  NativeLibraryCache library_cache;
+  auto vm_snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveVMData(settings, &library_cache),
+      ResolveVMInstructions(settings, &library_cache));
+  auto isolate_snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveIsolateData(settings, &library_cache),
+      ResolveIsolateInstructions(settings, &library_cache));
+#else
+  auto vm_snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveVMData(settings), ResolveVMInstructions(settings));
+  auto isolate_snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveIsolateData(settings), ResolveIsolateInstructions(settings));
+#endif
+  return {vm_snapshot->IsValid() ? vm_snapshot : nullptr,
+          isolate_snapshot->IsValid() ? isolate_snapshot : nullptr};
 }
 
 fml::RefPtr<DartSnapshot> DartSnapshot::IsolateSnapshotFromMappings(
@@ -240,6 +304,15 @@ fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
     return nullptr;
   }
 
+#if FLUTTER_RUNTIME_MODE == FLUTTER_RUNTIME_MODE_RELEASE
+  // Release builds do not run the Dart VM service isolate; skip probing the
+  // filesystem for libvmservice_snapshot.so unless explicitly provided.
+  if (!settings.vmservice_snapshot_data && !settings.vmservice_snapshot_instr &&
+      settings.vmservice_snapshot_library_path.empty()) {
+    return nullptr;
+  }
+#endif
+
   std::vector<std::string> library_paths =
       settings.vmservice_snapshot_library_path;
   if (library_paths.empty()) {
@@ -255,12 +328,16 @@ fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
 #endif
   }
 
+  NativeLibraryCache library_cache;
   std::shared_ptr<const fml::Mapping> snapshot_data =
       SearchMapping(settings.vmservice_snapshot_data, "", library_paths,
-                    DartSnapshot::kIsolateDataSymbol, false);
-  std::shared_ptr<const fml::Mapping> snapshot_instructions =
-      SearchMapping(settings.vmservice_snapshot_instr, "", library_paths,
-                    DartSnapshot::kIsolateInstructionsSymbol, true);
+                    DartSnapshot::kIsolateDataSymbol, false, &library_cache);
+  if (!snapshot_data) {
+    return nullptr;
+  }
+  std::shared_ptr<const fml::Mapping> snapshot_instructions = SearchMapping(
+      settings.vmservice_snapshot_instr, "", library_paths,
+      DartSnapshot::kIsolateInstructionsSymbol, true, &library_cache);
   return IsolateSnapshotFromMappings(snapshot_data, snapshot_instructions);
 #endif  // DART_SNAPSHOT_STATIC_LINK
 }

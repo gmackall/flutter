@@ -5,6 +5,7 @@
 #define FML_USED_ON_EMBEDDER
 
 #include <android/log.h>
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <atomic>
 #include <cstring>
@@ -72,6 +73,16 @@ bool IsVivante() {
 }
 #endif  // FML_OS_ANDROID
 
+bool IsAndroidTraceEnabledFast() {
+  using ATraceIsEnabledFn = bool (*)();
+  static auto trace_is_enabled = reinterpret_cast<ATraceIsEnabledFn>(
+      ::dlsym(RTLD_DEFAULT, "ATrace_isEnabled"));
+  if (trace_is_enabled) {
+    return trace_is_enabled();
+  }
+  return impeller::android::GetProcTable().TraceIsEnabled();
+}
+
 }  // anonymous namespace
 
 FlutterMain::FlutterMain(const flutter::Settings& settings,
@@ -116,11 +127,21 @@ void FlutterMain::Init(JNIEnv* env,
 
   auto settings = SettingsFromCommandLine(command_line, true);
 
+  // Overlap Dart isolate creation and asset manifest loading with Android
+  // Activity/View setup on the UI thread, then merge onto the platform thread
+  // before main() runs so all user Dart/FFI/JNI code remains main-thread affine.
+  if (!command_line.HasOption(
+          FlagForSwitch(Switch::kMergedPlatformUiThread)) &&
+      !command_line.HasOption(
+          FlagForSwitch(Switch::kDisableMergedPlatformUiThread))) {
+    settings.merged_platform_ui_thread =
+        Settings::MergedPlatformUIThread::kMergeAfterLaunch;
+  }
+
   // Turn systracing on if ATrace_isEnabled is true and the user did not already
   // request systracing
   if (!settings.trace_systrace) {
-    settings.trace_systrace =
-        impeller::android::GetProcTable().TraceIsEnabled();
+    settings.trace_systrace = IsAndroidTraceEnabledFast();
     if (settings.trace_systrace) {
       __android_log_print(
           ANDROID_LOG_INFO, "Flutter",

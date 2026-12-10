@@ -160,6 +160,7 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRunningRootIsolate(
     tonic::DartState::Scope scope(isolate.get());
     if (settings.merged_platform_ui_thread !=
         Settings::MergedPlatformUIThread::kMergeAfterLaunch) {
+      isolate->owner_claimed_ = true;
       Dart_SetCurrentThreadOwnsIsolate();
     }
 
@@ -1489,6 +1490,10 @@ std::weak_ptr<DartIsolate> DartIsolate::GetWeakIsolatePtr() {
 }
 
 void DartIsolate::SetOwnerToCurrentThread() {
+  if (owner_claimed_) {
+    return;
+  }
+  owner_claimed_ = true;
   tonic::DartIsolateScope isolate_scope(isolate());
   Dart_SetCurrentThreadOwnsIsolate();
 }

@@ -102,6 +102,14 @@ class DartSnapshot : public fml::RefCountedThreadSafe<DartSnapshot> {
       const Settings& settings);
 
   //----------------------------------------------------------------------------
+  /// @brief      Infer both the VM and isolate snapshots from settings while
+  ///             reusing opened native library handles across lookups.
+  ///
+  static std::pair<fml::RefPtr<const DartSnapshot>,
+                   fml::RefPtr<const DartSnapshot>>
+  VMAndIsolateSnapshotsFromSettings(const Settings& settings);
+
+  //----------------------------------------------------------------------------
   /// @brief      Create an isolate snapshot from existing fml::Mappings.
   ///
   /// @param[in]  snapshot_data          The mapping for the heap snapshot.

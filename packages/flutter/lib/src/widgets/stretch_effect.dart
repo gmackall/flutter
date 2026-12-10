@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 
 import 'basic.dart';
+import 'binding.dart';
 import 'framework.dart';
 import 'image_filter.dart';
 
@@ -172,12 +173,19 @@ class _StretchOverscrollEffectState extends State<_StretchOverscrollEffect> {
   @override
   void initState() {
     super.initState();
-    _StretchEffectShader.initializeShader();
+    if (widget.stretchStrength.abs() > precisionErrorTolerance) {
+      _StretchEffectShader.initializeShader();
+    } else {
+      _StretchEffectShader.scheduleInitializeShader();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final bool isShaderNeeded = widget.stretchStrength.abs() > precisionErrorTolerance;
+    if (isShaderNeeded && !_StretchEffectShader._initCalled) {
+      _StretchEffectShader.initializeShader();
+    }
 
     final ui.ImageFilter imageFilter;
 
@@ -269,9 +277,22 @@ class _StretchEffectUniforms {
 }
 
 class _StretchEffectShader {
+  static bool _initScheduled = false;
   static bool _initCalled = false;
   static bool _initialized = false;
   static ui.FragmentProgram? _program;
+
+  static void scheduleInitializeShader() {
+    if (!_initCalled && !_initScheduled) {
+      _initScheduled = true;
+      // Defer loading the overscroll shader until after the first frame is
+      // rasterized so initState() does not synchronously stall startup on
+      // RuntimeStageBackend / Impeller context creation.
+      WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) {
+        initializeShader();
+      });
+    }
+  }
 
   static void initializeShader() {
     if (!_initCalled) {
