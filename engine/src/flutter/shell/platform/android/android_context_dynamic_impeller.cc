@@ -261,8 +261,11 @@ static void WriteBackendCacheChoice(
   // regenerable 64-byte backend hint; calling fml::WriteAtomically() triggers
   // an f2fs checkpoint (::fsync) that stalls cold startup by 15-25 ms.
   const std::string payload = cache_key + suffix;
+  static std::atomic<uint64_t> tmp_counter{0};
   const std::string tmp_name =
-      std::string(kBackendCacheFileName) + ".tmp." + std::to_string(::getpid());
+      std::string(kBackendCacheFileName) + ".tmp." +
+      std::to_string(::getpid()) + "." +
+      std::to_string(tmp_counter.fetch_add(1, std::memory_order_relaxed));
   const int dir_fd = cache_dir.get();
   const int fd = ::openat(dir_fd, tmp_name.c_str(),
                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);

@@ -72,233 +72,203 @@ static void InitImpellerVulkanDispatcher(
     vk::detail::DispatchLoaderDynamic& dispatcher,
     vk::Instance instance_cpp,
     bool enable_validations) {
-  using Dispatcher = vk::detail::DispatchLoaderDynamic;
-  static_assert(std::is_standard_layout_v<Dispatcher>);
-
   const VkInstance instance = static_cast<VkInstance>(instance_cpp);
   const PFN_vkGetInstanceProcAddr get_proc = dispatcher.vkGetInstanceProcAddr;
 
-  struct ProcEntry {
-    uint16_t offset;
-    const char* name;
+  auto resolve = [get_proc, instance](auto& slot, const char* name) {
+    slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(
+        get_proc(instance, name));
   };
-  struct PromotedProcEntry {
-    uint16_t core_offset;
-    uint16_t khr_offset;
-    const char* core_name;
-    const char* khr_name;
+  auto resolve_promoted = [get_proc, instance](auto& core_slot, auto& khr_slot,
+                                               const char* core_name,
+                                               const char* khr_name) {
+    PFN_vkVoidFunction fn = get_proc(instance, core_name);
+    if (!fn) {
+      fn = get_proc(instance, khr_name);
+    }
+    core_slot =
+        reinterpret_cast<std::remove_reference_t<decltype(core_slot)>>(fn);
+    khr_slot =
+        reinterpret_cast<std::remove_reference_t<decltype(khr_slot)>>(fn);
   };
 
-#define IMPELLER_VK_PROC(name) \
-  ProcEntry { static_cast<uint16_t>(offsetof(Dispatcher, name)), #name }
-#define IMPELLER_VK_PROMOTED_PROC(name)                               \
-  PromotedProcEntry {                                                 \
-    static_cast<uint16_t>(offsetof(Dispatcher, name)),                \
-        static_cast<uint16_t>(offsetof(Dispatcher, name##KHR)), #name, \
-        #name "KHR"                                                   \
-  }
+#define IMPELLER_VK_PROC(name) resolve(dispatcher.name, #name)
+#define IMPELLER_VK_PROMOTED_PROC(name) \
+  resolve_promoted(dispatcher.name, dispatcher.name##KHR, #name, #name "KHR")
 
   // Only resolve the Vulkan entry points actually used by Impeller, VMA, and
   // the Flutter shell rather than calling vulkan.hpp's generated
   // DispatchLoaderDynamic::init(vk::Instance) (~829 vkGetInstanceProcAddr
   // lookups across 188 extensions and ~50 KB of .text/.rodata).
-  static constexpr ProcEntry kCoreProcs[] = {
-      // Vulkan 1.0 Instance / PhysicalDevice / Device / Queue
-      IMPELLER_VK_PROC(vkDestroyInstance),
-      IMPELLER_VK_PROC(vkEnumeratePhysicalDevices),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceFeatures),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceFormatProperties),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceImageFormatProperties),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceProperties),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceQueueFamilyProperties),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceMemoryProperties),
-      IMPELLER_VK_PROC(vkGetDeviceProcAddr),
-      IMPELLER_VK_PROC(vkCreateDevice),
-      IMPELLER_VK_PROC(vkDestroyDevice),
-      IMPELLER_VK_PROC(vkEnumerateDeviceExtensionProperties),
-      IMPELLER_VK_PROC(vkGetDeviceQueue),
-      IMPELLER_VK_PROC(vkQueueSubmit),
-      IMPELLER_VK_PROC(vkQueueWaitIdle),
-      IMPELLER_VK_PROC(vkDeviceWaitIdle),
-      // Memory & Resources (Impeller + VMA)
-      IMPELLER_VK_PROC(vkAllocateMemory),
-      IMPELLER_VK_PROC(vkFreeMemory),
-      IMPELLER_VK_PROC(vkMapMemory),
-      IMPELLER_VK_PROC(vkUnmapMemory),
-      IMPELLER_VK_PROC(vkFlushMappedMemoryRanges),
-      IMPELLER_VK_PROC(vkInvalidateMappedMemoryRanges),
-      IMPELLER_VK_PROC(vkBindBufferMemory),
-      IMPELLER_VK_PROC(vkBindImageMemory),
-      IMPELLER_VK_PROC(vkGetBufferMemoryRequirements),
-      IMPELLER_VK_PROC(vkGetImageMemoryRequirements),
-      IMPELLER_VK_PROC(vkCreateFence),
-      IMPELLER_VK_PROC(vkDestroyFence),
-      IMPELLER_VK_PROC(vkResetFences),
-      IMPELLER_VK_PROC(vkGetFenceStatus),
-      IMPELLER_VK_PROC(vkWaitForFences),
-      IMPELLER_VK_PROC(vkCreateSemaphore),
-      IMPELLER_VK_PROC(vkDestroySemaphore),
-      IMPELLER_VK_PROC(vkCreateEvent),
-      IMPELLER_VK_PROC(vkDestroyEvent),
-      IMPELLER_VK_PROC(vkCreateQueryPool),
-      IMPELLER_VK_PROC(vkDestroyQueryPool),
-      IMPELLER_VK_PROC(vkGetQueryPoolResults),
-      IMPELLER_VK_PROC(vkCreateBuffer),
-      IMPELLER_VK_PROC(vkDestroyBuffer),
-      IMPELLER_VK_PROC(vkCreateImage),
-      IMPELLER_VK_PROC(vkDestroyImage),
-      IMPELLER_VK_PROC(vkCreateImageView),
-      IMPELLER_VK_PROC(vkDestroyImageView),
-      IMPELLER_VK_PROC(vkCreateShaderModule),
-      IMPELLER_VK_PROC(vkDestroyShaderModule),
-      IMPELLER_VK_PROC(vkCreatePipelineCache),
-      IMPELLER_VK_PROC(vkDestroyPipelineCache),
-      IMPELLER_VK_PROC(vkGetPipelineCacheData),
-      IMPELLER_VK_PROC(vkCreateGraphicsPipelines),
-      IMPELLER_VK_PROC(vkCreateComputePipelines),
-      IMPELLER_VK_PROC(vkDestroyPipeline),
-      IMPELLER_VK_PROC(vkCreatePipelineLayout),
-      IMPELLER_VK_PROC(vkDestroyPipelineLayout),
-      IMPELLER_VK_PROC(vkCreateSampler),
-      IMPELLER_VK_PROC(vkDestroySampler),
-      IMPELLER_VK_PROC(vkCreateDescriptorSetLayout),
-      IMPELLER_VK_PROC(vkDestroyDescriptorSetLayout),
-      IMPELLER_VK_PROC(vkCreateDescriptorPool),
-      IMPELLER_VK_PROC(vkDestroyDescriptorPool),
-      IMPELLER_VK_PROC(vkResetDescriptorPool),
-      IMPELLER_VK_PROC(vkAllocateDescriptorSets),
-      IMPELLER_VK_PROC(vkFreeDescriptorSets),
-      IMPELLER_VK_PROC(vkUpdateDescriptorSets),
-      IMPELLER_VK_PROC(vkCreateFramebuffer),
-      IMPELLER_VK_PROC(vkDestroyFramebuffer),
-      IMPELLER_VK_PROC(vkCreateRenderPass),
-      IMPELLER_VK_PROC(vkDestroyRenderPass),
-      // Command Pool & Command Buffer Recording
-      IMPELLER_VK_PROC(vkCreateCommandPool),
-      IMPELLER_VK_PROC(vkDestroyCommandPool),
-      IMPELLER_VK_PROC(vkResetCommandPool),
-      IMPELLER_VK_PROC(vkAllocateCommandBuffers),
-      IMPELLER_VK_PROC(vkFreeCommandBuffers),
-      IMPELLER_VK_PROC(vkBeginCommandBuffer),
-      IMPELLER_VK_PROC(vkEndCommandBuffer),
-      IMPELLER_VK_PROC(vkResetCommandBuffer),
-      IMPELLER_VK_PROC(vkCmdBindPipeline),
-      IMPELLER_VK_PROC(vkCmdSetViewport),
-      IMPELLER_VK_PROC(vkCmdSetScissor),
-      IMPELLER_VK_PROC(vkCmdSetLineWidth),
-      IMPELLER_VK_PROC(vkCmdSetStencilReference),
-      IMPELLER_VK_PROC(vkCmdBindDescriptorSets),
-      IMPELLER_VK_PROC(vkCmdBindIndexBuffer),
-      IMPELLER_VK_PROC(vkCmdBindVertexBuffers),
-      IMPELLER_VK_PROC(vkCmdDraw),
-      IMPELLER_VK_PROC(vkCmdDrawIndexed),
-      IMPELLER_VK_PROC(vkCmdDispatch),
-      IMPELLER_VK_PROC(vkCmdCopyBuffer),
-      IMPELLER_VK_PROC(vkCmdCopyImage),
-      IMPELLER_VK_PROC(vkCmdBlitImage),
-      IMPELLER_VK_PROC(vkCmdCopyBufferToImage),
-      IMPELLER_VK_PROC(vkCmdCopyImageToBuffer),
-      IMPELLER_VK_PROC(vkCmdPipelineBarrier),
-      IMPELLER_VK_PROC(vkCmdResetQueryPool),
-      IMPELLER_VK_PROC(vkCmdWriteTimestamp),
-      IMPELLER_VK_PROC(vkCmdBeginRenderPass),
-      IMPELLER_VK_PROC(vkCmdEndRenderPass),
-      // WSI / Swapchain / External Sync
-      IMPELLER_VK_PROC(vkDestroySurfaceKHR),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceSupportKHR),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceFormatsKHR),
-      IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfacePresentModesKHR),
-      IMPELLER_VK_PROC(vkCreateSwapchainKHR),
-      IMPELLER_VK_PROC(vkDestroySwapchainKHR),
-      IMPELLER_VK_PROC(vkGetSwapchainImagesKHR),
-      IMPELLER_VK_PROC(vkAcquireNextImageKHR),
-      IMPELLER_VK_PROC(vkQueuePresentKHR),
-      IMPELLER_VK_PROC(vkImportSemaphoreFdKHR),
-      IMPELLER_VK_PROC(vkGetSemaphoreFdKHR),
-      IMPELLER_VK_PROC(vkImportFenceFdKHR),
-      IMPELLER_VK_PROC(vkGetFenceFdKHR),
-      // Platform-specific WSI & Android HardwareBuffer
+  // Vulkan 1.0 Instance / PhysicalDevice / Device / Queue
+  IMPELLER_VK_PROC(vkDestroyInstance);
+  IMPELLER_VK_PROC(vkEnumeratePhysicalDevices);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceFeatures);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceFormatProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceImageFormatProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceQueueFamilyProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceMemoryProperties);
+  IMPELLER_VK_PROC(vkGetDeviceProcAddr);
+  IMPELLER_VK_PROC(vkCreateDevice);
+  IMPELLER_VK_PROC(vkDestroyDevice);
+  IMPELLER_VK_PROC(vkEnumerateDeviceExtensionProperties);
+  IMPELLER_VK_PROC(vkGetDeviceQueue);
+  IMPELLER_VK_PROC(vkQueueSubmit);
+  IMPELLER_VK_PROC(vkQueueWaitIdle);
+  IMPELLER_VK_PROC(vkDeviceWaitIdle);
+  // Memory & Resources (Impeller + VMA)
+  IMPELLER_VK_PROC(vkAllocateMemory);
+  IMPELLER_VK_PROC(vkFreeMemory);
+  IMPELLER_VK_PROC(vkMapMemory);
+  IMPELLER_VK_PROC(vkUnmapMemory);
+  IMPELLER_VK_PROC(vkFlushMappedMemoryRanges);
+  IMPELLER_VK_PROC(vkInvalidateMappedMemoryRanges);
+  IMPELLER_VK_PROC(vkBindBufferMemory);
+  IMPELLER_VK_PROC(vkBindImageMemory);
+  IMPELLER_VK_PROC(vkGetBufferMemoryRequirements);
+  IMPELLER_VK_PROC(vkGetImageMemoryRequirements);
+  IMPELLER_VK_PROC(vkCreateFence);
+  IMPELLER_VK_PROC(vkDestroyFence);
+  IMPELLER_VK_PROC(vkResetFences);
+  IMPELLER_VK_PROC(vkGetFenceStatus);
+  IMPELLER_VK_PROC(vkWaitForFences);
+  IMPELLER_VK_PROC(vkCreateSemaphore);
+  IMPELLER_VK_PROC(vkDestroySemaphore);
+  IMPELLER_VK_PROC(vkCreateEvent);
+  IMPELLER_VK_PROC(vkDestroyEvent);
+  IMPELLER_VK_PROC(vkCreateQueryPool);
+  IMPELLER_VK_PROC(vkDestroyQueryPool);
+  IMPELLER_VK_PROC(vkGetQueryPoolResults);
+  IMPELLER_VK_PROC(vkCreateBuffer);
+  IMPELLER_VK_PROC(vkDestroyBuffer);
+  IMPELLER_VK_PROC(vkCreateImage);
+  IMPELLER_VK_PROC(vkDestroyImage);
+  IMPELLER_VK_PROC(vkCreateImageView);
+  IMPELLER_VK_PROC(vkDestroyImageView);
+  IMPELLER_VK_PROC(vkCreateShaderModule);
+  IMPELLER_VK_PROC(vkDestroyShaderModule);
+  IMPELLER_VK_PROC(vkCreatePipelineCache);
+  IMPELLER_VK_PROC(vkDestroyPipelineCache);
+  IMPELLER_VK_PROC(vkGetPipelineCacheData);
+  IMPELLER_VK_PROC(vkCreateGraphicsPipelines);
+  IMPELLER_VK_PROC(vkCreateComputePipelines);
+  IMPELLER_VK_PROC(vkDestroyPipeline);
+  IMPELLER_VK_PROC(vkCreatePipelineLayout);
+  IMPELLER_VK_PROC(vkDestroyPipelineLayout);
+  IMPELLER_VK_PROC(vkCreateSampler);
+  IMPELLER_VK_PROC(vkDestroySampler);
+  IMPELLER_VK_PROC(vkCreateDescriptorSetLayout);
+  IMPELLER_VK_PROC(vkDestroyDescriptorSetLayout);
+  IMPELLER_VK_PROC(vkCreateDescriptorPool);
+  IMPELLER_VK_PROC(vkDestroyDescriptorPool);
+  IMPELLER_VK_PROC(vkResetDescriptorPool);
+  IMPELLER_VK_PROC(vkAllocateDescriptorSets);
+  IMPELLER_VK_PROC(vkFreeDescriptorSets);
+  IMPELLER_VK_PROC(vkUpdateDescriptorSets);
+  IMPELLER_VK_PROC(vkCreateFramebuffer);
+  IMPELLER_VK_PROC(vkDestroyFramebuffer);
+  IMPELLER_VK_PROC(vkCreateRenderPass);
+  IMPELLER_VK_PROC(vkDestroyRenderPass);
+  // Command Pool & Command Buffer Recording
+  IMPELLER_VK_PROC(vkCreateCommandPool);
+  IMPELLER_VK_PROC(vkDestroyCommandPool);
+  IMPELLER_VK_PROC(vkResetCommandPool);
+  IMPELLER_VK_PROC(vkAllocateCommandBuffers);
+  IMPELLER_VK_PROC(vkFreeCommandBuffers);
+  IMPELLER_VK_PROC(vkBeginCommandBuffer);
+  IMPELLER_VK_PROC(vkEndCommandBuffer);
+  IMPELLER_VK_PROC(vkResetCommandBuffer);
+  IMPELLER_VK_PROC(vkCmdBindPipeline);
+  IMPELLER_VK_PROC(vkCmdSetViewport);
+  IMPELLER_VK_PROC(vkCmdSetScissor);
+  IMPELLER_VK_PROC(vkCmdSetLineWidth);
+  IMPELLER_VK_PROC(vkCmdSetStencilReference);
+  IMPELLER_VK_PROC(vkCmdBindDescriptorSets);
+  IMPELLER_VK_PROC(vkCmdBindIndexBuffer);
+  IMPELLER_VK_PROC(vkCmdBindVertexBuffers);
+  IMPELLER_VK_PROC(vkCmdDraw);
+  IMPELLER_VK_PROC(vkCmdDrawIndexed);
+  IMPELLER_VK_PROC(vkCmdDispatch);
+  IMPELLER_VK_PROC(vkCmdCopyBuffer);
+  IMPELLER_VK_PROC(vkCmdCopyImage);
+  IMPELLER_VK_PROC(vkCmdBlitImage);
+  IMPELLER_VK_PROC(vkCmdCopyBufferToImage);
+  IMPELLER_VK_PROC(vkCmdCopyImageToBuffer);
+  IMPELLER_VK_PROC(vkCmdPipelineBarrier);
+  IMPELLER_VK_PROC(vkCmdResetQueryPool);
+  IMPELLER_VK_PROC(vkCmdWriteTimestamp);
+  IMPELLER_VK_PROC(vkCmdBeginRenderPass);
+  IMPELLER_VK_PROC(vkCmdEndRenderPass);
+  // WSI / Swapchain / External Sync
+  IMPELLER_VK_PROC(vkDestroySurfaceKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceSupportKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceFormatsKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfacePresentModesKHR);
+  IMPELLER_VK_PROC(vkCreateSwapchainKHR);
+  IMPELLER_VK_PROC(vkDestroySwapchainKHR);
+  IMPELLER_VK_PROC(vkGetSwapchainImagesKHR);
+  IMPELLER_VK_PROC(vkAcquireNextImageKHR);
+  IMPELLER_VK_PROC(vkQueuePresentKHR);
+  IMPELLER_VK_PROC(vkImportSemaphoreFdKHR);
+  IMPELLER_VK_PROC(vkGetSemaphoreFdKHR);
+  IMPELLER_VK_PROC(vkImportFenceFdKHR);
+  IMPELLER_VK_PROC(vkGetFenceFdKHR);
+  // Platform-specific WSI & Android HardwareBuffer
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
-      IMPELLER_VK_PROC(vkCreateAndroidSurfaceKHR),
-      IMPELLER_VK_PROC(vkGetAndroidHardwareBufferPropertiesANDROID),
-      IMPELLER_VK_PROC(vkGetMemoryAndroidHardwareBufferANDROID),
+  IMPELLER_VK_PROC(vkCreateAndroidSurfaceKHR);
+  IMPELLER_VK_PROC(vkGetAndroidHardwareBufferPropertiesANDROID);
+  IMPELLER_VK_PROC(vkGetMemoryAndroidHardwareBufferANDROID);
 #endif
 #if defined(VK_USE_PLATFORM_METAL_EXT)
-      IMPELLER_VK_PROC(vkCreateMetalSurfaceEXT),
+  IMPELLER_VK_PROC(vkCreateMetalSurfaceEXT);
 #endif
 #if defined(VK_USE_PLATFORM_MACOS_MVK)
-      IMPELLER_VK_PROC(vkCreateMacOSSurfaceMVK),
+  IMPELLER_VK_PROC(vkCreateMacOSSurfaceMVK);
 #endif
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
-      IMPELLER_VK_PROC(vkCreateWin32SurfaceKHR),
+  IMPELLER_VK_PROC(vkCreateWin32SurfaceKHR);
 #endif
 #if defined(VK_USE_PLATFORM_XCB_KHR)
-      IMPELLER_VK_PROC(vkCreateXcbSurfaceKHR),
+  IMPELLER_VK_PROC(vkCreateXcbSurfaceKHR);
 #endif
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
-      IMPELLER_VK_PROC(vkCreateXlibSurfaceKHR),
+  IMPELLER_VK_PROC(vkCreateXlibSurfaceKHR);
 #endif
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR)
-      IMPELLER_VK_PROC(vkCreateWaylandSurfaceKHR),
+  IMPELLER_VK_PROC(vkCreateWaylandSurfaceKHR);
 #endif
 #if !defined(FML_OS_ANDROID)
-      IMPELLER_VK_PROC(vkCreateHeadlessSurfaceEXT),
+  IMPELLER_VK_PROC(vkCreateHeadlessSurfaceEXT);
 #endif
-  };
 
-  static constexpr PromotedProcEntry kPromoted11Procs[] = {
-      IMPELLER_VK_PROMOTED_PROC(vkBindBufferMemory2),
-      IMPELLER_VK_PROMOTED_PROC(vkBindImageMemory2),
-      IMPELLER_VK_PROMOTED_PROC(vkGetImageMemoryRequirements2),
-      IMPELLER_VK_PROMOTED_PROC(vkGetBufferMemoryRequirements2),
-      IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceFeatures2),
-      IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceProperties2),
-      IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceImageFormatProperties2),
-      IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceMemoryProperties2),
-      IMPELLER_VK_PROMOTED_PROC(vkTrimCommandPool),
-      IMPELLER_VK_PROMOTED_PROC(vkCreateSamplerYcbcrConversion),
-      IMPELLER_VK_PROMOTED_PROC(vkDestroySamplerYcbcrConversion),
-  };
+  IMPELLER_VK_PROMOTED_PROC(vkBindBufferMemory2);
+  IMPELLER_VK_PROMOTED_PROC(vkBindImageMemory2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetImageMemoryRequirements2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetBufferMemoryRequirements2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceFeatures2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceProperties2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceImageFormatProperties2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceMemoryProperties2);
+  IMPELLER_VK_PROMOTED_PROC(vkTrimCommandPool);
+  IMPELLER_VK_PROMOTED_PROC(vkCreateSamplerYcbcrConversion);
+  IMPELLER_VK_PROMOTED_PROC(vkDestroySamplerYcbcrConversion);
 
-  static constexpr ProcEntry kDebugUtilsProcs[] = {
-      IMPELLER_VK_PROC(vkSetDebugUtilsObjectNameEXT),
-      IMPELLER_VK_PROC(vkQueueBeginDebugUtilsLabelEXT),
-      IMPELLER_VK_PROC(vkQueueEndDebugUtilsLabelEXT),
-      IMPELLER_VK_PROC(vkQueueInsertDebugUtilsLabelEXT),
-      IMPELLER_VK_PROC(vkCmdBeginDebugUtilsLabelEXT),
-      IMPELLER_VK_PROC(vkCmdEndDebugUtilsLabelEXT),
-      IMPELLER_VK_PROC(vkCmdInsertDebugUtilsLabelEXT),
-      IMPELLER_VK_PROC(vkCreateDebugUtilsMessengerEXT),
-      IMPELLER_VK_PROC(vkDestroyDebugUtilsMessengerEXT),
-  };
+  if (enable_validations) {
+    IMPELLER_VK_PROC(vkSetDebugUtilsObjectNameEXT);
+    IMPELLER_VK_PROC(vkQueueBeginDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkQueueEndDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkQueueInsertDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCmdBeginDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCmdEndDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCmdInsertDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCreateDebugUtilsMessengerEXT);
+    IMPELLER_VK_PROC(vkDestroyDebugUtilsMessengerEXT);
+  }
 
 #undef IMPELLER_VK_PROC
 #undef IMPELLER_VK_PROMOTED_PROC
-
-  auto store_proc = [&](uint16_t offset, PFN_vkVoidFunction fn) {
-    std::memcpy(reinterpret_cast<uint8_t*>(&dispatcher) + offset, &fn,
-                sizeof(fn));
-  };
-
-  for (const auto& entry : kCoreProcs) {
-    store_proc(entry.offset, get_proc(instance, entry.name));
-  }
-
-  for (const auto& entry : kPromoted11Procs) {
-    PFN_vkVoidFunction fn = get_proc(instance, entry.core_name);
-    if (!fn) {
-      fn = get_proc(instance, entry.khr_name);
-    }
-    store_proc(entry.core_offset, fn);
-    store_proc(entry.khr_offset, fn);
-  }
-
-  if (enable_validations) {
-    for (const auto& entry : kDebugUtilsProcs) {
-      store_proc(entry.offset, get_proc(instance, entry.name));
-    }
-  }
 }
 
 static std::optional<

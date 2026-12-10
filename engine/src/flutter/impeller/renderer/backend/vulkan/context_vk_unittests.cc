@@ -302,20 +302,11 @@ TEST(ContextVKTest, WarmUpFunctionCreatesRenderPass) {
   auto functions = GetMockVulkanFunctions(context->GetDevice());
   ASSERT_TRUE(std::find(functions->begin(), functions->end(),
                         "vkCreateRenderPass") != functions->end());
-  ASSERT_TRUE(std::find(functions->begin(), functions->end(),
-                        "vkCreateCommandPool") != functions->end());
-  ASSERT_TRUE(std::find(functions->begin(), functions->end(),
-                        "vkAllocateCommandBuffers") != functions->end());
-  ASSERT_TRUE(std::find(functions->begin(), functions->end(),
-                        "vkFreeCommandBuffers") != functions->end());
-  ASSERT_TRUE(std::find(functions->begin(), functions->end(),
-                        "vkDestroyCommandPool") != functions->end());
-  ASSERT_TRUE(std::find(functions->begin(), functions->end(),
-                        "vkDestroyFramebuffer") != functions->end());
-  ASSERT_TRUE(std::find(functions->begin(), functions->end(),
-                        "vkDestroyImageView") != functions->end());
-  ASSERT_TRUE(std::find(functions->begin(), functions->end(),
-                        "vkDestroyImage") != functions->end());
+  // Render pass warmup populates the ContextVK render-pass cache directly
+  // without allocating throwaway command pools, framebuffers, or images.
+  ASSERT_EQ(std::find(functions->begin(), functions->end(),
+                      "vkCreateCommandPool"),
+            functions->end());
 }
 
 TEST(ContextVKTest, RenderPassCacheDeduplicatesIdenticalPasses) {
