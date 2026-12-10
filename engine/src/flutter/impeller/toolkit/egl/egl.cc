@@ -4,15 +4,43 @@
 
 #include "impeller/toolkit/egl/egl.h"
 
+#include "flutter/fml/build_config.h"
 #include "flutter/fml/logging.h"
+
+#if FML_OS_ANDROID
+#include <dlfcn.h>
+#endif
 
 namespace impeller {
 namespace egl {
 
 std::function<void*(const char*)> CreateProcAddressResolver() {
+#if FML_OS_ANDROID
+  // libflutter.so links libGLESv2.so directly (DT_NEEDED). Resolving core
+  // GLES 2.0/3.0 symbols from libGLESv2.so via dlsym() avoids ~150 redundant
+  // eglGetProcAddress() calls (which trigger vendor open() + double dlsym()
+  // overhead per symbol on Android) while preserving eglGetProcAddress()
+  // fallback for extension entry points.
+  static void* gles_handle = []() -> void* {
+    void* handle = ::dlopen("libGLESv2.so", RTLD_LAZY | RTLD_NOLOAD);
+    if (!handle) {
+      handle = ::dlopen("libGLESv2.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    return handle;
+  }();
+  return [](const char* name) -> void* {
+    if (gles_handle) {
+      if (void* sym = ::dlsym(gles_handle, name)) {
+        return sym;
+      }
+    }
+    return reinterpret_cast<void*>(::eglGetProcAddress(name));
+  };
+#else
   return [](const char* name) -> void* {
     return reinterpret_cast<void*>(::eglGetProcAddress(name));
   };
+#endif
 }
 
 static const char* EGLErrorToString(EGLint error) {

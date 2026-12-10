@@ -159,34 +159,49 @@ ProcTableGLES::ProcTableGLES(  // NOLINT(google-readability-function-size)
                   "glCompressedTexSubImage3DNV");
   }
 
-  FOR_EACH_IMPELLER_EXT_PROC(IMPELLER_PROC);
+  if (description_->HasDebugExtension()) {
+    IMPELLER_PROC(DebugMessageControlKHR);
+    IMPELLER_PROC(DebugMessageCallbackKHR);
+    if (IP_ENABLE_GLES_LABELING) {
+      IMPELLER_PROC(PushDebugGroupKHR);
+      IMPELLER_PROC(PopDebugGroupKHR);
+      IMPELLER_PROC(ObjectLabelKHR);
+      GetIntegerv(GL_MAX_LABEL_LENGTH_KHR, &debug_label_max_length_);
+    }
+  }
+
+  if (description_->HasExtension("GL_EXT_discard_framebuffer")) {
+    IMPELLER_PROC(DiscardFramebufferEXT);
+  }
+
+  if (description_->HasExtension("GL_EXT_multisampled_render_to_texture")) {
+    IMPELLER_PROC(FramebufferTexture2DMultisampleEXT);
+    IMPELLER_PROC(RenderbufferStorageMultisampleEXT);
+  }
+
+  if (description_->HasExtension("GL_EXT_disjoint_timer_query")) {
+    IMPELLER_PROC(GenQueriesEXT);
+    IMPELLER_PROC(DeleteQueriesEXT);
+    IMPELLER_PROC(GetQueryObjectui64vEXT);
+    IMPELLER_PROC(BeginQueryEXT);
+    IMPELLER_PROC(EndQueryEXT);
+    IMPELLER_PROC(GetQueryObjectuivEXT);
+  }
+
+  if (description_->HasExtension("GL_ANGLE_framebuffer_blit")) {
+    IMPELLER_PROC(BlitFramebufferANGLE);
+  }
+
+  if (description_->HasExtension("GL_EXT_instanced_arrays")) {
+    IMPELLER_PROC(VertexAttribDivisorEXT);
+  }
+
+  if (description_->HasExtension("GL_EXT_draw_instanced")) {
+    IMPELLER_PROC(DrawArraysInstancedEXT);
+    IMPELLER_PROC(DrawElementsInstancedEXT);
+  }
 
 #undef IMPELLER_PROC
-
-  if (!IP_ENABLE_GLES_LABELING || !description_->HasDebugExtension()) {
-    PushDebugGroupKHR.Reset();
-    PopDebugGroupKHR.Reset();
-    ObjectLabelKHR.Reset();
-  } else {
-    GetIntegerv(GL_MAX_LABEL_LENGTH_KHR, &debug_label_max_length_);
-  }
-
-  if (!description_->HasExtension("GL_EXT_discard_framebuffer")) {
-    DiscardFramebufferEXT.Reset();
-  }
-
-  if (!description_->HasExtension("GL_ANGLE_framebuffer_blit")) {
-    BlitFramebufferANGLE.Reset();
-  }
-
-  if (!description_->HasExtension("GL_EXT_instanced_arrays")) {
-    VertexAttribDivisorEXT.Reset();
-  }
-
-  if (!description_->HasExtension("GL_EXT_draw_instanced")) {
-    DrawArraysInstancedEXT.Reset();
-    DrawElementsInstancedEXT.Reset();
-  }
 
   capabilities_ = std::make_shared<CapabilitiesGLES>(*this);
 
