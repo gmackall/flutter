@@ -601,6 +601,14 @@ void vkDestroyImage(VkDevice device,
   mock_device->AddCalledFunction("vkDestroyImage");
 }
 
+void vkGetImageMemoryRequirements(VkDevice device,
+                                  VkImage image,
+                                  VkMemoryRequirements* pMemoryRequirements) {
+  pMemoryRequirements->size = 1024;
+  pMemoryRequirements->alignment = 16;
+  pMemoryRequirements->memoryTypeBits = 1;
+}
+
 void vkGetImageMemoryRequirements2KHR(
     VkDevice device,
     const VkImageMemoryRequirementsInfo2* pInfo,
@@ -647,6 +655,14 @@ VkResult vkCreateBuffer(VkDevice device,
                         VkBuffer* pBuffer) {
   *pBuffer = reinterpret_cast<VkBuffer>(0xDEADDEAD);
   return VK_SUCCESS;
+}
+
+void vkGetBufferMemoryRequirements(VkDevice device,
+                                   VkBuffer buffer,
+                                   VkMemoryRequirements* pMemoryRequirements) {
+  pMemoryRequirements->size = 1024;
+  pMemoryRequirements->alignment = 16;
+  pMemoryRequirements->memoryTypeBits = 1;
 }
 
 void vkGetBufferMemoryRequirements2KHR(
@@ -770,6 +786,17 @@ void vkDestroySurfaceKHR(VkInstance instance,
                          VkSurfaceKHR surface,
                          const VkAllocationCallbacks* pAllocator) {
   return;
+}
+
+void vkCmdCopyBufferToImage(VkCommandBuffer commandBuffer,
+                            VkBuffer srcBuffer,
+                            VkImage dstImage,
+                            VkImageLayout dstImageLayout,
+                            uint32_t regionCount,
+                            const VkBufferImageCopy* pRegions) {
+  MockCommandBuffer* mock_command_buffer =
+      reinterpret_cast<MockCommandBuffer*>(commandBuffer);
+  mock_command_buffer->device_.AddCalledFunction("vkCmdCopyBufferToImage");
 }
 
 void vkCmdBindPipeline(VkCommandBuffer commandBuffer,
@@ -1350,6 +1377,8 @@ PFN_vkVoidFunction GetMockVulkanProcAddress(VkInstance instance,
     return reinterpret_cast<PFN_vkVoidFunction>(GetMockVulkanProcAddress);
   } else if (strcmp("vkGetDeviceProcAddr", pName) == 0) {
     return reinterpret_cast<PFN_vkVoidFunction>(GetMockVulkanProcAddress);
+  } else if (strcmp("vkGetImageMemoryRequirements", pName) == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(vkGetImageMemoryRequirements);
   } else if (strcmp("vkGetImageMemoryRequirements2KHR", pName) == 0 ||
              strcmp("vkGetImageMemoryRequirements2", pName) == 0) {
     return reinterpret_cast<PFN_vkVoidFunction>(
@@ -1364,6 +1393,8 @@ PFN_vkVoidFunction GetMockVulkanProcAddress(VkInstance instance,
     return reinterpret_cast<PFN_vkVoidFunction>(vkDestroyImageView);
   } else if (strcmp("vkCreateBuffer", pName) == 0) {
     return reinterpret_cast<PFN_vkVoidFunction>(vkCreateBuffer);
+  } else if (strcmp("vkGetBufferMemoryRequirements", pName) == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(vkGetBufferMemoryRequirements);
   } else if (strcmp("vkGetBufferMemoryRequirements2KHR", pName) == 0 ||
              strcmp("vkGetBufferMemoryRequirements2", pName) == 0) {
     return reinterpret_cast<PFN_vkVoidFunction>(
@@ -1394,6 +1425,8 @@ PFN_vkVoidFunction GetMockVulkanProcAddress(VkInstance instance,
     return reinterpret_cast<PFN_vkVoidFunction>(vkDestroyShaderModule);
   } else if (strcmp("vkDestroyPipelineCache", pName) == 0) {
     return reinterpret_cast<PFN_vkVoidFunction>(vkDestroyPipelineCache);
+  } else if (strcmp("vkCmdCopyBufferToImage", pName) == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(vkCmdCopyBufferToImage);
   } else if (strcmp("vkCmdBindPipeline", pName) == 0) {
     return reinterpret_cast<PFN_vkVoidFunction>(vkCmdBindPipeline);
   } else if (strcmp("vkCmdPipelineBarrier", pName) == 0) {

@@ -141,6 +141,15 @@ void SurfaceContextVK::InitializeCommonlyUsedShadersAsync() const {
   parent_->InitializeCommonlyUsedShadersAsync();
 }
 
+std::shared_ptr<fml::ConcurrentTaskRunner>
+SurfaceContextVK::GetConcurrentWorkerTaskRunner() const {
+  return parent_->GetConcurrentWorkerTaskRunner();
+}
+
+size_t SurfaceContextVK::GetConcurrentWorkerCount() const {
+  return parent_->GetConcurrentWorkerCount();
+}
+
 void SurfaceContextVK::ClearCachedTransients() {
   parent_->ClearCachedTransients();
 }

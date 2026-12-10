@@ -110,6 +110,13 @@ class SurfaceContextVK : public Context,
   void InitializeCommonlyUsedShadersAsync() const override;
 
   // |Context|
+  std::shared_ptr<fml::ConcurrentTaskRunner> GetConcurrentWorkerTaskRunner()
+      const override;
+
+  // |Context|
+  size_t GetConcurrentWorkerCount() const override;
+
+  // |Context|
   void DisposeThreadLocalCachedResources() override;
 
   // |Context|

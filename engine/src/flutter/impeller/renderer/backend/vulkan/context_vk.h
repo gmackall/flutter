@@ -279,8 +279,12 @@ class ContextVK final : public Context,
 
   const std::unique_ptr<DriverInfoVK>& GetDriverInfo() const;
 
-  const std::shared_ptr<fml::ConcurrentTaskRunner>
-  GetConcurrentWorkerTaskRunner() const;
+  // |Context|
+  std::shared_ptr<fml::ConcurrentTaskRunner> GetConcurrentWorkerTaskRunner()
+      const override;
+
+  // |Context|
+  size_t GetConcurrentWorkerCount() const override;
 
   std::shared_ptr<SurfaceContextVK> CreateSurfaceContext();
 
@@ -304,6 +308,11 @@ class ContextVK final : public Context,
 
   // |Context|
   void InitializeCommonlyUsedShadersIfNeeded() const override;
+
+  /// Records a tiny throwaway copyBufferToImage sequence for glyph atlas
+  /// transfer formats (R8 and RGBA8) to pre-compile driver-internal transfer
+  /// shaders (e.g. Mali Valhall LLVM blit shaders) off the raster thread.
+  void PrewarmTransferPipelinesIfNeeded() const;
 
   /// Returns a cached `vk::RenderPass` matching `builder`'s attachment
   /// descriptions, creating and caching it on first miss.
@@ -385,6 +394,8 @@ class ContextVK final : public Context,
 
   std::shared_ptr<DeviceHolderImpl> device_holder_;
   std::shared_ptr<std::once_flag> init_commonly_used_shaders_flag_ =
+      std::make_shared<std::once_flag>();
+  std::shared_ptr<std::once_flag> prewarm_transfer_pipelines_flag_ =
       std::make_shared<std::once_flag>();
   std::unique_ptr<DriverInfoVK> driver_info_;
   std::unique_ptr<DebugReportVK> debug_report_;

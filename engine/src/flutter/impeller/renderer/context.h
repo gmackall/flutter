@@ -10,6 +10,7 @@
 #include <string>
 
 #include "fml/closure.h"
+#include "fml/concurrent_message_loop.h"
 #include "impeller/base/flags.h"
 #include "impeller/base/thread_safety.h"
 #include "impeller/core/allocator.h"
@@ -233,6 +234,17 @@ class Context {
   virtual void InitializeCommonlyUsedShadersAsync() const {
     InitializeCommonlyUsedShadersIfNeeded();
   }
+
+  /// Returns a concurrent worker task runner suitable for parallel CPU work
+  /// (such as glyph rasterization) if supported by the backend, or nullptr.
+  virtual std::shared_ptr<fml::ConcurrentTaskRunner>
+  GetConcurrentWorkerTaskRunner() const {
+    return nullptr;
+  }
+
+  /// Returns the number of worker threads backing
+  /// `GetConcurrentWorkerTaskRunner()`, or 1 if unavailable.
+  virtual size_t GetConcurrentWorkerCount() const { return 1u; }
 
   /// Dispose resources that are cached on behalf of the current thread.
   ///
