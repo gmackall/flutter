@@ -220,38 +220,18 @@ public class FlutterLoader {
                   }
                 }
 
-                ApplicationInfo appInfo = ApplicationInfoLoader.getApplicationInfo(appContext);
-                FlutterStartupPrewarmer.setCachedApplicationInfo(appContext, appInfo);
+                ApplicationInfo appInfo =
+                    FlutterStartupPrewarmer.getCachedApplicationInfo(appContext);
+                if (appInfo == null) {
+                  appInfo = ApplicationInfoLoader.getApplicationInfo(appContext);
+                  FlutterStartupPrewarmer.setCachedApplicationInfo(appContext, appInfo);
+                }
                 FlutterApplicationInfo appFlutterInfo = ApplicationInfoLoader.load(appInfo);
                 preloadedApplicationInfo = appFlutterInfo;
 
                 if (!fastLoaded) {
                   loadNativeLibrary(appContext, appFlutterInfo);
                 }
-
-                try {
-                  final DisplayManager dm =
-                      (DisplayManager) appContext.getSystemService(Context.DISPLAY_SERVICE);
-                  if (dm != null) {
-                    final Display primaryDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY);
-                    if (primaryDisplay != null) {
-                      float fps = primaryDisplay.getRefreshRate();
-                      preloadedRefreshRateFps = fps;
-                      flutterJNI.setRefreshRateFPS(fps);
-                    }
-                  }
-                } catch (Throwable ignored) {
-                }
-
-                flutterJNI.updateRefreshRate();
-                executorService.execute(
-                    () -> {
-                      try {
-                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-                      } catch (Throwable ignored) {
-                      }
-                      flutterJNI.prefetchDefaultFontManager();
-                    });
 
                 final String appStoragePath = PathUtils.getFilesDir(appContext);
                 final String engineCachesPath = PathUtils.getCacheDirectory(appContext);
@@ -266,6 +246,18 @@ public class FlutterLoader {
                   }
                 } catch (Throwable ignored) {
                   // Fall back to ActivityManager below.
+                }
+                if (totalMemBytes <= 0) {
+                  try {
+                    ActivityManager activityManager =
+                        (ActivityManager) appContext.getSystemService(Context.ACTIVITY_SERVICE);
+                    if (activityManager != null) {
+                      ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
+                      activityManager.getMemoryInfo(memInfo);
+                      totalMemBytes = memInfo.totalMem;
+                    }
+                  } catch (Throwable ignored) {
+                  }
                 }
                 if (totalMemBytes <= 0) {
                   try {
@@ -306,9 +298,9 @@ public class FlutterLoader {
                         engineCachesPath,
                         initTimeMillis,
                         Build.VERSION.SDK_INT);
-                    // Launch prewarmEngine asynchronously so ensureInitializationComplete()
-                    // unblocks immediately once FlutterMain::Init completes, overlapping
-                    // DartVM + Impeller pre-creation with FlutterEngine.<init> Java setup.
+                    // Launch prewarmEngine asynchronously immediately after FlutterMain::Init
+                    // (before DisplayManager / font manager work) so ThreadHost + Impeller GPU
+                    // context bring-up starts at t~+4ms after Application.attachBaseContext().
                     executorService.execute(
                         () -> {
                           try {
@@ -324,6 +316,35 @@ public class FlutterLoader {
                         "Release pre-initialization fell back to on-demand init: " + throwable);
                   }
                 }
+
+                try {
+                  float fps = FlutterStartupPrewarmer.getCachedRefreshRateFps(appContext);
+                  if (fps <= 0.0f) {
+                    final DisplayManager dm =
+                        (DisplayManager) appContext.getSystemService(Context.DISPLAY_SERVICE);
+                    if (dm != null) {
+                      final Display primaryDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                      if (primaryDisplay != null) {
+                        fps = primaryDisplay.getRefreshRate();
+                      }
+                    }
+                  }
+                  if (fps > 0.0f) {
+                    preloadedRefreshRateFps = fps;
+                    flutterJNI.setRefreshRateFPS(fps);
+                  }
+                } catch (Throwable ignored) {
+                }
+
+                flutterJNI.updateRefreshRate();
+                executorService.execute(
+                    () -> {
+                      try {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                      } catch (Throwable ignored) {
+                      }
+                      flutterJNI.prefetchDefaultFontManager();
+                    });
 
                 try {
                   Process.setThreadPriority(prevPriority);

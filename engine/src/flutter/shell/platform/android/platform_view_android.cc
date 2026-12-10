@@ -695,4 +695,29 @@ void PlatformViewAndroid::SetupImpellerContext() {
   android_surface_->SetupImpellerSurface();
 }
 
+void PlatformViewAndroid::PrewarmImpellerSurface() {
+  if (android_surface_) {
+    android_surface_->PrewarmImpellerSurface();
+  }
+}
+
+std::optional<impeller::RuntimeStageBackend>
+PlatformViewAndroid::GetExpectedRuntimeStageBackend() const {
+  if (!GetSettings().enable_impeller) {
+    return impeller::RuntimeStageBackend::kSkSL;
+  }
+  if (!android_context_) {
+    return std::nullopt;
+  }
+  if (android_context_->IsDynamicSelection()) {
+    return AndroidContextDynamicImpeller::TryGetEarlyRuntimeStageBackend(
+        CreateContextSettings(GetSettings(), android_get_device_api_level()));
+  }
+  if (android_context_->RenderingApi() ==
+      AndroidRenderingAPI::kImpellerVulkan) {
+    return impeller::RuntimeStageBackend::kVulkan;
+  }
+  return std::nullopt;
+}
+
 }  // namespace flutter

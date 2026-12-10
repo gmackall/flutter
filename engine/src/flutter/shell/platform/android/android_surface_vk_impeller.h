@@ -62,6 +62,9 @@ class AndroidSurfaceVKImpeller : public AndroidSurface {
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
 
   // |AndroidSurface|
+  void PrewarmImpellerSurface() override;
+
+  // |AndroidSurface|
   bool PrepareDetachedRendering(
       const DlISize& size,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
@@ -78,6 +81,8 @@ class AndroidSurfaceVKImpeller : public AndroidSurface {
  private:
   std::shared_ptr<impeller::SurfaceContextVK> surface_context_vk_;
   std::shared_ptr<impeller::AiksContext> aiks_context_;
+  impeller::PixelFormat prewarmed_color_format_ =
+      impeller::PixelFormat::kUnknown;
   fml::RefPtr<AndroidNativeWindow> native_window_;
   // The swapchain that frames are rendered to before there is a native window,
   // until it is attached to one or replaced. See |PrepareDetachedRendering|.

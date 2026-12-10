@@ -35,6 +35,7 @@
 #include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 #include "flutter/shell/platform/android/android_context_vk_impeller.h"
 #include "flutter/shell/platform/android/android_rendering_selector.h"
+#include "flutter/shell/platform/android/android_shell_holder.h"
 #include "flutter/shell/platform/android/context/android_context.h"
 #include "flutter/shell/platform/android/flutter_main.h"
 #include "flutter/shell/platform/android/platform_view_android.h"
@@ -240,8 +241,10 @@ void FlutterMain::Init(JNIEnv* env,
     std::scoped_lock lock(g_flutter_main_mutex);
     if (g_flutter_main) {
       // Re-initialization (e.g. non-default CLI args arrived after background
-      // pre-boot): invalidate any prewarmed GPU context built for earlier flags.
+      // pre-boot): invalidate any prewarmed GPU context or ThreadHost built for
+      // earlier flags.
       AndroidContextDynamicImpeller::DiscardPrewarmedImpellerContext();
+      AndroidShellHolder::DiscardPrewarmedThreadHost();
     }
     g_flutter_main.reset(new FlutterMain(settings, android_rendering_api));
 #if !FLUTTER_RELEASE
@@ -268,24 +271,44 @@ void FlutterMain::PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level) {
   }
 
   TRACE_EVENT0("flutter", "FlutterMain::PrewarmEngine");
-  Shell::PrewarmGlobalInitialization(settings);
 
-  // Initialize DartVM (including AOT snapshot dlopen) BEFORE spawning Impeller
-  // context prewarm (dlopen libvulkan.so / vendor drivers) so neither holds
-  // bionic's g_dl_mutex against the other.
+  // 1. Resolve AOT snapshots first (single cached dlopen of libapp.so) so
+  //    neither DartVMRef::Create nor Shell::Create contends on bionic's
+  //    g_dl_mutex against Vulkan/EGL driver loading below.
   auto [vm_snapshot, isolate_snapshot] =
       DartSnapshot::VMAndIsolateSnapshotsFromSettings(settings);
 
-  std::optional<DartVMRef> vm;
-  if (settings.leak_vm) {
-    vm.emplace(DartVMRef::Create(settings, std::move(vm_snapshot),
-                                 std::move(isolate_snapshot)));
+  // 2. Pre-create the initial ThreadHost matching settings and kick off
+  //    Impeller Vulkan/OpenGLES context pre-creation IMMEDIATELY (before
+  //    DartVMRef::Create & ICU/SkGraphics init) so GPU driver bring-up starts
+  //    ~12-15 ms earlier and finishes well ahead of RenderThread / 1.raster.
+  uint64_t thread_mask = ThreadHost::Type::kRaster | ThreadHost::Type::kIo;
+  if (settings.merged_platform_ui_thread !=
+      Settings::MergedPlatformUIThread::kEnabled) {
+    thread_mask |= ThreadHost::Type::kUi;
+  }
+  fml::RefPtr<fml::TaskRunner> prewarm_io_runner;
+  auto prewarmed_host = AndroidShellHolder::PrewarmThreadHost(thread_mask);
+  if (prewarmed_host && prewarmed_host->io_thread) {
+    prewarm_io_runner = prewarmed_host->io_thread->GetTaskRunner();
   }
 
   if (rendering_api == AndroidRenderingAPI::kImpellerAutoselect) {
     AndroidContextDynamicImpeller::PrewarmImpellerContext(
         api_level,
-        PlatformViewAndroid::CreateContextSettings(settings, api_level));
+        PlatformViewAndroid::CreateContextSettings(settings, api_level),
+        std::move(prewarm_io_runner));
+  }
+
+  // 3. Overlap SkGraphics/ICU init, DartVM creation, AOT root-isolate
+  //    deserialization, and CallbackCache disk load with GPU driver
+  //    initialization running in parallel.
+  Shell::PrewarmGlobalInitialization(settings);
+
+  std::optional<DartVMRef> vm;
+  if (settings.leak_vm) {
+    vm.emplace(DartVMRef::Create(settings, std::move(vm_snapshot),
+                                 std::move(isolate_snapshot)));
   }
 
 #if FLUTTER_RELEASE

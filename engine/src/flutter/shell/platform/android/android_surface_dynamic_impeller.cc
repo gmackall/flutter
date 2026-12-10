@@ -59,6 +59,14 @@ void AndroidSurfaceDynamicImpeller::SetupImpellerSurface() {
   }
 }
 
+void AndroidSurfaceDynamicImpeller::PrewarmImpellerSurface() {
+  if (vulkan_surface_) {
+    vulkan_surface_->PrewarmImpellerSurface();
+  } else if (gl_surface_) {
+    gl_surface_->PrewarmImpellerSurface();
+  }
+}
+
 bool AndroidSurfaceDynamicImpeller::OnScreenSurfaceResize(const DlISize& size) {
   if (vulkan_surface_) {
     return vulkan_surface_->OnScreenSurfaceResize(size);

@@ -12,10 +12,12 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.res.AssetManager;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Process;
 import android.provider.Settings;
 import android.text.format.DateFormat;
+import android.view.Display;
 import android.view.accessibility.AccessibilityManager;
 import android.view.autofill.AutofillManager;
 import android.view.textservice.SpellCheckerInfo;
@@ -81,8 +83,22 @@ public final class FlutterStartupPrewarmer {
   @Nullable private static volatile Context prewarmedAppContext;
   @Nullable private static volatile ApplicationInfo cachedApplicationInfo;
   @Nullable private static volatile Future<SettingsSnapshot> settingsFuture;
+  private static volatile float cachedRefreshRateFps = -1.0f;
 
   private FlutterStartupPrewarmer() {}
+
+  /** Returns true if application-birth pre-warming has already begun. */
+  public static boolean isStarted() {
+    return started.get();
+  }
+
+  /** Returns the pre-fetched primary display refresh rate in FPS, or {@code -1f} if unavailable. */
+  public static float getCachedRefreshRateFps(@Nullable Context context) {
+    if (!matchesPrewarmedContext(context)) {
+      return -1.0f;
+    }
+    return cachedRefreshRateFps;
+  }
 
   /**
    * Begins one-shot background pre-warming at application process attach time. Safe to call
@@ -182,6 +198,21 @@ public final class FlutterStartupPrewarmer {
       if (cachedApplicationInfo == null) {
         try {
           cachedApplicationInfo = ApplicationInfoLoader.getApplicationInfo(appContext);
+        } catch (Throwable ignored) {
+        }
+      }
+
+      // Pre-fetch primary display refresh rate in parallel with libflutter.so dlopen.
+      if (cachedRefreshRateFps <= 0.0f) {
+        try {
+          DisplayManager dm =
+              (DisplayManager) appContext.getSystemService(Context.DISPLAY_SERVICE);
+          if (dm != null) {
+            Display primaryDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY);
+            if (primaryDisplay != null) {
+              cachedRefreshRateFps = primaryDisplay.getRefreshRate();
+            }
+          }
         } catch (Throwable ignored) {
         }
       }

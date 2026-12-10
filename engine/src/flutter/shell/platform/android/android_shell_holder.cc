@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include <string>
@@ -18,6 +19,7 @@
 #include "flutter/fml/logging.h"
 #include "flutter/fml/message_loop.h"
 #include "flutter/fml/message_loop_task_queues.h"
+#include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/lib/ui/painting/image_generator_registry.h"
 #include "flutter/shell/common/rasterizer.h"
@@ -81,6 +83,123 @@ static PlatformData GetDefaultPlatformData() {
   return platform_data;
 }
 
+namespace {
+
+struct PrewarmedThreadHostState {
+  std::mutex mutex;
+  bool started = false;
+  bool initialized = false;
+  bool consumed_or_discarded = false;
+  uint64_t mask = 0;
+  fml::ManualResetWaitableEvent ready;
+  std::shared_ptr<ThreadHost> thread_host;
+};
+
+PrewarmedThreadHostState& GetPrewarmedThreadHostState() {
+  static PrewarmedThreadHostState* state = new PrewarmedThreadHostState();
+  return *state;
+}
+
+flutter::ThreadHost::ThreadHostConfig MakeAndroidThreadHostConfig(
+    const std::string& thread_label,
+    uint64_t mask) {
+  flutter::ThreadHost::ThreadHostConfig host_config(
+      thread_label, mask, AndroidPlatformThreadConfigSetter);
+  host_config.ui_config = fml::Thread::ThreadConfig(
+      flutter::ThreadHost::ThreadHostConfig::MakeThreadName(
+          flutter::ThreadHost::Type::kUi, thread_label),
+      fml::Thread::ThreadPriority::kDisplay);
+  host_config.raster_config = fml::Thread::ThreadConfig(
+      flutter::ThreadHost::ThreadHostConfig::MakeThreadName(
+          flutter::ThreadHost::Type::kRaster, thread_label),
+      fml::Thread::ThreadPriority::kRaster);
+  host_config.io_config = fml::Thread::ThreadConfig(
+      flutter::ThreadHost::ThreadHostConfig::MakeThreadName(
+          flutter::ThreadHost::Type::kIo, thread_label),
+      fml::Thread::ThreadPriority::kNormal);
+  return host_config;
+}
+
+std::shared_ptr<ThreadHost> ConsumePrewarmedThreadHost(
+    const std::string& thread_label,
+    uint64_t mask) {
+  PrewarmedThreadHostState& state = GetPrewarmedThreadHostState();
+  bool should_wait = false;
+  {
+    std::scoped_lock lock(state.mutex);
+    if (state.started && !state.consumed_or_discarded && thread_label == "1" &&
+        mask == state.mask) {
+      should_wait = true;
+    } else if (!state.consumed_or_discarded && thread_label == "1") {
+      // First shell didn't use the prewarmed slot (e.g. different thread mask).
+      state.consumed_or_discarded = true;
+      state.thread_host.reset();
+    }
+  }
+  if (!should_wait) {
+    return nullptr;
+  }
+  state.ready.Wait();
+  std::scoped_lock lock(state.mutex);
+  if (state.consumed_or_discarded) {
+    return nullptr;
+  }
+  state.consumed_or_discarded = true;
+  return std::move(state.thread_host);
+}
+
+}  // namespace
+
+std::shared_ptr<ThreadHost> AndroidShellHolder::PrewarmThreadHost(
+    uint64_t mask) {
+  PrewarmedThreadHostState& state = GetPrewarmedThreadHostState();
+  {
+    std::scoped_lock lock(state.mutex);
+    if (state.consumed_or_discarded) {
+      return nullptr;
+    }
+    if (state.started) {
+      if (state.initialized) {
+        return state.thread_host;
+      }
+      return nullptr;
+    }
+    state.started = true;
+    state.mask = mask;
+  }
+
+  TRACE_EVENT0("flutter", "AndroidShellHolder::PrewarmThreadHost");
+  auto host =
+      std::make_shared<ThreadHost>(MakeAndroidThreadHostConfig("1", mask));
+
+  std::shared_ptr<ThreadHost> result;
+  {
+    std::scoped_lock lock(state.mutex);
+    state.initialized = true;
+    if (!state.consumed_or_discarded) {
+      state.thread_host = host;
+      result = host;
+    }
+  }
+  state.ready.Signal();
+  return result;
+}
+
+void AndroidShellHolder::DiscardPrewarmedThreadHost() {
+  PrewarmedThreadHostState& state = GetPrewarmedThreadHostState();
+  std::shared_ptr<ThreadHost> to_destroy;
+  {
+    std::scoped_lock lock(state.mutex);
+    if (state.consumed_or_discarded) {
+      return;
+    }
+    state.consumed_or_discarded = true;
+    to_destroy = std::move(state.thread_host);
+  }
+  // Destroy outside the lock so Thread::Join() cannot deadlock with waiters.
+  to_destroy.reset();
+}
+
 AndroidShellHolder::AndroidShellHolder(
     const flutter::Settings& settings,
     std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
@@ -97,22 +216,11 @@ AndroidShellHolder::AndroidShellHolder(
     mask |= ThreadHost::Type::kUi;
   }
 
-  flutter::ThreadHost::ThreadHostConfig host_config(
-      thread_label, mask, AndroidPlatformThreadConfigSetter);
-  host_config.ui_config = fml::Thread::ThreadConfig(
-      flutter::ThreadHost::ThreadHostConfig::MakeThreadName(
-          flutter::ThreadHost::Type::kUi, thread_label),
-      fml::Thread::ThreadPriority::kDisplay);
-  host_config.raster_config = fml::Thread::ThreadConfig(
-      flutter::ThreadHost::ThreadHostConfig::MakeThreadName(
-          flutter::ThreadHost::Type::kRaster, thread_label),
-      fml::Thread::ThreadPriority::kRaster);
-  host_config.io_config = fml::Thread::ThreadConfig(
-      flutter::ThreadHost::ThreadHostConfig::MakeThreadName(
-          flutter::ThreadHost::Type::kIo, thread_label),
-      fml::Thread::ThreadPriority::kNormal);
-
-  thread_host_ = std::make_shared<ThreadHost>(host_config);
+  thread_host_ = ConsumePrewarmedThreadHost(thread_label, mask);
+  if (!thread_host_) {
+    thread_host_ = std::make_shared<ThreadHost>(
+        MakeAndroidThreadHostConfig(thread_label, mask));
+  }
 
   fml::WeakPtr<PlatformViewAndroid> weak_platform_view;
   AndroidRenderingAPI rendering_api = android_rendering_api_;

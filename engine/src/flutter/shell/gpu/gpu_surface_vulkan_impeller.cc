@@ -34,7 +34,7 @@ GPUSurfaceVulkanImpeller::GPUSurfaceVulkanImpeller(
     return;
   }
 
-  if (!aiks_context) {
+  if (!aiks_context || !aiks_context->IsValid()) {
     aiks_context = std::make_shared<impeller::AiksContext>(
         context, impeller::TypographerContextSkia::Make());
   }

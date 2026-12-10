@@ -51,6 +51,7 @@ import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.FlutterShellArgs;
 import io.flutter.embedding.engine.flags.FlutterEngineFlagsProviderImpl;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.plugins.activity.ActivityControlSurface;
 import io.flutter.embedding.engine.plugins.util.GeneratedPluginRegister;
 import io.flutter.plugin.platform.PlatformPlugin;
@@ -605,9 +606,11 @@ public class FlutterActivity extends Activity
   public FlutterActivity() {
     lifecycle = new LifecycleRegistry(this);
     // Flutter's native library is needed by the time this activity is created, which is not long
-    // after it is constructed. Starting to load it now means that it is usually loaded by then,
-    // rather than this activity having to wait for it in onCreate.
-    FlutterJNI.preloadLibrary();
+    // after it is constructed. Skip spawning a second preload thread when Application-birth
+    // pre-warming has already initiated libflutter.so loading.
+    if (!FlutterStartupPrewarmer.isStarted()) {
+      FlutterJNI.preloadLibrary();
+    }
   }
 
   /**

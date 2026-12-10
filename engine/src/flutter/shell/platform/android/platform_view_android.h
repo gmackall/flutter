@@ -155,6 +155,9 @@ class PlatformViewAndroid final : public PlatformView {
   // |PlatformView|
   void SetupImpellerContext() override;
 
+  // |PlatformView|
+  void PrewarmImpellerSurface() override;
+
  private:
   const std::shared_ptr<PlatformViewAndroidJNI> jni_facade_;
   std::shared_ptr<AndroidContext> android_context_;
@@ -220,6 +223,10 @@ class PlatformViewAndroid final : public PlatformView {
 
   // |PlatformView|
   std::shared_ptr<impeller::Context> GetImpellerContext() const override;
+
+  // |PlatformView|
+  std::optional<impeller::RuntimeStageBackend> GetExpectedRuntimeStageBackend()
+      const override;
 
   // |PlatformView|
   std::unique_ptr<std::vector<std::string>> ComputePlatformResolvedLocales(

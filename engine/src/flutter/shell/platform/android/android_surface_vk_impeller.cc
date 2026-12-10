@@ -10,6 +10,7 @@
 #include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/memory/ref_ptr.h"
+#include "flutter/fml/trace_event.h"
 #include "flutter/impeller/renderer/backend/vulkan/context_vk.h"
 #include "flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h"
 #include "flutter/impeller/typographer/backends/skia/typographer_context_skia.h"
@@ -36,9 +37,12 @@ bool AndroidSurfaceVKImpeller::IsValid() const {
 }
 
 void AndroidSurfaceVKImpeller::SetupImpellerSurface() {
-  if (!is_valid_ || !surface_context_vk_ || aiks_context_) {
+  if (!is_valid_ || !surface_context_vk_ || !surface_context_vk_->IsValid() ||
+      aiks_context_) {
     return;
   }
+  prewarmed_color_format_ =
+      surface_context_vk_->GetCapabilities()->GetDefaultColorFormat();
   auto aiks_context = std::make_shared<impeller::AiksContext>(
       surface_context_vk_, impeller::TypographerContextSkia::Make());
   if (aiks_context->IsValid()) {
@@ -54,6 +58,15 @@ void AndroidSurfaceVKImpeller::TeardownOnScreenContext() {
   surface_context_vk_->TeardownSwapchain();
 }
 
+void AndroidSurfaceVKImpeller::PrewarmImpellerSurface() {
+  if (!is_valid_ || !surface_context_vk_ || !surface_context_vk_->IsValid() ||
+      aiks_context_) {
+    return;
+  }
+  TRACE_EVENT0("flutter", "AndroidSurfaceVKImpeller::PrewarmImpellerSurface");
+  SetupImpellerSurface();
+}
+
 std::unique_ptr<Surface> AndroidSurfaceVKImpeller::CreateGPUSurface(
     GrDirectContext* gr_context) {
   if (!IsValid()) {
@@ -66,6 +79,11 @@ std::unique_ptr<Surface> AndroidSurfaceVKImpeller::CreateGPUSurface(
     return nullptr;
   }
 
+  if (aiks_context_ &&
+      surface_context_vk_->GetCapabilities()->GetDefaultColorFormat() !=
+          prewarmed_color_format_) {
+    aiks_context_.reset();
+  }
   if (!aiks_context_) {
     SetupImpellerSurface();
   }

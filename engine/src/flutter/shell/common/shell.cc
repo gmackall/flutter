@@ -320,23 +320,36 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
   std::shared_future<impeller::RuntimeStageBackend> runtime_stage_future =
       runtime_stage_backend.get_future();
 
+  std::optional<impeller::RuntimeStageBackend> early_backend =
+      platform_view->GetExpectedRuntimeStageBackend();
+  bool runtime_stage_set = false;
+  if (early_backend.has_value()) {
+    runtime_stage_backend.set_value(*early_backend);
+    runtime_stage_set = true;
+  }
+
   fml::TaskRunner::RunNowOrPostTask(
       task_runners.GetRasterTaskRunner(),
       fml::MakeCopyable(
           [impeller_context_promise = std::move(impeller_context_promise),  //
            runtime_stage_backend = std::move(runtime_stage_backend),        //
+           runtime_stage_set,                                               //
            platform_view_ptr]() mutable {
             TRACE_EVENT0("flutter", "CreateImpellerContext");
             platform_view_ptr->SetupImpellerContext();
             std::shared_ptr<impeller::Context> impeller_context =
                 platform_view_ptr->GetImpellerContext();
             if (impeller_context) {
-              runtime_stage_backend.set_value(
-                  impeller_context->GetRuntimeStageBackend());
+              if (!runtime_stage_set) {
+                runtime_stage_backend.set_value(
+                    impeller_context->GetRuntimeStageBackend());
+              }
               impeller_context_promise.set_value(impeller_context);
             } else {
-              runtime_stage_backend.set_value(
-                  impeller::RuntimeStageBackend::kSkSL);
+              if (!runtime_stage_set) {
+                runtime_stage_backend.set_value(
+                    impeller::RuntimeStageBackend::kSkSL);
+              }
               impeller_context_promise.set_value(nullptr);
             }
           }));
@@ -443,6 +456,16 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
   ) {
     return nullptr;
   }
+
+  // Prewarm surface-independent Impeller rendering state on the raster thread
+  // right after CreateImpellerContext (without blocking Main Thread or 1.io).
+  // Lifetime is guaranteed because Shell::~Shell() drains the raster task
+  // runner before destroying platform_view_.
+  fml::TaskRunner::RunNowOrPostTask(
+      task_runners.GetRasterTaskRunner(),
+      [platform_view_ptr = shell->GetPlatformView().get()]() {
+        platform_view_ptr->PrewarmImpellerSurface();
+      });
 
   return shell;
 }

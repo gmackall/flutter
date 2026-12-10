@@ -51,6 +51,8 @@ class AndroidSurface {
 
   virtual void SetupImpellerSurface();
 
+  virtual void PrewarmImpellerSurface() {}
+
   enum class AttachResult {
     /// The detached rendering could not be attached to the window.
     kFailed,

@@ -67,6 +67,9 @@ class AndroidSurfaceDynamicImpeller : public AndroidSurface {
   void SetupImpellerSurface() override;
 
   // |AndroidSurface|
+  void PrewarmImpellerSurface() override;
+
+  // |AndroidSurface|
   bool PrepareDetachedRendering(
       const DlISize& size,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
