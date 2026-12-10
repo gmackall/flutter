@@ -47,6 +47,14 @@ class Animator final {
     // Animator::EndFrame to acquire a pipeline continuation and commit it.
     virtual bool ShouldCommitOutOfBandFrame() const { return false; }
 
+    // Returns true when the delegate already has a committed frame on an
+    // offscreen prewarmed surface waiting for window attachment, so subsequent
+    // RequestFrame calls should be deferred until attachment completes instead
+    // of queueing a redundant offscreen rasterization ahead of AttachWindow.
+    virtual bool ShouldDeferFrameRequestWhilePrewarming() const {
+      return false;
+    }
+
     virtual void OnAnimatorDraw(std::shared_ptr<FramePipeline> pipeline) = 0;
 
     virtual void OnAnimatorDrawLastLayerTrees(
@@ -60,6 +68,10 @@ class Animator final {
   ~Animator();
 
   void RequestFrame(bool regenerate_layer_trees = true);
+
+  // Replays any frame request deferred while an offscreen prewarmed surface
+  // already had a committed frame waiting for window attachment.
+  void FlushDeferredPrewarmFrameRequest();
 
   //--------------------------------------------------------------------------
   /// @brief    Begins the frame requested by `RequestFrame` now, on the
@@ -150,6 +162,8 @@ class Animator final {
   FramePipeline::ProducerContinuation producer_continuation_;
   bool regenerate_layer_trees_ = false;
   bool frame_scheduled_ = false;
+  bool deferred_prewarm_frame_request_ = false;
+  bool deferred_prewarm_regenerate_layer_trees_ = false;
   std::deque<uint64_t> trace_flow_ids_;
   bool has_rendered_ = false;
 

@@ -224,11 +224,14 @@ public class FlutterView extends FrameLayout
         @Override
         public void onFlutterUiDisplayed() {
           isFlutterUiDisplayed = true;
-          registerDeferredObservers();
 
           for (FlutterUiDisplayListener listener : flutterUiDisplayListeners) {
             listener.onFlutterUiDisplayed();
           }
+          // Register deferred system/accessibility change observers on the next
+          // Looper tick so their synchronous Binder IPCs run after
+          // reportFullyDrawn() and ViewRootImpl.reportDrawFinished().
+          new Handler(Looper.getMainLooper()).post(FlutterView.this::registerDeferredObservers);
         }
 
         @Override
