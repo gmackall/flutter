@@ -42,6 +42,11 @@ class Animator final {
     virtual void OnAnimatorFrameBuilt(fml::TimePoint build_start,
                                       fml::TimePoint build_end) {}
 
+    // Returns true when the delegate can consume a frame rendered outside
+    // Animator::BeginFrame (such as a warm-up frame), allowing
+    // Animator::EndFrame to acquire a pipeline continuation and commit it.
+    virtual bool ShouldCommitOutOfBandFrame() const { return false; }
+
     virtual void OnAnimatorDraw(std::shared_ptr<FramePipeline> pipeline) = 0;
 
     virtual void OnAnimatorDrawLastLayerTrees(
