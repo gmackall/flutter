@@ -41,6 +41,10 @@
 #include "flutter/shell/platform/android/platform_view_android.h"
 #include "impeller/base/validation.h"
 #include "impeller/toolkit/android/proc_table.h"
+#include "third_party/skia/include/core/SkFont.h"
+#include "third_party/skia/include/core/SkFontMetrics.h"
+#include "third_party/skia/include/core/SkFontStyle.h"
+#include "third_party/skia/include/core/SkTypeface.h"
 #include "txt/platform.h"
 
 namespace flutter {
@@ -358,8 +362,30 @@ void FlutterMain::SetupDartVMServiceUriCallback(JNIEnv* env) {
 }
 
 static void PrefetchDefaultFontManager(JNIEnv* env, jclass jcaller) {
-  // Initialize a singleton owned by Skia.
-  txt::GetDefaultFontManager();
+  // Initialize a singleton owned by Skia and pre-materialize the core default
+  // sans-serif weights (400/500/600/700) + scalable font metrics off the UI
+  // thread so first-frame Material/Android paragraph layout incurs zero
+  // FreeType face-opening or gFTMutex stalls on the main thread.
+  sk_sp<SkFontMgr> font_mgr = txt::GetDefaultFontManager();
+  if (!font_mgr) {
+    return;
+  }
+  constexpr int kPrewarmWeights[] = {
+      SkFontStyle::kNormal_Weight,
+      SkFontStyle::kMedium_Weight,
+      SkFontStyle::kSemiBold_Weight,
+      SkFontStyle::kBold_Weight,
+  };
+  for (int weight : kPrewarmWeights) {
+    sk_sp<SkTypeface> tf = font_mgr->matchFamilyStyle(
+        "sans-serif",
+        SkFontStyle(weight, SkFontStyle::kNormal_Width,
+                    SkFontStyle::kUpright_Slant));
+    if (tf) {
+      SkFontMetrics metrics;
+      SkFont(std::move(tf), 14.0f).getMetrics(&metrics);
+    }
+  }
 }
 
 bool FlutterMain::Register(JNIEnv* env) {
