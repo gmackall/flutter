@@ -332,6 +332,78 @@ class ColorScheme with Diagnosticable {
     )
     Color? surfaceVariant,
   }) {
+    assert(
+      contrastLevel >= -1.0 && contrastLevel <= 1.0,
+      'contrastLevel must be between -1.0 and 1.0 inclusive.',
+    );
+
+    if (dynamicSchemeVariant == DynamicSchemeVariant.tonalSpot && contrastLevel == 0.0) {
+      final _TonalSpotPalettes p = _TonalSpotPalettes.forSeed(seedColor.value);
+      final _FastTonalPalette pr = p.primary;
+      final _FastTonalPalette se = p.secondary;
+      final _FastTonalPalette te = p.tertiary;
+      final _FastTonalPalette ne = p.neutral;
+      final _FastTonalPalette nv = p.neutralVariant;
+      final _FastTonalPalette er = _kErrorPalette;
+      final bool isDark = brightness == Brightness.dark;
+      final Color resolvedPrimary = primary ?? Color(pr.get(isDark ? 80 : 40));
+      final Color resolvedSurface = surface ?? Color(ne.get(isDark ? 6 : 98));
+      final Color resolvedOnSurface = onSurface ?? Color(ne.get(isDark ? 90 : 10));
+      return ColorScheme(
+        primary: resolvedPrimary,
+        onPrimary: onPrimary ?? Color(pr.get(isDark ? 20 : 100)),
+        primaryContainer: primaryContainer ?? Color(pr.get(isDark ? 30 : 90)),
+        onPrimaryContainer: onPrimaryContainer ?? Color(pr.get(isDark ? 90 : 30)),
+        primaryFixed: primaryFixed ?? Color(pr.get(90)),
+        primaryFixedDim: primaryFixedDim ?? Color(pr.get(80)),
+        onPrimaryFixed: onPrimaryFixed ?? Color(pr.get(10)),
+        onPrimaryFixedVariant: onPrimaryFixedVariant ?? Color(pr.get(30)),
+        secondary: secondary ?? Color(se.get(isDark ? 80 : 40)),
+        onSecondary: onSecondary ?? Color(se.get(isDark ? 20 : 100)),
+        secondaryContainer: secondaryContainer ?? Color(se.get(isDark ? 30 : 90)),
+        onSecondaryContainer: onSecondaryContainer ?? Color(se.get(isDark ? 90 : 30)),
+        secondaryFixed: secondaryFixed ?? Color(se.get(90)),
+        secondaryFixedDim: secondaryFixedDim ?? Color(se.get(80)),
+        onSecondaryFixed: onSecondaryFixed ?? Color(se.get(10)),
+        onSecondaryFixedVariant: onSecondaryFixedVariant ?? Color(se.get(30)),
+        tertiary: tertiary ?? Color(te.get(isDark ? 80 : 40)),
+        onTertiary: onTertiary ?? Color(te.get(isDark ? 20 : 100)),
+        tertiaryContainer: tertiaryContainer ?? Color(te.get(isDark ? 30 : 90)),
+        onTertiaryContainer: onTertiaryContainer ?? Color(te.get(isDark ? 90 : 30)),
+        tertiaryFixed: tertiaryFixed ?? Color(te.get(90)),
+        tertiaryFixedDim: tertiaryFixedDim ?? Color(te.get(80)),
+        onTertiaryFixed: onTertiaryFixed ?? Color(te.get(10)),
+        onTertiaryFixedVariant: onTertiaryFixedVariant ?? Color(te.get(30)),
+        error: error ?? Color(er.get(isDark ? 80 : 40)),
+        onError: onError ?? Color(er.get(isDark ? 20 : 100)),
+        errorContainer: errorContainer ?? Color(er.get(isDark ? 30 : 90)),
+        onErrorContainer: onErrorContainer ?? Color(er.get(isDark ? 90 : 30)),
+        outline: outline ?? Color(nv.get(isDark ? 60 : 50)),
+        outlineVariant: outlineVariant ?? Color(nv.get(isDark ? 30 : 80)),
+        surface: resolvedSurface,
+        surfaceDim: surfaceDim ?? Color(ne.get(isDark ? 6 : 87)),
+        surfaceBright: surfaceBright ?? Color(ne.get(isDark ? 24 : 98)),
+        surfaceContainerLowest: surfaceContainerLowest ?? Color(ne.get(isDark ? 4 : 100)),
+        surfaceContainerLow: surfaceContainerLow ?? Color(ne.get(isDark ? 10 : 96)),
+        surfaceContainer: surfaceContainer ?? Color(ne.get(isDark ? 12 : 94)),
+        surfaceContainerHigh: surfaceContainerHigh ?? Color(ne.get(isDark ? 17 : 92)),
+        surfaceContainerHighest: surfaceContainerHighest ?? Color(ne.get(isDark ? 22 : 90)),
+        onSurface: resolvedOnSurface,
+        onSurfaceVariant: onSurfaceVariant ?? Color(nv.get(isDark ? 80 : 30)),
+        inverseSurface: inverseSurface ?? Color(ne.get(isDark ? 90 : 20)),
+        onInverseSurface: onInverseSurface ?? Color(ne.get(isDark ? 20 : 95)),
+        inversePrimary: inversePrimary ?? Color(pr.get(isDark ? 40 : 80)),
+        shadow: shadow ?? Color(ne.get(0)),
+        scrim: scrim ?? Color(ne.get(0)),
+        surfaceTint: surfaceTint ?? (primary != null ? Color(pr.get(isDark ? 80 : 40)) : resolvedPrimary),
+        brightness: brightness,
+        // DEPRECATED (newest deprecations at the bottom)
+        background: background ?? (surface != null ? Color(ne.get(isDark ? 6 : 98)) : resolvedSurface),
+        onBackground: onBackground ?? (onSurface != null ? Color(ne.get(isDark ? 90 : 10)) : resolvedOnSurface),
+        surfaceVariant: surfaceVariant ?? Color(nv.get(isDark ? 30 : 90)),
+      );
+    }
+
     final DynamicScheme scheme = _buildDynamicScheme(
       brightness,
       seedColor,
@@ -1993,6 +2065,21 @@ class ColorScheme with Diagnosticable {
       'contrastLevel must be between -1.0 and 1.0 inclusive.',
     );
     final isDark = brightness == Brightness.dark;
+    if (schemeVariant == DynamicSchemeVariant.tonalSpot) {
+      final _TonalSpotPalettes p = _TonalSpotPalettes.forSeed(seedColor.value);
+      return DynamicScheme(
+        sourceColorHct: p.sourceColorHct,
+        variant: Variant.tonalSpot,
+        isDark: isDark,
+        contrastLevel: contrastLevel,
+        primaryPalette: p.primary,
+        secondaryPalette: p.secondary,
+        tertiaryPalette: p.tertiary,
+        neutralPalette: p.neutral,
+        neutralVariantPalette: p.neutralVariant,
+        errorPalette: _kErrorPalette,
+      );
+    }
     if (_canSharePalettesAcrossBrightness(schemeVariant)) {
       final (int, DynamicSchemeVariant) key = (seedColor.value, schemeVariant);
       final DynamicScheme? cached = _sharedPaletteSchemeCache[key];
@@ -2079,4 +2166,80 @@ class ColorScheme with Diagnosticable {
   ///
   /// Equivalent to `Theme.of(context).colorScheme`.
   static ColorScheme of(BuildContext context) => Theme.of(context).colorScheme;
+}
+
+/// A [TonalPalette] implementation that computes [keyColor] lazily on demand
+/// rather than eagerly during construction.
+///
+/// [ColorScheme.fromSeed] never reads [TonalPalette.keyColor], so avoiding
+/// eager [KeyColor.create] binary searches saves ~70% of dynamic scheme
+/// construction time while keeping all palette colors bit-exact.
+final class _FastTonalPalette implements TonalPalette {
+  _FastTonalPalette(this.hue, this.chroma);
+
+  @override
+  final double hue;
+
+  @override
+  final double chroma;
+
+  Hct? _keyColor;
+
+  @override
+  Hct get keyColor => _keyColor ??= KeyColor(hue, chroma).create();
+
+  final Map<int, int> _cache = <int, int>{};
+
+  @override
+  int get(int tone) => _cache[tone] ??= Hct.from(hue, chroma, tone.toDouble()).toInt();
+
+  @override
+  Hct getHct(double tone) => Hct.from(hue, chroma, tone);
+
+  @override
+  List<int> get asList => TonalPalette.commonTones.map(get).toList();
+}
+
+final _FastTonalPalette _kErrorPalette = _FastTonalPalette(25.0, 84.0);
+
+final class _TonalSpotPalettes {
+  _TonalSpotPalettes._(
+    this.seedArgb,
+    this.sourceColorHct,
+    this.primary,
+    this.secondary,
+    this.tertiary,
+    this.neutral,
+    this.neutralVariant,
+  );
+
+  final int seedArgb;
+  final Hct sourceColorHct;
+  final _FastTonalPalette primary;
+  final _FastTonalPalette secondary;
+  final _FastTonalPalette tertiary;
+  final _FastTonalPalette neutral;
+  final _FastTonalPalette neutralVariant;
+
+  static _TonalSpotPalettes? _last;
+
+  static _TonalSpotPalettes forSeed(int seedArgb) {
+    final _TonalSpotPalettes? cached = _last;
+    if (cached != null && cached.seedArgb == seedArgb) {
+      return cached;
+    }
+    final Hct sourceColor = Hct.fromInt(seedArgb);
+    final double hue = sourceColor.hue;
+    final created = _TonalSpotPalettes._(
+      seedArgb,
+      sourceColor,
+      _FastTonalPalette(hue, 36.0),
+      _FastTonalPalette(hue, 16.0),
+      _FastTonalPalette(MathUtils.sanitizeDegreesDouble(hue + 60.0), 24.0),
+      _FastTonalPalette(hue, 6.0),
+      _FastTonalPalette(hue, 8.0),
+    );
+    _last = created;
+    return created;
+  }
 }

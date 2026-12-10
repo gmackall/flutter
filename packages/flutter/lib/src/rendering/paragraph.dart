@@ -401,6 +401,9 @@ class RenderParagraph extends RenderBox
   bool _intrinsicsUpToDate = false;
 
   TextPainter get _textIntrinsics {
+    if (!hasSize) {
+      return _textPainter;
+    }
     _intrinsicsUpToDate = true;
     return (_textIntrinsicsCache ??= TextPainter())
       ..text = _textPainter.text
