@@ -124,6 +124,7 @@ class PipelineLibraryGLES final
   ProgramMap programs_ IPLR_GUARDED_BY(programs_mutex_);
   std::shared_ptr<ProgramBinaryCache> binary_cache_;
   std::shared_ptr<PipelineCompileQueueGLES> compile_queue_;
+  std::shared_ptr<fml::BasicTaskRunner> io_task_runner_;
 
   explicit PipelineLibraryGLES(
       std::shared_ptr<ReactorGLES> reactor,
@@ -282,6 +283,12 @@ class PipelineLibraryGLES final
 
   // |PipelineLibrary|
   void PerformEagerly(const PipelineDescriptor& descriptor) override;
+
+  // |PipelineLibrary|
+  std::vector<uint8_t> LoadStartupManifest() const override;
+
+  // |PipelineLibrary|
+  void PersistStartupManifest(std::vector<uint8_t> data) override;
 
   // |PipelineLibrary|
   void SetAsyncCompileLowPriority(bool low_priority) override;

@@ -35,6 +35,8 @@ thread_local bool g_async_compile_low_priority = false;
 constexpr uint32_t kProgramBinaryCacheMagic = 0x494D474Cu;  // "IMGL"
 constexpr uint32_t kProgramBinaryCacheVersion = 1u;
 constexpr const char* kProgramBinaryCacheFileName = "flutter.impeller.glcache";
+constexpr const char* kStartupManifestFileName = "flutter.impeller.glmanifest";
+constexpr size_t kMaxStartupManifestBytes = 64u * 1024u;
 constexpr size_t kMaxCachedProgramBinaryBytes = 2u * 1024u * 1024u;
 constexpr size_t kMaxTotalCacheBytes = 16u * 1024u * 1024u;
 
@@ -299,7 +301,7 @@ static size_t GetMaxActiveCompileJobsForReactor(
 PipelineLibraryGLES::PipelineLibraryGLES(
     std::shared_ptr<ReactorGLES> reactor,
     std::shared_ptr<fml::BasicTaskRunner> io_task_runner)
-    : reactor_(std::move(reactor)) {
+    : reactor_(std::move(reactor)), io_task_runner_(io_task_runner) {
   if (reactor_) {
     const ProcTableGLES& gl = reactor_->GetProcTable();
     if (gl.GetProgramBinary.IsAvailable() && gl.ProgramBinary.IsAvailable() &&
@@ -871,6 +873,42 @@ void PipelineLibraryGLES::PerformEagerly(const PipelineDescriptor& descriptor) {
   // The compile queue is only present if an IO task runner was provided.
   if (compile_queue_) {
     compile_queue_->PerformJobEagerly(descriptor);
+  }
+}
+
+// |PipelineLibrary|
+std::vector<uint8_t> PipelineLibraryGLES::LoadStartupManifest() const {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (!cache_dir.is_valid()) {
+    return {};
+  }
+  auto mapping =
+      fml::FileMapping::CreateReadOnly(cache_dir, kStartupManifestFileName);
+  if (!mapping || !mapping->IsValid() || mapping->GetSize() == 0u ||
+      mapping->GetSize() > kMaxStartupManifestBytes) {
+    return {};
+  }
+  const uint8_t* ptr = mapping->GetMapping();
+  return std::vector<uint8_t>(ptr, ptr + mapping->GetSize());
+}
+
+// |PipelineLibrary|
+void PipelineLibraryGLES::PersistStartupManifest(std::vector<uint8_t> data) {
+  if (data.empty() || data.size() > kMaxStartupManifestBytes) {
+    return;
+  }
+  auto write_fn = [data = std::move(data)]() mutable {
+    auto cache_dir = fml::paths::GetCachesDirectory();
+    if (!cache_dir.is_valid()) {
+      return;
+    }
+    fml::DataMapping mapping(std::move(data));
+    fml::WriteAtomically(cache_dir, kStartupManifestFileName, mapping);
+  };
+  if (io_task_runner_) {
+    io_task_runner_->PostTask(std::move(write_fn));
+  } else {
+    write_fn();
   }
 }
 
