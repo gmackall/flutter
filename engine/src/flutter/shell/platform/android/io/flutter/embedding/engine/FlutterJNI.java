@@ -24,6 +24,7 @@ import androidx.annotation.Nullable;
 import androidx.annotation.UiThread;
 import androidx.annotation.VisibleForTesting;
 import com.getkeepsafe.relinker.ReLinker;
+import io.flutter.FlutterInjector;
 import io.flutter.Log;
 import io.flutter.embedding.engine.FlutterEngine.EngineLifecycleListener;
 import io.flutter.embedding.engine.dart.PlatformMessageHandler;
@@ -49,6 +50,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -142,21 +144,68 @@ public class FlutterJNI {
    * <p>This method should only be called once across all FlutterJNI instances.
    */
   public void loadLibrary(Context context) {
-    if (FlutterJNI.loadLibraryCalled) {
-      Log.w(TAG, "FlutterJNI.loadLibrary called more than once");
+    // Waits for a preload that is in flight, see preloadLibrary(). Loading the library again once
+    // it has finished costs next to nothing, because the library is already loaded.
+    synchronized (loadLibraryLock) {
+      if (FlutterJNI.loadLibraryCalled) {
+        Log.w(TAG, "FlutterJNI.loadLibrary called more than once");
+      }
+      // ReLinker's fallback path works around older loader bugs by copying the library out of the
+      // APK and modifying its file permissions. That is incompatible with the safer dynamic code
+      // loading requirements introduced in Android 17 (API 37), which require libraries loaded via
+      // System.load() to be read-only. On API 37+ the platform loader is used directly and
+      // ReLinker is not needed. See https://github.com/flutter/flutter/issues/184861.
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_37) {
+        loadFlutterLibraryWithSystemLinker();
+      } else {
+        loadFlutterLibraryWithReLinker(context);
+      }
+      FlutterJNI.loadLibraryCalled = true;
     }
-    // ReLinker's fallback path works around older loader bugs by copying the library out of the
-    // APK and modifying its file permissions. That is incompatible with the safer dynamic code
-    // loading requirements introduced in Android 17 (API 37), which require libraries loaded via
-    // System.load() to be read-only. On API 37+ the platform loader is used directly and ReLinker
-    // is not needed. See https://github.com/flutter/flutter/issues/184861.
-    if (Build.VERSION.SDK_INT >= API_LEVELS.API_37) {
-      loadFlutterLibraryWithSystemLinker();
-    } else {
-      loadFlutterLibraryWithReLinker(context);
-    }
-    FlutterJNI.loadLibraryCalled = true;
   }
+
+  /**
+   * Starts loading the Flutter engine's native library on a background thread, ahead of {@link
+   * #loadLibrary(Context)}.
+   *
+   * <p>Loading the library takes a few milliseconds that the main thread otherwise spends waiting
+   * in {@link io.flutter.embedding.engine.loader.FlutterLoader#ensureInitializationComplete} the
+   * first time a {@link FlutterEngine} is created. Components that are about to need Flutter, but
+   * are not ready to initialize it yet, can call this as soon as they are created to get a head
+   * start. Unlike initializing Flutter, this needs no {@link Context} and may be called from any
+   * thread.
+   *
+   * <p>This only attempts to load the library the way the platform does by default. If that fails,
+   * the failure is ignored here, and {@link #loadLibrary(Context)} deals with it as usual. Nothing
+   * is done if the library has already been loaded, if a preload has already started, or if the
+   * app installed its own {@link FlutterInjector}, which may load the library differently.
+   */
+  public static void preloadLibrary() {
+    if (FlutterJNI.loadLibraryCalled
+        || FlutterInjector.isInstanceOverridden()
+        || !preloadLibraryStarted.compareAndSet(false, true)) {
+      return;
+    }
+    final Thread thread =
+        new Thread(
+            () -> {
+              synchronized (loadLibraryLock) {
+                if (FlutterJNI.loadLibraryCalled) {
+                  return;
+                }
+                try {
+                  System.loadLibrary("flutter");
+                } catch (Throwable throwable) {
+                  // Ignored, see above.
+                }
+              }
+            },
+            "flutter-preload");
+    thread.start();
+  }
+
+  private static final Object loadLibraryLock = new Object();
+  private static final AtomicBoolean preloadLibraryStarted = new AtomicBoolean(false);
 
   @VisibleForTesting
   void loadFlutterLibraryWithReLinker(@NonNull Context context) {
@@ -168,7 +217,7 @@ public class FlutterJNI {
     System.loadLibrary("flutter");
   }
 
-  private static boolean loadLibraryCalled = false;
+  private static volatile boolean loadLibraryCalled = false;
 
   private static native void nativePrefetchDefaultFontManager();
 
@@ -190,6 +239,16 @@ public class FlutterJNI {
   }
 
   private static boolean prefetchDefaultFontManagerCalled = false;
+
+  private static native void nativePrewarmEngine(int apiLevel);
+
+  /**
+   * Runs one-time global engine initialization (SkGraphics, ICU, AOT snapshot dlopen, DartVM, and
+   * Impeller context pre-creation) on a background prewarm thread prior to Shell::Create.
+   */
+  public void prewarmEngine(int apiLevel) {
+    FlutterJNI.nativePrewarmEngine(apiLevel);
+  }
 
   private static native void nativeInit(
       @NonNull Context context,
@@ -230,7 +289,7 @@ public class FlutterJNI {
     FlutterJNI.initCalled = true;
   }
 
-  private static boolean initCalled = false;
+  private static volatile boolean initCalled = false;
   // END methods related to FlutterLoader
 
   @Nullable private static AsyncWaitForVsyncDelegate asyncWaitForVsyncDelegate;

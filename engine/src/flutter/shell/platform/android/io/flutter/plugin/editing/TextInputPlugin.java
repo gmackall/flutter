@@ -45,8 +45,11 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
   private static final String TAG = "TextInputPlugin";
 
   @NonNull private final View mView;
-  @NonNull private final InputMethodManager mImm;
-  @NonNull private final AutofillManager afm;
+  // Looked up on first use, see getInputMethodManager().
+  @Nullable private InputMethodManager mImm;
+  // Looked up on first use, see getAutofillManager().
+  @Nullable private AutofillManager afm;
+  private boolean isAutofillManagerResolved;
   @NonNull private final ScribeChannel scribeChannel;
   @NonNull private final TextInputChannel textInputChannel;
   @NonNull private InputTarget inputTarget = new InputTarget(InputTarget.Type.NO_TARGET, 0);
@@ -79,12 +82,6 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
     mView = view;
     // Create a default object.
     mEditable = new ListenableEditingState(null, mView);
-    mImm = (InputMethodManager) view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-    if (Build.VERSION.SDK_INT >= API_LEVELS.API_26) {
-      afm = view.getContext().getSystemService(AutofillManager.class);
-    } else {
-      afm = null;
-    }
 
     // Sets up syncing ime insets with the framework, allowing
     // the Flutter view to grow and shrink to accommodate Android
@@ -100,7 +97,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
             @Override
             public void onImeVisibilityChanged(boolean visible) {
               if (!visible) {
-                mImm.restartInput(mView);
+                getInputMethodManager().restartInput(mView);
               }
             }
           });
@@ -130,6 +127,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
 
           @Override
           public void finishAutofillContext(boolean shouldSave) {
+            final AutofillManager afm = getAutofillManager();
             if (Build.VERSION.SDK_INT < API_LEVELS.API_26 || afm == null) {
               return;
             }
@@ -184,7 +182,14 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
 
   @NonNull
   public InputMethodManager getInputMethodManager() {
+    if (mImm == null) {
+      mImm = (InputMethodManager) mView.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+    }
     return mImm;
+  }
+
+  public boolean isInputMethodManagerInitialized() {
+    return mImm != null;
   }
 
   @VisibleForTesting
@@ -442,14 +447,14 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
         && inputTarget.id == platformViewId) {
       inputTarget = new InputTarget(InputTarget.Type.NO_TARGET, 0);
       notifyViewExited();
-      mImm.hideSoftInputFromWindow(mView.getApplicationWindowToken(), 0);
-      mImm.restartInput(mView);
+      getInputMethodManager().hideSoftInputFromWindow(mView.getApplicationWindowToken(), 0);
+      getInputMethodManager().restartInput(mView);
       mRestartInputPending = false;
     }
   }
 
   public void sendTextInputAppPrivateCommand(@NonNull String action, @NonNull Bundle data) {
-    mImm.sendAppPrivateCommand(mView, action, data);
+    getInputMethodManager().sendAppPrivateCommand(mView, action, data);
   }
 
   @VisibleForTesting
@@ -458,7 +463,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
         || configuration.inputType == null
         || configuration.inputType.type != TextInputChannel.TextInputType.NONE) {
       view.requestFocus();
-      mImm.showSoftInput(view, 0);
+      getInputMethodManager().showSoftInput(view, 0);
     } else {
       hideTextInput(view);
     }
@@ -472,7 +477,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
     // view's text
     // field(by text field here I mean anything that keeps the keyboard open).
     // See: https://github.com/flutter/flutter/issues/34169
-    mImm.hideSoftInputFromWindow(view.getApplicationWindowToken(), 0);
+    getInputMethodManager().hideSoftInputFromWindow(view.getApplicationWindowToken(), 0);
   }
 
   @VisibleForTesting
@@ -504,7 +509,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
       // platform view's request to show a keyboard was ignored.
       mView.requestFocus();
       inputTarget = new InputTarget(InputTarget.Type.VIRTUAL_DISPLAY_PLATFORM_VIEW, platformViewId);
-      mImm.restartInput(mView);
+      getInputMethodManager().restartInput(mView);
       mRestartInputPending = false;
     } else {
       inputTarget =
@@ -550,7 +555,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
 
     // Restart if needed. Restarting will also update the selection.
     if (mRestartInputPending) {
-      mImm.restartInput(view);
+      getInputMethodManager().restartInput(view);
       mRestartInputPending = false;
     }
   }
@@ -629,7 +634,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
     // some keyboards like the Samsung keyboard that may be caching old state.
     WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(mView);
     if (insets != null && !insets.isVisible(WindowInsetsCompat.Type.ime())) {
-      mImm.restartInput(mView);
+      getInputMethodManager().restartInput(mView);
     }
   }
 
@@ -753,8 +758,31 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
     return autofillConfiguration != null;
   }
 
+  /**
+   * Returns the {@link AutofillManager} of the view's context, or null if there is none.
+   *
+   * <p>The manager is looked up when autofill is first used, rather than when this plugin is
+   * created, because the system creates it on demand and that is not free. This plugin is created
+   * while the Flutter view is being set up, during app startup, whereas autofill is only used once
+   * the app shows a text field that is configured for it.
+   */
+  @Nullable
+  private AutofillManager getAutofillManager() {
+    if (!isAutofillManagerResolved) {
+      isAutofillManagerResolved = true;
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_26) {
+        afm = mView.getContext().getSystemService(AutofillManager.class);
+      }
+    }
+    return afm;
+  }
+
   private void notifyViewEntered() {
-    if (Build.VERSION.SDK_INT < API_LEVELS.API_26 || afm == null || !needsAutofill()) {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_26 || !needsAutofill()) {
+      return;
+    }
+    final AutofillManager afm = getAutofillManager();
+    if (afm == null) {
       return;
     }
 
@@ -768,10 +796,13 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
 
   private void notifyViewExited() {
     if (Build.VERSION.SDK_INT < API_LEVELS.API_26
-        || afm == null
         || configuration == null
         || configuration.autofill == null
         || !needsAutofill()) {
+      return;
+    }
+    final AutofillManager afm = getAutofillManager();
+    if (afm == null) {
       return;
     }
 
@@ -780,7 +811,11 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
   }
 
   private void notifyValueChanged(String newValue) {
-    if (Build.VERSION.SDK_INT < API_LEVELS.API_26 || afm == null || !needsAutofill()) {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_26 || !needsAutofill()) {
+      return;
+    }
+    final AutofillManager afm = getAutofillManager();
+    if (afm == null) {
       return;
     }
 
@@ -800,6 +835,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
     }
 
     final TextInputChannel.Configuration[] configurations = configuration.fields;
+    final AutofillManager afm = getAutofillManager();
     autofillConfiguration = new SparseArray<>();
 
     if (configurations == null) {
@@ -809,10 +845,12 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
         TextInputChannel.Configuration.Autofill autofill = config.autofill;
         if (autofill != null) {
           autofillConfiguration.put(autofill.uniqueIdentifier.hashCode(), config);
-          afm.notifyValueChanged(
-              mView,
-              autofill.uniqueIdentifier.hashCode(),
-              AutofillValue.forText(autofill.editState.text));
+          if (afm != null) {
+            afm.notifyValueChanged(
+                mView,
+                autofill.uniqueIdentifier.hashCode(),
+                AutofillValue.forText(autofill.editState.text));
+          }
         }
       }
     }

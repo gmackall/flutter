@@ -4,12 +4,14 @@
 
 package io.flutter.plugin.editing;
 
+import android.content.Context;
 import android.view.textservice.SentenceSuggestionsInfo;
 import android.view.textservice.SpellCheckerSession;
 import android.view.textservice.SuggestionsInfo;
 import android.view.textservice.TextInfo;
 import android.view.textservice.TextServicesManager;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import io.flutter.embedding.engine.systemchannels.SpellCheckChannel;
 import io.flutter.plugin.common.MethodChannel;
@@ -32,7 +34,8 @@ public class SpellCheckPlugin
         SpellCheckerSession.SpellCheckerSessionListener {
 
   private final SpellCheckChannel mSpellCheckChannel;
-  private final TextServicesManager mTextServicesManager;
+  @Nullable private TextServicesManager mTextServicesManager;
+  @Nullable private final Context mContext;
   private SpellCheckerSession mSpellCheckerSession;
 
   public static final String START_INDEX_KEY = "startIndex";
@@ -49,9 +52,32 @@ public class SpellCheckPlugin
       @NonNull TextServicesManager textServicesManager,
       @NonNull SpellCheckChannel spellCheckChannel) {
     mTextServicesManager = textServicesManager;
+    mContext = null;
     mSpellCheckChannel = spellCheckChannel;
 
     mSpellCheckChannel.setSpellCheckMethodHandler(this);
+  }
+
+  public SpellCheckPlugin(
+      @NonNull Context context, @NonNull SpellCheckChannel spellCheckChannel) {
+    mTextServicesManager = null;
+    mContext = context;
+    mSpellCheckChannel = spellCheckChannel;
+
+    mSpellCheckChannel.setSpellCheckMethodHandler(this);
+  }
+
+  @Nullable
+  private TextServicesManager getTextServicesManager() {
+    if (mTextServicesManager == null && mContext != null) {
+      try {
+        mTextServicesManager =
+            (TextServicesManager) mContext.getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
+      } catch (Exception ignored) {
+        return null;
+      }
+    }
+    return mTextServicesManager;
   }
 
   /**
@@ -89,11 +115,19 @@ public class SpellCheckPlugin
 
   /** Calls on the Android spell check API to spell check specified text. */
   public void performSpellCheck(@NonNull String locale, @NonNull String text) {
+    TextServicesManager tsm = getTextServicesManager();
+    if (tsm == null) {
+      if (pendingResult != null) {
+        pendingResult.success(null);
+        pendingResult = null;
+      }
+      return;
+    }
     Locale localeFromString = LocalizationPlugin.localeFromString(locale);
 
     if (mSpellCheckerSession == null) {
       mSpellCheckerSession =
-          mTextServicesManager.newSpellCheckerSession(
+          tsm.newSpellCheckerSession(
               null,
               localeFromString,
               this,

@@ -218,6 +218,10 @@ Shell::InferVmInitDataFromSettings(Settings& settings) {
   return {std::move(vm), isolate_snapshot};
 }
 
+void Shell::PrewarmGlobalInitialization(Settings& settings) {
+  PerformInitializationTasks(settings);
+}
+
 std::unique_ptr<Shell> Shell::Create(
     const PlatformData& platform_data,
     const TaskRunners& task_runners,

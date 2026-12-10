@@ -5,10 +5,17 @@
 #include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 
 #include <android/api-level.h>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <thread>
 
+#include "flutter/fml/cpu_affinity.h"
+#include "flutter/fml/thread.h"
+#include "flutter/fml/trace_event.h"
 #include "flutter/impeller/base/validation.h"
 #include "shell/platform/android/android_rendering_selector.h"
 
@@ -155,7 +162,96 @@ GetActualRenderingAPIForImpeller(
   }
   return vulkan_backend;
 }
+
+bool ContextSettingsEqual(const AndroidContext::ContextSettings& a,
+                          const AndroidContext::ContextSettings& b) {
+  return a.enable_validation == b.enable_validation &&
+         a.enable_gpu_tracing == b.enable_gpu_tracing &&
+         a.enable_surface_control == b.enable_surface_control &&
+         a.impeller_flags.use_sdfs == b.impeller_flags.use_sdfs;
+}
+
+struct PrewarmState {
+  std::mutex mutex;
+  bool started = false;
+  bool consumed_or_discarded = false;
+  int api_level = 0;
+  AndroidContext::ContextSettings settings;
+  fml::ManualResetWaitableEvent ready;
+  fml::ManualResetWaitableEvent done_with_slot;
+  std::shared_ptr<AndroidContextVKImpeller> vk_context;
+  std::unique_ptr<impeller::egl::Display> egl_display;
+};
+
+PrewarmState& GetPrewarmState() {
+  static PrewarmState* state = new PrewarmState();
+  return *state;
+}
+
 }  // namespace
+
+void AndroidContextDynamicImpeller::PrewarmImpellerContext(
+    int api_level,
+    const AndroidContext::ContextSettings& settings) {
+  PrewarmState& state = GetPrewarmState();
+  {
+    std::scoped_lock lock(state.mutex);
+    if (state.started || state.consumed_or_discarded) {
+      return;
+    }
+    state.started = true;
+    state.api_level = api_level;
+    state.settings = settings;
+  }
+
+  std::thread([api_level, settings]() {
+    fml::Thread::SetCurrentThreadName(fml::Thread::ThreadConfig(
+        "impeller-prewarm", fml::Thread::ThreadPriority::kRaster));
+    fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+    ::setpriority(PRIO_PROCESS, 0, -2);
+
+    TRACE_EVENT0("flutter", "PrewarmImpellerContext");
+    auto vk_ctx = GetActualRenderingAPIForImpeller(api_level, settings);
+    std::unique_ptr<impeller::egl::Display> egl_disp;
+    if (!vk_ctx) {
+      TRACE_EVENT0("flutter", "PrewarmEGLDisplay");
+      egl_disp = std::make_unique<impeller::egl::Display>();
+    }
+
+    PrewarmState& s = GetPrewarmState();
+    {
+      std::scoped_lock lock(s.mutex);
+      if (!s.consumed_or_discarded) {
+        s.vk_context = std::move(vk_ctx);
+        s.egl_display = std::move(egl_disp);
+      }
+    }
+    s.ready.Signal();
+
+    // Auto-reclaim prewarmed GPU resources if the process was started in the
+    // background (e.g. BroadcastReceiver/WorkManager) and never creates a
+    // FlutterEngine within 5 seconds.
+    if (s.done_with_slot.WaitWithTimeout(fml::TimeDelta::FromSeconds(5))) {
+      std::scoped_lock lock(s.mutex);
+      if (!s.consumed_or_discarded) {
+        s.consumed_or_discarded = true;
+        s.vk_context.reset();
+        s.egl_display.reset();
+      }
+    }
+  }).detach();
+}
+
+void AndroidContextDynamicImpeller::DiscardPrewarmedImpellerContext() {
+  PrewarmState& state = GetPrewarmState();
+  {
+    std::scoped_lock lock(state.mutex);
+    state.consumed_or_discarded = true;
+    state.vk_context.reset();
+    state.egl_display.reset();
+  }
+  state.done_with_slot.Signal();
+}
 
 AndroidContextDynamicImpeller::AndroidContextDynamicImpeller(
     const AndroidContext::ContextSettings& settings,
@@ -211,11 +307,39 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
 #ifdef FML_DCHECK_IS_ON
   setup_thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
 #endif
-  vk_context_ = GetActualRenderingAPIForImpeller(android_get_device_api_level(),
-                                                 settings_);
+  std::unique_ptr<impeller::egl::Display> prewarmed_egl_display;
+  {
+    PrewarmState& state = GetPrewarmState();
+    bool should_wait = false;
+    {
+      std::scoped_lock lock(state.mutex);
+      if (state.started && !state.consumed_or_discarded &&
+          ContextSettingsEqual(state.settings, settings_)) {
+        should_wait = true;
+      }
+    }
+    if (should_wait) {
+      TRACE_EVENT0("flutter", "WaitForPrewarmedImpellerContext");
+      state.ready.Wait();
+      std::scoped_lock lock(state.mutex);
+      if (!state.consumed_or_discarded &&
+          ContextSettingsEqual(state.settings, settings_)) {
+        state.consumed_or_discarded = true;
+        vk_context_ = std::move(state.vk_context);
+        prewarmed_egl_display = std::move(state.egl_display);
+        state.done_with_slot.Signal();
+      }
+    }
+  }
+
+  if (!vk_context_ && !prewarmed_egl_display) {
+    vk_context_ = GetActualRenderingAPIForImpeller(
+        android_get_device_api_level(), settings_);
+  }
   if (!vk_context_) {
     gl_context_ = std::make_shared<AndroidContextGLImpeller>(
-        std::make_unique<impeller::egl::Display>(),
+        prewarmed_egl_display ? std::move(prewarmed_egl_display)
+                              : std::make_unique<impeller::egl::Display>(),
         settings_.enable_gpu_tracing, settings_.impeller_flags,
         io_task_runner_);
   }

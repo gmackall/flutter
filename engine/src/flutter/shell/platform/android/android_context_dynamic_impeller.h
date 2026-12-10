@@ -70,6 +70,16 @@ class AndroidContextDynamicImpeller : public AndroidContext {
   // |AndroidContext|
   void SetupImpellerContext() override;
 
+  /// @brief Starts one-shot background pre-creation of the Impeller Vulkan
+  ///        context (or EGLDisplay fallback) before Shell::Create runs.
+  static void PrewarmImpellerContext(
+      int api_level,
+      const AndroidContext::ContextSettings& settings);
+
+  /// @brief Invalidates any in-flight or completed prewarmed context (e.g., if
+  ///        FlutterMain::Init is re-invoked with non-default CLI flags).
+  static void DiscardPrewarmedImpellerContext();
+
   /// @brief Retrieve the Impeller context, or nullptr if setup has not run.
   ///
   ///        Does not block. Callers on threads other than the raster thread

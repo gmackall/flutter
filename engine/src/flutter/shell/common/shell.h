@@ -174,6 +174,10 @@ class Shell final : public PlatformView::Delegate,
       const CreateCallback<Rasterizer>& on_create_rasterizer,
       bool is_gpu_disabled = false);
 
+  /// Performs one-time process-wide initialization (SkGraphics, SkCodecs, ICU)
+  /// safely from a background prewarm thread before Shell::Create runs.
+  static void PrewarmGlobalInitialization(Settings& settings);
+
   //----------------------------------------------------------------------------
   /// @brief      Destroys the shell. This is a synchronous operation and
   ///             synchronous barrier blocks are introduced on the various

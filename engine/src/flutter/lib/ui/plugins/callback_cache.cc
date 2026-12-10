@@ -30,14 +30,20 @@ static const char* kLibraryPathKey = "library_path";
 static const char* kCacheName = "flutter_callback_cache.json";
 std::mutex DartCallbackCache::mutex_;
 std::string DartCallbackCache::cache_path_;
+bool DartCallbackCache::loaded_ = false;
 std::map<int64_t, DartCallbackRepresentation> DartCallbackCache::cache_;
 
 void DartCallbackCache::SetCachePath(const std::string& path) {
+  std::scoped_lock lock(mutex_);
   cache_path_ = fml::paths::JoinPaths({path, kCacheName});
+  loaded_ = false;
 }
 
 Dart_Handle DartCallbackCache::GetCallback(int64_t handle) {
   std::scoped_lock lock(mutex_);
+  if (!loaded_) {
+    LoadCacheFromDiskLocked();
+  }
   auto iterator = cache_.find(handle);
   if (iterator != cache_.end()) {
     DartCallbackRepresentation cb = iterator->second;
@@ -50,6 +56,9 @@ int64_t DartCallbackCache::GetCallbackHandle(const std::string& name,
                                              const std::string& class_name,
                                              const std::string& library_path) {
   std::scoped_lock lock(mutex_);
+  if (!loaded_) {
+    LoadCacheFromDiskLocked();
+  }
   std::hash<std::string> hasher;
   int64_t hash = hasher(name);
   hash += hasher(class_name);
@@ -65,6 +74,9 @@ int64_t DartCallbackCache::GetCallbackHandle(const std::string& name,
 std::unique_ptr<DartCallbackRepresentation>
 DartCallbackCache::GetCallbackInformation(int64_t handle) {
   std::scoped_lock lock(mutex_);
+  if (!loaded_) {
+    LoadCacheFromDiskLocked();
+  }
   auto iterator = cache_.find(handle);
   if (iterator != cache_.end()) {
     return std::make_unique<DartCallbackRepresentation>(iterator->second);
@@ -116,9 +128,13 @@ void DartCallbackCache::SaveCacheToDisk() {
 
 void DartCallbackCache::LoadCacheFromDisk() {
   std::scoped_lock lock(mutex_);
+  LoadCacheFromDiskLocked();
+}
 
+void DartCallbackCache::LoadCacheFromDiskLocked() {
+  loaded_ = true;
   // Don't reload the cache if it's already populated.
-  if (!cache_.empty()) {
+  if (!cache_.empty() || cache_path_.empty()) {
     return;
   }
   std::ifstream input(cache_path_);
