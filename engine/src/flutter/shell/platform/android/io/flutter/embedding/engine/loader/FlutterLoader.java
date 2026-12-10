@@ -4,11 +4,14 @@
 
 package io.flutter.embedding.engine.loader;
 
+import static io.flutter.Build.API_LEVELS;
+
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
+import android.hardware.HardwareBuffer;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -137,6 +140,7 @@ public class FlutterLoader {
   }
 
   @VisibleForTesting boolean initialized = false;
+  private static final AtomicBoolean hardwareBufferPrewarmStarted = new AtomicBoolean(false);
   @Nullable private Settings settings;
   private long initStartTimestampMillis;
   private FlutterApplicationInfo flutterApplicationInfo;
@@ -811,6 +815,46 @@ public class FlutterLoader {
       shellArgs.add(FlutterEngineFlags.LEAK_VM.engineArgument + "true");
     }
     return softwareRendering;
+  }
+
+  /**
+   * Asynchronously warms Android's process-global {@code GraphicBufferAllocator} HAL connection
+   * and vendor {@code mapper.*.so} shared library on a background thread.
+   *
+   * <p>Called after {@code libflutter.so} and {@code libapp.so} have loaded so {@code dlopen()}
+   * inside the vendor mapper does not contend on {@code g_dl_mutex} with engine startup, while
+   * finishing ahead of Impeller's first swapchain {@code AHardwareBuffer_allocate()} on the raster
+   * thread. Allocating and immediately closing a 1x1 {@link HardwareBuffer} retains zero memory.
+   */
+  public static void prewarmHardwareBufferAllocator() {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_28
+        || !hardwareBufferPrewarmStarted.compareAndSet(false, true)) {
+      return;
+    }
+    FlutterInjector.instance()
+        .executorService()
+        .execute(
+            () -> {
+              try (TraceSection e =
+                  TraceSection.scoped("FlutterLoader#prewarmHardwareBufferAllocator")) {
+                long usage =
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                        | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+                        | HardwareBuffer.USAGE_COMPOSER_OVERLAY;
+                if (Build.VERSION.SDK_INT >= API_LEVELS.API_29
+                    && !HardwareBuffer.isSupported(1, 1, HardwareBuffer.RGBA_8888, 1, usage)) {
+                  usage =
+                      HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                          | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT;
+                }
+                try (HardwareBuffer buffer =
+                    HardwareBuffer.create(1, 1, HardwareBuffer.RGBA_8888, 1, usage)) {
+                  // Closed immediately; only process-wide allocator/mapper initialization persists.
+                }
+              } catch (Throwable ignored) {
+                // Best-effort startup optimization; fallback is lazy init on first allocation.
+              }
+            });
   }
 
   /**
