@@ -4,8 +4,6 @@
 
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_texture_pool_vk.h"
 
-#include <limits>
-
 #include "flutter/fml/closure.h"
 #include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/make_copyable.h"
@@ -49,12 +47,7 @@ AHBTexturePoolVK::PoolEntry AHBTexturePoolVK::Pop() {
 }
 
 void AHBTexturePoolVK::PrewarmAsync() {
-  PrewarmIfUnderLimitAsync(std::numeric_limits<size_t>::max());
-}
-
-void AHBTexturePoolVK::PrewarmIfUnderLimitAsync(size_t max_created) {
-  if (!is_valid_ ||
-      created_count_.load(std::memory_order_relaxed) >= max_created) {
+  if (!is_valid_) {
     return;
   }
   auto context = context_.lock();
@@ -68,22 +61,18 @@ void AHBTexturePoolVK::PrewarmIfUnderLimitAsync(size_t max_created) {
   auto slot = std::make_shared<PrewarmSlot>();
   {
     Lock lock(pool_mutex_);
-    if (!pool_.empty() || in_flight_prewarm_ ||
-        created_count_.load(std::memory_order_relaxed) >= max_created) {
+    if (!pool_.empty() || in_flight_prewarm_) {
       return;
     }
     in_flight_prewarm_ = slot;
   }
   worker->PostTask(fml::MakeCopyable(
-      [weak_self = weak_from_this(), slot, max_created,
+      [weak_self = weak_from_this(), slot,
        signal = fml::ScopedCleanupClosure([slot]() {
          slot->ready.Signal();
        })]() mutable {
         if (auto self = weak_self.lock()) {
-          if (self->created_count_.load(std::memory_order_relaxed) <
-              max_created) {
-            slot->texture = self->CreateTexture();
-          }
+          slot->texture = self->CreateTexture();
         }
       }));
 }
@@ -132,7 +121,6 @@ std::shared_ptr<AHBTextureSourceVK> AHBTexturePoolVK::CreateTexture() const {
     return nullptr;
   }
 
-  created_count_.fetch_add(1, std::memory_order_relaxed);
   return ahb_texture_source;
 }
 

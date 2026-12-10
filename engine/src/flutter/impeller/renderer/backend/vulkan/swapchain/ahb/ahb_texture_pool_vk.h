@@ -5,7 +5,6 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SWAPCHAIN_AHB_AHB_TEXTURE_POOL_VK_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SWAPCHAIN_AHB_AHB_TEXTURE_POOL_VK_H_
 
-#include <atomic>
 #include <deque>
 #include <memory>
 
@@ -105,11 +104,6 @@ class AHBTexturePoolVK
   ///        raster thread on Gralloc Binder IPC + Vulkan external import.
   void PrewarmAsync();
 
-  /// @brief Like `PrewarmAsync()`, but no-ops once at least `max_created`
-  ///        textures have already been created by this pool (avoids over-
-  ///        allocating beyond double-buffering when Frame 2 already ran).
-  void PrewarmIfUnderLimitAsync(size_t max_created);
-
   //----------------------------------------------------------------------------
   /// @brief      Creates textures ahead of their first use until the pool
   ///             holds the given number of them.
@@ -127,7 +121,6 @@ class AHBTexturePoolVK
   const std::weak_ptr<Context> context_;
   const android::HardwareBufferDescriptor desc_;
   bool is_valid_ = false;
-  mutable std::atomic<size_t> created_count_{0};
   Mutex pool_mutex_;
   std::deque<PoolEntry> pool_ IPLR_GUARDED_BY(pool_mutex_);
   std::shared_ptr<PrewarmSlot> in_flight_prewarm_ IPLR_GUARDED_BY(pool_mutex_);
