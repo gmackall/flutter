@@ -26,6 +26,7 @@ import androidx.annotation.VisibleForTesting;
 import io.flutter.BuildConfig;
 import io.flutter.FlutterInjector;
 import io.flutter.Log;
+import io.flutter.embedding.android.WindowInfoRepositoryCallbackAdapterWrapper;
 import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.flags.FlutterEngineFlags;
 import io.flutter.util.HandlerCompat;
@@ -582,6 +583,7 @@ public class FlutterLoader {
           Build.VERSION.SDK_INT);
 
       initialized = true;
+      WindowInfoRepositoryCallbackAdapterWrapper.preload(applicationContext);
     } catch (Exception e) {
       Log.e(TAG, "Flutter initialization failed.", e);
       throw new RuntimeException(e);
