@@ -134,16 +134,14 @@ SharedHandleVK<vk::RenderPass> RenderPassVK::CreateVKRenderPass(
     );
   }
 
-  auto pass = builder.Build(context.GetDevice());
+  auto pass = context.GetOrCreateRenderPass(builder, debug_label_);
 
   if (!pass) {
     VALIDATION_LOG << "Failed to create render pass for framebuffer.";
     return {};
   }
 
-  context.SetDebugName(pass.get(), debug_label_.c_str());
-
-  return MakeSharedVK(std::move(pass), context.GetDeviceHolder());
+  return pass;
 }
 
 RenderPassVK::RenderPassVK(const std::shared_ptr<const Context>& context,

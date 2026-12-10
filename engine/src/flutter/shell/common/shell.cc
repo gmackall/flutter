@@ -32,6 +32,7 @@
 #include "flutter/shell/common/engine.h"
 #include "flutter/shell/common/skia_event_tracer_impl.h"
 #include "flutter/shell/common/switches.h"
+#include "flutter/txt/src/skia/fast_sk_unicode.h"
 #include "flutter/shell/common/vsync_waiter.h"
 #include "impeller/renderer/pipeline_library.h"
 #include "rapidjson/stringbuffer.h"
@@ -1929,7 +1930,13 @@ void Shell::OnFrameRasterized(const FrameTiming& timing) {
   // threshold to 100ms because performance overhead isn't that critical in
   // those cases.
   if (!first_frame_rasterized_ || UnreportedFramesCount() >= 100) {
-    first_frame_rasterized_ = true;
+    if (!first_frame_rasterized_) {
+      first_frame_rasterized_ = true;
+      if (vm_) {
+        vm_->GetConcurrentWorkerTaskRunner()->PostTask(
+            []() { txt::WarmUpSharedUnicodeBreakIterators(); });
+      }
+    }
     ReportTimings();
   } else if (!frame_timings_report_scheduled_) {
 #if FLUTTER_RELEASE

@@ -104,6 +104,9 @@ tester("flutter_tester") {
       ":tester_gpu_configuration",
       "//flutter/third_party/swiftshader/src/Vulkan:swiftshader_libvulkan_static",
     ]
+    if (impeller_enable_compute) {
+      deps += [ "//flutter/impeller/renderer:compute_shaders" ]
+    }
   }
 
   metadata = {

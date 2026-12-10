@@ -71,6 +71,9 @@ impeller_component("playground") {
       "../entity:modern_entity_shaders",
     ]
   }
+  if (impeller_enable_compute) {
+    public_deps += [ "../renderer:compute_shaders" ]
+  }
 
   if (is_mac) {
     frameworks = [

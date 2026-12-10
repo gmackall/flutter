@@ -9,6 +9,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 #include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/mapping.h"
@@ -26,6 +28,7 @@
 #include "impeller/renderer/backend/vulkan/queue_vk.h"
 #include "impeller/renderer/backend/vulkan/sampler_library_vk.h"
 #include "impeller/renderer/backend/vulkan/shader_library_vk.h"
+#include "impeller/renderer/backend/vulkan/shared_object_vk.h"
 #include "impeller/renderer/backend/vulkan/workarounds_vk.h"
 #include "impeller/renderer/capabilities.h"
 #include "impeller/renderer/command_buffer.h"
@@ -51,6 +54,19 @@ class GPUTracerVK;
 class DescriptorPoolRecyclerVK;
 class CommandQueueVK;
 class DescriptorPoolVK;
+class RenderPassBuilderVK;
+
+struct RenderPassKeyVK {
+  std::optional<vk::AttachmentDescription> color0;
+  std::optional<vk::AttachmentDescription> color0_resolve;
+  std::optional<vk::AttachmentDescription> depth_stencil;
+
+  bool operator==(const RenderPassKeyVK& other) const = default;
+
+  struct Hash {
+    size_t operator()(const RenderPassKeyVK& key) const;
+  };
+};
 
 class IdleWaiterVK : public IdleWaiter {
  public:
@@ -287,6 +303,12 @@ class ContextVK final : public Context,
   // |Context|
   void InitializeCommonlyUsedShadersIfNeeded() const override;
 
+  /// Returns a cached `vk::RenderPass` matching `builder`'s attachment
+  /// descriptions, creating and caching it on first miss.
+  SharedHandleVK<vk::RenderPass> GetOrCreateRenderPass(
+      const RenderPassBuilderVK& builder,
+      std::string_view debug_label = {}) const;
+
   // |Context|
   void InitializeCommonlyUsedShadersAsync() const override;
 
@@ -393,6 +415,13 @@ class ContextVK final : public Context,
   mutable Mutex desc_pool_mutex_;
   mutable DescriptorPoolMap IPLR_GUARDED_BY(desc_pool_mutex_)
       cached_descriptor_pool_;
+
+  using RenderPassCacheMap = std::unordered_map<RenderPassKeyVK,
+                                                SharedHandleVK<vk::RenderPass>,
+                                                RenderPassKeyVK::Hash>;
+  mutable Mutex render_pass_cache_mutex_;
+  mutable RenderPassCacheMap IPLR_GUARDED_BY(render_pass_cache_mutex_)
+      render_pass_cache_;
   bool should_enable_surface_control_ = false;
   bool should_batch_cmd_buffers_ = false;
   std::vector<std::shared_ptr<CommandBuffer>> pending_command_buffers_;

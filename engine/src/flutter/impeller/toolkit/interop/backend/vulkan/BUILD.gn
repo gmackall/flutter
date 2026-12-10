@@ -6,6 +6,9 @@ import("//flutter/impeller/tools/impeller.gni")
 
 impeller_component("vulkan") {
   public_deps = [ "../../:interop_base" ]
+  if (impeller_enable_compute) {
+    deps = [ "//flutter/impeller/renderer:compute_shaders" ]
+  }
   sources = [
     "context_vk.cc",
     "context_vk.h",

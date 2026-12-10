@@ -4,10 +4,11 @@
 
 #include "impeller/renderer/backend/vulkan/driver_info_vk.h"
 
+#include <array>
 #include <iomanip>
 #include <sstream>
 #include <string_view>
-#include <unordered_map>
+#include <utility>
 
 #include "flutter/fml/build_config.h"
 
@@ -18,96 +19,96 @@
 namespace impeller {
 
 namespace {
-const std::unordered_map<std::string_view, AdrenoGPU> kAdrenoVersions = {
-    // X
-    // Note: I don't know if these strings actually match as there don't seem to
-    // be any android devices that use these GPUs.
-    {"X185", AdrenoGPU::kAdrenoX185},
-    {"X145", AdrenoGPU::kAdrenoX145},
-    // 700
-    {"750", AdrenoGPU::kAdreno750},
-    {"740", AdrenoGPU::kAdreno740},
-    {"735", AdrenoGPU::kAdreno735},
-    {"721", AdrenoGPU::kAdreno732},
-    {"730", AdrenoGPU::kAdreno730},
-    {"725", AdrenoGPU::kAdreno725},
-    {"720", AdrenoGPU::kAdreno720},
-    {"710", AdrenoGPU::kAdreno710},
-    {"702", AdrenoGPU::kAdreno702},
+constexpr std::pair<std::string_view, AdrenoGPU> kAdrenoVersions[] = {
+        // X
+        // Note: I don't know if these strings actually match as there don't
+        // seem to be any android devices that use these GPUs.
+        {"X185", AdrenoGPU::kAdrenoX185},
+        {"X145", AdrenoGPU::kAdrenoX145},
+        // 700
+        {"750", AdrenoGPU::kAdreno750},
+        {"740", AdrenoGPU::kAdreno740},
+        {"735", AdrenoGPU::kAdreno735},
+        {"721", AdrenoGPU::kAdreno732},
+        {"730", AdrenoGPU::kAdreno730},
+        {"725", AdrenoGPU::kAdreno725},
+        {"720", AdrenoGPU::kAdreno720},
+        {"710", AdrenoGPU::kAdreno710},
+        {"702", AdrenoGPU::kAdreno702},
 
-    // 600
-    {"695", AdrenoGPU::kAdreno695},
-    {"690", AdrenoGPU::kAdreno690},
-    {"685", AdrenoGPU::kAdreno685},
-    {"680", AdrenoGPU::kAdreno680},
-    {"675", AdrenoGPU::kAdreno675},
-    {"663", AdrenoGPU::kAdreno663},
-    {"660", AdrenoGPU::kAdreno660},
-    {"650", AdrenoGPU::kAdreno650},
-    {"644", AdrenoGPU::kAdreno644},
-    {"643L", AdrenoGPU::kAdreno643L},
-    {"642", AdrenoGPU::kAdreno642},
-    {"642L", AdrenoGPU::kAdreno642L},
-    {"640", AdrenoGPU::kAdreno640},
-    {"630", AdrenoGPU::kAdreno630},
-    {"620", AdrenoGPU::kAdreno620},
-    {"619", AdrenoGPU::kAdreno619},
-    {"619L", AdrenoGPU::kAdreno619L},
-    {"618", AdrenoGPU::kAdreno618},
-    {"616", AdrenoGPU::kAdreno616},
-    {"615", AdrenoGPU::kAdreno615},
-    {"613", AdrenoGPU::kAdreno613},
-    {"612", AdrenoGPU::kAdreno612},
-    {"610", AdrenoGPU::kAdreno610},
-    {"608", AdrenoGPU::kAdreno608},
-    {"605", AdrenoGPU::kAdreno605},
-    // 500
-    {"540", AdrenoGPU::kAdreno540},
-    {"530", AdrenoGPU::kAdreno530},
-    {"512", AdrenoGPU::kAdreno512},
-    {"510", AdrenoGPU::kAdreno510},
-    {"509", AdrenoGPU::kAdreno509},
-    {"508", AdrenoGPU::kAdreno508},
-    {"506", AdrenoGPU::kAdreno506},
-    {"505", AdrenoGPU::kAdreno505},
-    {"504", AdrenoGPU::kAdreno504},
+        // 600
+        {"695", AdrenoGPU::kAdreno695},
+        {"690", AdrenoGPU::kAdreno690},
+        {"685", AdrenoGPU::kAdreno685},
+        {"680", AdrenoGPU::kAdreno680},
+        {"675", AdrenoGPU::kAdreno675},
+        {"663", AdrenoGPU::kAdreno663},
+        {"660", AdrenoGPU::kAdreno660},
+        {"650", AdrenoGPU::kAdreno650},
+        {"644", AdrenoGPU::kAdreno644},
+        {"643L", AdrenoGPU::kAdreno643L},
+        {"642", AdrenoGPU::kAdreno642},
+        {"642L", AdrenoGPU::kAdreno642L},
+        {"640", AdrenoGPU::kAdreno640},
+        {"630", AdrenoGPU::kAdreno630},
+        {"620", AdrenoGPU::kAdreno620},
+        {"619", AdrenoGPU::kAdreno619},
+        {"619L", AdrenoGPU::kAdreno619L},
+        {"618", AdrenoGPU::kAdreno618},
+        {"616", AdrenoGPU::kAdreno616},
+        {"615", AdrenoGPU::kAdreno615},
+        {"613", AdrenoGPU::kAdreno613},
+        {"612", AdrenoGPU::kAdreno612},
+        {"610", AdrenoGPU::kAdreno610},
+        {"608", AdrenoGPU::kAdreno608},
+        {"605", AdrenoGPU::kAdreno605},
+        // 500
+        {"540", AdrenoGPU::kAdreno540},
+        {"530", AdrenoGPU::kAdreno530},
+        {"512", AdrenoGPU::kAdreno512},
+        {"510", AdrenoGPU::kAdreno510},
+        {"509", AdrenoGPU::kAdreno509},
+        {"508", AdrenoGPU::kAdreno508},
+        {"506", AdrenoGPU::kAdreno506},
+        {"505", AdrenoGPU::kAdreno505},
+        {"504", AdrenoGPU::kAdreno504},
 };
 
-const std::unordered_map<std::string_view, MaliGPU> kMaliVersions = {
-    // 5th Gen.
-    {"G925", MaliGPU::kG925},
-    {"G725", MaliGPU::kG725},
-    {"G625", MaliGPU::kG625},
-    {"G720", MaliGPU::kG720},
-    {"G620", MaliGPU::kG620},
+constexpr std::pair<std::string_view, MaliGPU> kMaliVersions[] = {
+        // 5th Gen.
+        {"G925", MaliGPU::kG925},
+        {"G725", MaliGPU::kG725},
+        {"G625", MaliGPU::kG625},
+        {"G720", MaliGPU::kG720},
+        {"G620", MaliGPU::kG620},
 
-    // Valhall
-    // Note: there is an Immortalis-G715 a Mali-G715
-    {"G715", MaliGPU::kG715},
-    {"G615", MaliGPU::kG615},
-    {"G710", MaliGPU::kG710},
-    {"G610", MaliGPU::kG610},
-    {"G510", MaliGPU::kG510},
-    {"G310", MaliGPU::kG310},
-    {"G78", MaliGPU::kG78},
-    {"G68", MaliGPU::kG68},
-    {"G77", MaliGPU::kG77},
-    {"G57", MaliGPU::kG57},
+        // Valhall
+        // Note: there is an Immortalis-G715 a Mali-G715
+        {"G715", MaliGPU::kG715},
+        {"G615", MaliGPU::kG615},
+        {"G710", MaliGPU::kG710},
+        {"G610", MaliGPU::kG610},
+        {"G510", MaliGPU::kG510},
+        {"G310", MaliGPU::kG310},
+        {"G78", MaliGPU::kG78},
+        {"G68", MaliGPU::kG68},
+        {"G77", MaliGPU::kG77},
+        {"G57", MaliGPU::kG57},
 
-    // Bifrost
-    {"G76", MaliGPU::kG76},
-    {"G72", MaliGPU::kG72},
-    {"G52", MaliGPU::kG52},
-    {"G71", MaliGPU::kG71},
-    {"G51", MaliGPU::kG51},
-    {"G31", MaliGPU::kG31},
+        // Bifrost
+        {"G76", MaliGPU::kG76},
+        {"G72", MaliGPU::kG72},
+        {"G52", MaliGPU::kG52},
+        {"G71", MaliGPU::kG71},
+        {"G51", MaliGPU::kG51},
+        {"G31", MaliGPU::kG31},
 
-    // These might be Vulkan 1.0 Only.
-    {"T880", MaliGPU::kT880},
-    {"T860", MaliGPU::kT860},
-    {"T830", MaliGPU::kT830},
-    {"T820", MaliGPU::kT820},
-    {"T760", MaliGPU::kT760},
+        // These might be Vulkan 1.0 Only.
+        {"T880", MaliGPU::kT880},
+        {"T860", MaliGPU::kT860},
+        {"T830", MaliGPU::kT830},
+        {"T820", MaliGPU::kT820},
+        {"T760", MaliGPU::kT760},
 };
 
 constexpr std::array<std::pair<std::string_view, PowerVRGPU>, 6> kGpuSeriesMap =
@@ -138,11 +139,12 @@ AdrenoGPU GetAdrenoVersion(std::string_view version) {
     return AdrenoGPU::kUnknown;
   }
   auto version_string = version.substr(paren_pos + 12);
-  const auto& result = kAdrenoVersions.find(version_string);
-  if (result == kAdrenoVersions.end()) {
-    return AdrenoGPU::kUnknown;
+  for (const auto& entry : kAdrenoVersions) {
+    if (entry.first == version_string) {
+      return entry.second;
+    }
   }
-  return result->second;
+  return AdrenoGPU::kUnknown;
 }
 
 PowerVRGPU GetPowerVRVersion(std::string_view version) {
@@ -170,11 +172,12 @@ MaliGPU GetMaliVersion(std::string_view version) {
         version_string_with_trailing.substr(0, more_dash_pos);
   }
 
-  const auto& result = kMaliVersions.find(version_string_with_trailing);
-  if (result == kMaliVersions.end()) {
-    return MaliGPU::kUnknown;
+  for (const auto& entry : kMaliVersions) {
+    if (entry.first == version_string_with_trailing) {
+      return entry.second;
+    }
   }
-  return result->second;
+  return MaliGPU::kUnknown;
 }
 
 constexpr VendorVK IdentifyVendor(uint32_t vendor) {

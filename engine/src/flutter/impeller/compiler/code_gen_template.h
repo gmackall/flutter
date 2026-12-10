@@ -74,7 +74,7 @@ struct {{camel_case(shader_name)}}{{camel_case(shader_stage)}}Shader {
     {{buffer.set}}u,       // set
     {{buffer.binding}}u,   // binding
   };
-  static ShaderMetadata kMetadata{{camel_case(buffer.name)}};
+  static const ShaderMetadata* GetMetadata{{camel_case(buffer.name)}}();
 {% endfor %}
 {% endif %}
 
@@ -128,7 +128,7 @@ struct {{camel_case(shader_name)}}{{camel_case(shader_stage)}}Shader {
     {{sampled_image.set}}u,        // set
     {{sampled_image.binding}}u,    // binding
   };
-  static ShaderMetadata kMetadata{{camel_case(sampled_image.name)}};
+  static const ShaderMetadata* GetMetadata{{camel_case(sampled_image.name)}}();
 {% endfor %}
 {% endif %}
   // ===========================================================================
@@ -165,7 +165,7 @@ struct {{camel_case(shader_name)}}{{camel_case(shader_stage)}}Shader {
 {% endfor %}) {
     return {{ proto.args.0.argument_name }}.BindResource({% for arg in proto.args %}
   {% if loop.is_first %}
-{{to_shader_stage(shader_stage)}}, {{ proto.descriptor_type }}, kResource{{ proto.name }}, &kMetadata{{ proto.name }}, {% else %}
+{{to_shader_stage(shader_stage)}}, {{ proto.descriptor_type }}, kResource{{ proto.name }}, GetMetadata{{ proto.name }}(), {% else %}
 std::move({{ arg.argument_name }}){% if not loop.is_last %}, {% endif %}
   {% endif %}
   {% endfor %});
@@ -234,29 +234,35 @@ static_assert(offsetof(Shader::{{def.name}}, {{member.name}}) == {{member.offset
 {% endfor %}
 
 {% for buffer in buffers %}
-ShaderMetadata Shader::kMetadata{{camel_case(buffer.name)}} = {
-  "{{buffer.name}}",    // name
-  std::vector<ShaderStructMemberMetadata> {
-    {% for member in buffer.type.members %}
-      ShaderStructMemberMetadata {
-        /*type=*/{{ member.base_type }},
-        /*name=*/"{{ member.name }}",
-        /*offset=*/{{ member.offset }},
-        /*size=*/{{ member.size }},
-        /*byte_length=*/{{ member.byte_length }},
-        /*array_elements=*/{{ member.array_elements }},
-        /*float_type=*/{{ member.float_type }},
-      },
-    {% endfor %}
-  } // members
-};
+const ShaderMetadata* Shader::GetMetadata{{camel_case(buffer.name)}}() {
+  static const ShaderMetadata kMetadata = {
+    "{{buffer.name}}",    // name
+    std::vector<ShaderStructMemberMetadata> {
+      {% for member in buffer.type.members %}
+        ShaderStructMemberMetadata {
+          /*type=*/{{ member.base_type }},
+          /*name=*/"{{ member.name }}",
+          /*offset=*/{{ member.offset }},
+          /*size=*/{{ member.size }},
+          /*byte_length=*/{{ member.byte_length }},
+          /*array_elements=*/{{ member.array_elements }},
+          /*float_type=*/{{ member.float_type }},
+        },
+      {% endfor %}
+    } // members
+  };
+  return &kMetadata;
+}
 {% endfor %}
 
 {% for sampled_image in sampled_images %}
-ShaderMetadata Shader::kMetadata{{camel_case(sampled_image.name)}} = {
-    "{{sampled_image.name}}",    // name
-    std::vector<ShaderStructMemberMetadata> {}, // 0 members
-};
+const ShaderMetadata* Shader::GetMetadata{{camel_case(sampled_image.name)}}() {
+  static const ShaderMetadata kMetadata = {
+      "{{sampled_image.name}}",    // name
+      std::vector<ShaderStructMemberMetadata> {}, // 0 members
+  };
+  return &kMetadata;
+}
 {% endfor %}
 
 }  // namespace impeller

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "flutter/fml/cpu_affinity.h"
+#include "flutter/fml/hash_combine.h"
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/renderer/backend/vulkan/allocator_vk.h"
@@ -676,6 +677,10 @@ void ContextVK::Shutdown() {
   if (transients_cache_) {
     transients_cache_->Shutdown();
   }
+  {
+    Lock lock(render_pass_cache_mutex_);
+    render_pass_cache_.clear();
+  }
   fence_waiter_->Terminate();
   resource_manager_.reset();
 
@@ -768,322 +773,131 @@ bool ContextVK::FinishQueue() {
   return true;
 }
 
-// Creating a render pass is observed to take an additional 6-11ms on Mali
-// devices as the driver lazily bootstraps internal shaders to do so, and
-// Adreno drivers defer compiling GMEM clear/MSAA-resolve BltLib shaders until
-// the first vkEndCommandBuffer() containing an MSAA render pass (7-11ms CPU).
-// Pre-building the render passes and recording (without submitting) a 1x1
-// onscreen MSAA render pass off the raster thread pays both one-time driver
-// costs during idle pre-surface startup time.
 namespace {
 
-struct WarmupAttachment {
-  // Declared in Vulkan dependency order so reverse destruction frees:
-  // view -> image -> memory.
-  vk::UniqueDeviceMemory memory;
-  vk::UniqueImage image;
-  vk::UniqueImageView view;
-};
-
-std::optional<uint32_t> FindWarmupMemoryTypeIndex(
-    const vk::PhysicalDeviceMemoryProperties& mem_props,
-    uint32_t type_bits,
-    vk::MemoryPropertyFlags preferred_flags) {
-  auto find_with_flags = [&](vk::MemoryPropertyFlags required)
-      -> std::optional<uint32_t> {
-    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
-      if ((type_bits & (1u << i)) &&
-          (mem_props.memoryTypes[i].propertyFlags & required) == required) {
-        return i;
-      }
-    }
-    return std::nullopt;
-  };
-  if (auto idx = find_with_flags(preferred_flags)) {
-    return idx;
+void HashAttachmentDescription(
+    size_t& seed,
+    const std::optional<vk::AttachmentDescription>& desc) {
+  if (!desc.has_value()) {
+    seed = fml::HashCombine(seed, 0u);
+    return;
   }
-  if (auto idx = find_with_flags(vk::MemoryPropertyFlagBits::eDeviceLocal)) {
-    return idx;
-  }
-  return find_with_flags({});
+  seed = fml::HashCombine(
+      seed, 1u, static_cast<uint32_t>(desc->flags),
+      static_cast<uint32_t>(desc->format), static_cast<uint32_t>(desc->samples),
+      static_cast<uint32_t>(desc->loadOp), static_cast<uint32_t>(desc->storeOp),
+      static_cast<uint32_t>(desc->stencilLoadOp),
+      static_cast<uint32_t>(desc->stencilStoreOp),
+      static_cast<uint32_t>(desc->initialLayout),
+      static_cast<uint32_t>(desc->finalLayout));
 }
 
-std::optional<WarmupAttachment> CreateWarmupAttachment(
-    const vk::Device& device,
-    const vk::PhysicalDeviceMemoryProperties& mem_props,
-    PixelFormat format,
-    SampleCount sample_count,
-    vk::ImageUsageFlags usage,
-    bool prefer_lazy_memory) {
-  vk::ImageCreateInfo image_info;
-  image_info.imageType = vk::ImageType::e2D;
-  image_info.format = ToVKImageFormat(format);
-  image_info.extent = vk::Extent3D{1u, 1u, 1u};
-  image_info.mipLevels = 1u;
-  image_info.arrayLayers = 1u;
-  image_info.samples = ToVKSampleCount(sample_count);
-  image_info.tiling = vk::ImageTiling::eOptimal;
-  image_info.usage = usage;
-  image_info.sharingMode = vk::SharingMode::eExclusive;
-  image_info.initialLayout = vk::ImageLayout::eUndefined;
+}  // namespace
 
-  auto [img_res, image] = device.createImageUnique(image_info);
-  if (img_res != vk::Result::eSuccess || !image) {
-    return std::nullopt;
-  }
-
-  vk::ImageMemoryRequirementsInfo2 req_info;
-  req_info.image = image.get();
-  const auto reqs =
-      device.getImageMemoryRequirements2(req_info).memoryRequirements;
-
-  vk::MemoryPropertyFlags preferred_flags =
-      vk::MemoryPropertyFlagBits::eDeviceLocal;
-  if (prefer_lazy_memory) {
-    preferred_flags |= vk::MemoryPropertyFlagBits::eLazilyAllocated;
-  }
-  auto mem_type =
-      FindWarmupMemoryTypeIndex(mem_props, reqs.memoryTypeBits, preferred_flags);
-  if (!mem_type.has_value()) {
-    return std::nullopt;
-  }
-
-  vk::MemoryAllocateInfo alloc_info;
-  alloc_info.allocationSize = std::max<vk::DeviceSize>(reqs.size, 1u);
-  alloc_info.memoryTypeIndex = mem_type.value();
-  auto [mem_res, memory] = device.allocateMemoryUnique(alloc_info);
-  if (mem_res != vk::Result::eSuccess || !memory) {
-    return std::nullopt;
-  }
-
-  if (device.bindImageMemory(image.get(), memory.get(), 0u) !=
-      vk::Result::eSuccess) {
-    return std::nullopt;
-  }
-
-  vk::ImageViewCreateInfo view_info;
-  view_info.image = image.get();
-  view_info.viewType = vk::ImageViewType::e2D;
-  view_info.format = image_info.format;
-  view_info.subresourceRange.aspectMask = ToVKImageAspectFlags(format);
-  view_info.subresourceRange.baseMipLevel = 0u;
-  view_info.subresourceRange.levelCount = 1u;
-  view_info.subresourceRange.baseArrayLayer = 0u;
-  view_info.subresourceRange.layerCount = 1u;
-  auto [view_res, view] = device.createImageViewUnique(view_info);
-  if (view_res != vk::Result::eSuccess || !view) {
-    return std::nullopt;
-  }
-
-  WarmupAttachment attachment;
-  attachment.memory = std::move(memory);
-  attachment.image = std::move(image);
-  attachment.view = std::move(view);
-  return attachment;
+size_t RenderPassKeyVK::Hash::operator()(const RenderPassKeyVK& key) const {
+  size_t seed = 0u;
+  HashAttachmentDescription(seed, key.color0);
+  HashAttachmentDescription(seed, key.color0_resolve);
+  HashAttachmentDescription(seed, key.depth_stencil);
+  return seed;
 }
 
-void WarmEndCommandBufferForRenderPass(const DeviceHolderVK& device_holder,
-                                       const Capabilities& caps,
-                                       uint32_t graphics_queue_family,
-                                       vk::RenderPass onscreen_pass) {
-  TRACE_EVENT0("impeller", "WarmEndCommandBufferForRenderPass");
-  const vk::Device& device = device_holder.GetDevice();
-  const vk::PhysicalDevice physical_device = device_holder.GetPhysicalDevice();
-  if (!device || !physical_device || !onscreen_pass) {
-    return;
-  }
-
-  const PixelFormat color_format = caps.GetDefaultColorFormat();
-  if (color_format == PixelFormat::kUnknown) {
-    return;
-  }
-  const PixelFormat ds_format = caps.GetDefaultDepthStencilFormat();
-  const bool use_transient = caps.SupportsDeviceTransientTextures();
-  const auto mem_props = physical_device.getMemoryProperties();
-
-  vk::ImageUsageFlags msaa_color_usage =
-      vk::ImageUsageFlagBits::eColorAttachment |
-      vk::ImageUsageFlagBits::eInputAttachment;
-  if (use_transient) {
-    msaa_color_usage |= vk::ImageUsageFlagBits::eTransientAttachment;
-  }
-  auto color_attachment = CreateWarmupAttachment(
-      device, mem_props, color_format, SampleCount::kCount4, msaa_color_usage,
-      use_transient);
-  if (!color_attachment.has_value()) {
-    return;
-  }
-
-  auto resolve_attachment = CreateWarmupAttachment(
-      device, mem_props, color_format, SampleCount::kCount1,
-      vk::ImageUsageFlagBits::eColorAttachment, /*prefer_lazy_memory=*/false);
-  if (!resolve_attachment.has_value()) {
-    return;
-  }
-
-  std::optional<WarmupAttachment> ds_attachment;
-  std::array<vk::ImageView, 3> attachment_views = {
-      color_attachment->view.get(),
-      resolve_attachment->view.get(),
-      vk::ImageView{},
-  };
-  uint32_t attachment_count = 2u;
-  if (ds_format != PixelFormat::kUnknown) {
-    vk::ImageUsageFlags ds_usage =
-        vk::ImageUsageFlagBits::eDepthStencilAttachment;
-    if (use_transient) {
-      ds_usage |= vk::ImageUsageFlagBits::eTransientAttachment;
+SharedHandleVK<vk::RenderPass> ContextVK::GetOrCreateRenderPass(
+    const RenderPassBuilderVK& builder,
+    std::string_view debug_label) const {
+  const bool cacheable = builder.GetColorAttachments().empty() &&
+                         builder.GetResolves().empty();
+  RenderPassKeyVK key;
+  if (cacheable) {
+    key.color0 = builder.GetColor0();
+    key.color0_resolve = builder.GetColor0Resolve();
+    key.depth_stencil = builder.GetDepthStencil();
+    Lock lock(render_pass_cache_mutex_);
+    auto it = render_pass_cache_.find(key);
+    if (it != render_pass_cache_.end()) {
+      return it->second;
     }
-    ds_attachment = CreateWarmupAttachment(device, mem_props, ds_format,
-                                           SampleCount::kCount4, ds_usage,
-                                           use_transient);
-    if (!ds_attachment.has_value()) {
-      return;
-    }
-    attachment_views[2] = ds_attachment->view.get();
-    attachment_count = 3u;
   }
 
-  vk::FramebufferCreateInfo fb_info;
-  fb_info.renderPass = onscreen_pass;
-  fb_info.attachmentCount = attachment_count;
-  fb_info.pAttachments = attachment_views.data();
-  fb_info.width = 1u;
-  fb_info.height = 1u;
-  fb_info.layers = 1u;
-  auto [fb_res, framebuffer] = device.createFramebufferUnique(fb_info);
-  if (fb_res != vk::Result::eSuccess || !framebuffer) {
-    return;
+  auto pass = builder.Build(GetDevice());
+  if (!pass) {
+    return {};
   }
-
-  vk::CommandPoolCreateInfo pool_info;
-  pool_info.flags = vk::CommandPoolCreateFlagBits::eTransient;
-  pool_info.queueFamilyIndex = graphics_queue_family;
-  auto [pool_res, cmd_pool] = device.createCommandPoolUnique(pool_info);
-  if (pool_res != vk::Result::eSuccess || !cmd_pool) {
-    return;
+  if (!debug_label.empty()) {
+    SetDebugName(pass.get(), debug_label);
   }
-
-  vk::CommandBufferAllocateInfo alloc_info;
-  alloc_info.commandPool = cmd_pool.get();
-  alloc_info.level = vk::CommandBufferLevel::ePrimary;
-  alloc_info.commandBufferCount = 1u;
-  auto [cmd_res, cmd_buffers] = device.allocateCommandBuffersUnique(alloc_info);
-  if (cmd_res != vk::Result::eSuccess || cmd_buffers.empty()) {
-    return;
+  auto shared_pass = MakeSharedVK(std::move(pass), GetDeviceHolder());
+  if (cacheable) {
+    Lock lock(render_pass_cache_mutex_);
+    auto [it, inserted] = render_pass_cache_.emplace(key, shared_pass);
+    return it->second;
   }
-
-  vk::CommandBuffer cmd = cmd_buffers[0].get();
-  vk::CommandBufferBeginInfo begin_info;
-  begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-  if (cmd.begin(begin_info) != vk::Result::eSuccess) {
-    return;
-  }
-
-  std::array<vk::ClearValue, 3> clears{};
-  vk::RenderPassBeginInfo pass_info;
-  pass_info.renderPass = onscreen_pass;
-  pass_info.framebuffer = framebuffer.get();
-  pass_info.renderArea = vk::Rect2D{{0, 0}, {1u, 1u}};
-  pass_info.clearValueCount = attachment_count;
-  pass_info.pClearValues = clears.data();
-  cmd.beginRenderPass(pass_info, vk::SubpassContents::eInline);
-  cmd.endRenderPass();
-  [[maybe_unused]] auto end_res = cmd.end();
+  return shared_pass;
 }
 
-void WarmCommonlyUsedRenderPass(
-    const std::shared_ptr<DeviceHolderVK>& device_holder,
-    const Capabilities& caps,
-    uint32_t graphics_queue_family,
-    const std::shared_ptr<std::once_flag>& flag) {
-  if (!device_holder || !device_holder->GetDevice() || !flag) {
+// Pre-connect Android's Gralloc Allocator/Mapper HAL and pre-build+cache both
+// the onscreen swapchain MSAA render pass and offscreen MSAA render pass so
+// Frame 1 hits the shared render pass cache directly without stalling 1.raster.
+void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
+  if (!device_holder_ || !device_holder_->GetDevice() ||
+      !init_commonly_used_shaders_flag_) {
     return;
   }
-  std::call_once(*flag, [&device_holder, &caps, graphics_queue_family]() {
+  std::call_once(*init_commonly_used_shaders_flag_, [this]() {
     TRACE_EVENT0("impeller", "WarmCommonlyUsedRenderPass");
-    RenderPassBuilderVK builder;
-    builder.SetColorAttachment(
-        0u, caps.GetDefaultColorFormat(), SampleCount::kCount4,
-        RenderTarget::kDefaultColorAttachmentConfigMSAA.load_action,
-        RenderTarget::kDefaultColorAttachmentConfigMSAA.store_action);
-    const PixelFormat ds_format = caps.GetDefaultDepthStencilFormat();
-    if (ds_format != PixelFormat::kUnknown) {
-      builder.SetDepthStencilAttachment(
-          ds_format, SampleCount::kCount4,
-          RenderTarget::kDefaultStencilAttachmentConfig.load_action,
-          RenderTarget::kDefaultStencilAttachmentConfig.store_action);
-    }
-    auto pass = builder.Build(device_holder->GetDevice());
-
-    // Also warm the onscreen swapchain MSAA render pass layout so the driver
-    // bootstraps swapchain render-pass state before frame 1.
-    RenderPassBuilderVK onscreen_builder;
-    onscreen_builder.SetColorAttachment(
-        0u, caps.GetDefaultColorFormat(), SampleCount::kCount4,
-        RenderTarget::kDefaultColorAttachmentConfigMSAA.load_action,
-        RenderTarget::kDefaultColorAttachmentConfigMSAA.store_action,
-        /*current_layout=*/vk::ImageLayout::eUndefined,
-        /*is_swapchain=*/true);
-    if (ds_format != PixelFormat::kUnknown) {
-      onscreen_builder.SetDepthStencilAttachment(
-          ds_format, SampleCount::kCount4,
-          RenderTarget::kDefaultStencilAttachmentConfig.load_action,
-          RenderTarget::kDefaultStencilAttachmentConfig.store_action);
-    }
-    auto onscreen_pass = onscreen_builder.Build(device_holder->GetDevice());
-
-    // Record (without submitting) a minimal 1x1 onscreen MSAA render pass so
-    // drivers like Adreno lazily compile internal GMEM clear/resolve BltLib
-    // shaders on the worker thread instead of stalling Frame 1's
-    // vkEndCommandBuffer() on the raster thread (7-11ms on Adreno 830).
-    if (onscreen_pass) {
-      WarmEndCommandBufferForRenderPass(*device_holder, caps,
-                                        graphics_queue_family,
-                                        onscreen_pass.get());
-    }
-
 #ifdef FML_OS_ANDROID
-    // Pre-connect Android's Gralloc Allocator/Mapper HAL off the raster thread
-    // so swapchain creation at surfaceCreated does not stall on cold Binder
-    // HAL initialization (~7ms on Mali/Pixel 9).
     if (android::HardwareBuffer::IsAvailableOnPlatform()) {
       [[maybe_unused]] const bool supported =
           android::HardwareBufferDescriptor::MakeForSwapchainImage({1, 1})
               .IsAllocatable();
     }
 #endif  // FML_OS_ANDROID
-  });
-}
-}  // namespace
+    const auto& caps = GetCapabilities();
+    const PixelFormat color_format = caps->GetDefaultColorFormat();
+    const PixelFormat depth_stencil_format =
+        caps->GetDefaultDepthStencilFormat();
+    const PixelFormat stencil_format = caps->GetDefaultStencilFormat();
+    const auto& stencil_config = RenderTarget::kDefaultStencilAttachmentConfig;
 
-void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
-  const uint32_t graphics_queue_family =
-      queues_.graphics_queue
-          ? static_cast<uint32_t>(queues_.graphics_queue->GetIndex().family)
-          : 0u;
-  WarmCommonlyUsedRenderPass(device_holder_, *device_capabilities_,
-                             graphics_queue_family,
-                             init_commonly_used_shaders_flag_);
+    auto warm_pass = [&](bool is_swapchain, std::string_view label) {
+      RenderPassBuilderVK builder;
+      builder.SetColorAttachment(
+          /*index=*/0u,
+          /*format=*/color_format,
+          /*sample_count=*/SampleCount::kCount4,
+          /*load_action=*/LoadAction::kClear,
+          /*store_action=*/StoreAction::kMultisampleResolve,
+          /*current_layout=*/vk::ImageLayout::eUndefined,
+          /*is_swapchain=*/is_swapchain);
+      if (depth_stencil_format != PixelFormat::kUnknown) {
+        builder.SetDepthStencilAttachment(depth_stencil_format,
+                                          SampleCount::kCount4,
+                                          stencil_config.load_action,
+                                          stencil_config.store_action);
+      } else if (stencil_format != PixelFormat::kUnknown) {
+        builder.SetStencilAttachment(stencil_format, SampleCount::kCount4,
+                                     stencil_config.load_action,
+                                     stencil_config.store_action);
+      }
+      (void)GetOrCreateRenderPass(builder, label);
+    };
+
+    warm_pass(/*is_swapchain=*/true, "PrewarmedOnscreenMSAARenderPass");
+    warm_pass(/*is_swapchain=*/false, "PrewarmedOffscreenMSAARenderPass");
+  });
 }
 
 void ContextVK::InitializeCommonlyUsedShadersAsync() const {
   if (!raster_message_loop_ || !device_holder_ || !device_capabilities_) {
     return;
   }
-  const uint32_t graphics_queue_family =
-      queues_.graphics_queue
-          ? static_cast<uint32_t>(queues_.graphics_queue->GetIndex().family)
-          : 0u;
   raster_message_loop_->GetTaskRunner()->PostTask(
-      [weak_device = std::weak_ptr<DeviceHolderVK>(device_holder_),
-       caps = device_capabilities_, graphics_queue_family,
-       flag = init_commonly_used_shaders_flag_]() {
-        auto device = weak_device.lock();
-        if (!device) {
+      [weak_context = weak_from_this()]() {
+        auto context = weak_context.lock();
+        if (!context) {
           return;
         }
-        WarmCommonlyUsedRenderPass(device, *caps, graphics_queue_family, flag);
+        context->InitializeCommonlyUsedShadersIfNeeded();
       });
 }
 
