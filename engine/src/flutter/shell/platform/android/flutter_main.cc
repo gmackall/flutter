@@ -6,16 +6,19 @@
 
 #include <android/log.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/system_properties.h>
 #include <atomic>
 #include <cstring>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/settings.h"
 #include "flutter/fml/command_line.h"
+#include "flutter/fml/cpu_affinity.h"
 #include "flutter/fml/file.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/message_loop.h"
@@ -23,6 +26,7 @@
 #include "flutter/fml/platform/android/paths_android.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/lib/ui/plugins/callback_cache.h"
+#include "flutter/runtime/dart_isolate.h"
 #include "flutter/runtime/dart_snapshot.h"
 #include "flutter/runtime/dart_vm.h"
 #include "flutter/runtime/dart_vm_lifecycle.h"
@@ -269,13 +273,13 @@ void FlutterMain::PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level) {
   // Initialize DartVM (including AOT snapshot dlopen) BEFORE spawning Impeller
   // context prewarm (dlopen libvulkan.so / vendor drivers) so neither holds
   // bionic's g_dl_mutex against the other.
-  auto vm_snapshot = DartSnapshot::VMSnapshotFromSettings(settings);
-  auto isolate_snapshot = DartSnapshot::IsolateSnapshotFromSettings(settings);
+  auto [vm_snapshot, isolate_snapshot] =
+      DartSnapshot::VMAndIsolateSnapshotsFromSettings(settings);
 
+  DartVMRef vm;
   if (settings.leak_vm) {
-    auto vm = DartVMRef::Create(settings, std::move(vm_snapshot),
-                                std::move(isolate_snapshot));
-    (void)vm;
+    vm = DartVMRef::Create(settings, std::move(vm_snapshot),
+                           std::move(isolate_snapshot));
   }
 
   if (rendering_api == AndroidRenderingAPI::kImpellerAutoselect) {
@@ -283,6 +287,16 @@ void FlutterMain::PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level) {
         api_level,
         PlatformViewAndroid::CreateContextSettings(settings, api_level));
   }
+
+#if FLUTTER_RELEASE
+  // Overlap AOT root-isolate snapshot deserialization with Impeller GPU
+  // pre-warm and FlutterActivity/FlutterEngine Java setup on an idle
+  // non-efficiency core. Zero Dart code runs until adopted on the UI thread.
+  if (vm && flutter::DartVM::IsRunningPrecompiledCode()) {
+    fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+    DartIsolate::PrewarmRootIsolate(std::move(vm));
+  }
+#endif
 
   // Eagerly restore the callback cache on this background thread (after VM & GPU
   // pre-warm are underway) so first PluginUtilities lookup pays zero disk I/O.

@@ -19,4 +19,11 @@ impeller_component("typographer_skia_backend") {
     "//flutter/impeller/typographer",
     "//flutter/skia",
   ]
+
+  if (is_android && !is_debug && is_clang) {
+    cflags = [
+      "-O2",
+      "-mno-outline",
+    ]
+  }
 }
