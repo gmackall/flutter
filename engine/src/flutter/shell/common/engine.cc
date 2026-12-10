@@ -296,6 +296,26 @@ Engine::RunStatus Engine::Run(RunConfiguration configuration) {
     }
   }
 
+  if (pending_schedule_frame_) {
+    const bool regenerate = pending_regenerate_layer_trees_;
+    pending_schedule_frame_ = false;
+    pending_regenerate_layer_trees_ = false;
+    if (settings_.merged_platform_ui_thread ==
+        Settings::MergedPlatformUIThread::kMergeAfterLaunch) {
+      // Post onto the merged UI/platform runner so AsyncWaitForVsync executes
+      // on the platform thread rather than triggering an extra 1.ui
+      // dlopen("libandroid.so") + AChoreographer Binder IPC before merge.
+      task_runners_.GetUITaskRunner()->PostTask(
+          [engine = GetWeakPtr(), regenerate]() {
+            if (engine) {
+              engine->ScheduleFrame(regenerate);
+            }
+          });
+    } else {
+      ScheduleFrame(regenerate);
+    }
+  }
+
   return Engine::RunStatus::Success;
 }
 
@@ -522,6 +542,11 @@ std::string Engine::DefaultRouteName() {
 }
 
 void Engine::ScheduleFrame(bool regenerate_layer_trees) {
+  if (!runtime_controller_->IsRootIsolateRunning()) {
+    pending_schedule_frame_ = true;
+    pending_regenerate_layer_trees_ |= regenerate_layer_trees;
+    return;
+  }
   animator_->RequestFrame(regenerate_layer_trees);
 }
 

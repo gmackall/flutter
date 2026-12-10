@@ -64,12 +64,6 @@ void AndroidSurfaceVKImpeller::PrewarmImpellerSurface() {
   }
   TRACE_EVENT0("flutter", "AndroidSurfaceVKImpeller::PrewarmImpellerSurface");
   SetupImpellerSurface();
-  if (aiks_context_) {
-    if (const auto& lazy_glyph_atlas =
-            aiks_context_->GetContentContext().GetLazyGlyphAtlas()) {
-      lazy_glyph_atlas->PreallocateInitialAlphaAtlas(*surface_context_vk_);
-    }
-  }
 }
 
 std::unique_ptr<Surface> AndroidSurfaceVKImpeller::CreateGPUSurface(
@@ -153,6 +147,15 @@ bool AndroidSurfaceVKImpeller::PrepareDetachedRendering(
   if (!surface_context_vk_->SetSwapchain(std::move(swapchain))) {
     detached_swapchain_.reset();
     return false;
+  }
+  // Pre-allocate the initial 4096x1024 alpha glyph atlas AFTER SetSwapchain
+  // has kicked off async Adreno MSAA prewarming so both overlap on separate
+  // threads instead of delaying AcquireNextDrawable().
+  if (aiks_context_) {
+    if (const auto& lazy_glyph_atlas =
+            aiks_context_->GetContentContext().GetLazyGlyphAtlas()) {
+      lazy_glyph_atlas->PreallocateInitialAlphaAtlas(*surface_context_vk_);
+    }
   }
   return true;
 }

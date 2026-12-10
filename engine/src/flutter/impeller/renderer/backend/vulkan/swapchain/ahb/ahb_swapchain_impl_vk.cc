@@ -483,14 +483,30 @@ void AHBSwapchainImplVK::OnTextureUpdatedOnSurfaceControl(
   // the newer callback before the older, superseded callback. Track the
   // monotonic present ID so a superseded callback recycles its own dropped
   // texture directly instead of displacing the currently displayed texture.
-  Lock lock(currently_displayed_texture_mutex_);
-  if (present_id > last_completed_present_id_.load(std::memory_order_relaxed)) {
-    last_completed_present_id_.store(present_id, std::memory_order_relaxed);
-    auto old_texture = currently_displayed_texture_;
-    currently_displayed_texture_ = std::move(texture);
-    pool_->Push(std::move(old_texture), std::move(render_ready_fence));
-  } else {
-    pool_->Push(std::move(texture), std::move(render_ready_fence));
+  bool prewarm_second_image = false;
+  {
+    Lock lock(currently_displayed_texture_mutex_);
+    if (present_id >
+        last_completed_present_id_.load(std::memory_order_relaxed)) {
+      last_completed_present_id_.store(present_id, std::memory_order_relaxed);
+      auto old_texture = currently_displayed_texture_;
+      currently_displayed_texture_ = std::move(texture);
+      if (old_texture) {
+        pool_->Push(std::move(old_texture), std::move(render_ready_fence));
+      } else {
+        prewarm_second_image = true;
+      }
+    } else {
+      pool_->Push(std::move(texture), std::move(render_ready_fence));
+    }
+  }
+  if (prewarm_second_image) {
+    // Frame 1 is now latched on screen by SurfaceFlinger. Pre-allocate a
+    // second swapchain buffer (capped at 2 total created buffers)
+    // asynchronously on the worker pool so Frame 2 / first user interaction
+    // avoids a synchronous Gralloc/Binder stall in AcquireNextDrawable(), with
+    // zero cold-start latency impact and zero over-allocation.
+    pool_->PrewarmIfUnderLimitAsync(/*max_created=*/2u);
   }
 }
 
