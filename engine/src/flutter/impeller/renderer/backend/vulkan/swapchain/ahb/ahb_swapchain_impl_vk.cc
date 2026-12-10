@@ -97,6 +97,7 @@ AHBSwapchainImplVK::AHBSwapchainImplVK(
   }
   transients_ = std::make_shared<SwapchainTransientsVK>(
       context, ToSwapchainTextureDescriptor(desc_), enable_msaa);
+  transients_->PrewarmAsync();
 
   for (auto i = 0u; i < kMaxFramesInFlight; i++) {
     auto sync = std::make_unique<AHBFrameSynchronizerVK>(

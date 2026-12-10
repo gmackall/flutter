@@ -11,20 +11,24 @@ namespace impeller {
 
 std::shared_ptr<PipelineCompileQueueVulkan> PipelineCompileQueueVulkan::Create(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-    fml::closure on_all_jobs_drained) {
+    fml::closure on_all_jobs_drained,
+    bool gate_normal_priority_until_released) {
   if (!worker_task_runner) {
     return nullptr;
   }
   return std::shared_ptr<PipelineCompileQueueVulkan>(
       new PipelineCompileQueueVulkan(std::move(worker_task_runner),
-                                     std::move(on_all_jobs_drained)));
+                                     std::move(on_all_jobs_drained),
+                                     gate_normal_priority_until_released));
 }
 
 PipelineCompileQueueVulkan::PipelineCompileQueueVulkan(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-    fml::closure on_all_jobs_drained)
+    fml::closure on_all_jobs_drained,
+    bool gate_normal_priority_until_released)
     : worker_task_runner_(std::move(worker_task_runner)),
-      on_all_jobs_drained_(std::move(on_all_jobs_drained)) {}
+      on_all_jobs_drained_(std::move(on_all_jobs_drained)),
+      normal_priority_released_(!gate_normal_priority_until_released) {}
 
 PipelineCompileQueueVulkan::~PipelineCompileQueueVulkan() {
   // Flush any jobs still pending. Tasks already posted to the worker only hold
@@ -161,7 +165,8 @@ void PipelineCompileQueueVulkan::DrainNormalPriorityJobs() {
 }
 
 size_t PipelineCompileQueueVulkan::ClaimNormalPriorityDrainersLocked() {
-  if (normal_priority_in_flight_ >= kMaxNormalPriorityConcurrency ||
+  if (!normal_priority_released_ ||
+      normal_priority_in_flight_ >= kMaxNormalPriorityConcurrency ||
       normal_priority_jobs_.empty()) {
     return 0u;
   }
@@ -170,6 +175,29 @@ size_t PipelineCompileQueueVulkan::ClaimNormalPriorityDrainersLocked() {
   const size_t count = std::min(available, normal_priority_jobs_.size());
   normal_priority_in_flight_ += count;
   return count;
+}
+
+void PipelineCompileQueueVulkan::ReleaseNormalPriorityJobs() {
+  size_t drainers_to_post = 0u;
+  bool notify_drained = false;
+  {
+    Lock lock(mutex_);
+    if (normal_priority_released_) {
+      return;
+    }
+    normal_priority_released_ = true;
+    if (high_priority_jobs_.empty() && high_priority_in_flight_ == 0u) {
+      if (!normal_priority_jobs_.empty()) {
+        drainers_to_post = ClaimNormalPriorityDrainersLocked();
+      } else if (normal_priority_in_flight_ == 0u) {
+        notify_drained = true;
+      }
+    }
+  }
+  PostNormalPriorityDrainers(drainers_to_post);
+  if (notify_drained && on_all_jobs_drained_) {
+    on_all_jobs_drained_();
+  }
 }
 
 void PipelineCompileQueueVulkan::PostNormalPriorityDrainers(size_t count) {

@@ -13,6 +13,8 @@
 
 #include "flutter/display_list/image/dl_image.h"
 #include "flutter/fml/closure.h"
+#include "flutter/fml/message_loop.h"
+#include "flutter/fml/message_loop_task_queues.h"
 #include "fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/core/formats.h"
@@ -827,7 +829,8 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
 std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
     const Context& context,
     bool eager_all,
-    const std::vector<std::pair<uint16_t, uint64_t>>& manifest) {
+    const std::vector<std::pair<uint16_t, uint64_t>>& manifest,
+    bool enqueue_wave2) {
   auto pipelines = std::make_unique<Pipelines>();
   std::vector<StartupPipelineId> registered_order;
   registered_order.reserve(kStartupPipelineCount);
@@ -1262,9 +1265,16 @@ std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
     }
   }
 
+  if (!enqueue_wave2) {
+    return pipelines;
+  }
+
   // Wave 2: eagerly warm all remaining default pipelines at low background
   // priority right behind Wave 1 so no default PSO is ever deferred until
-  // first user interaction.
+  // first user interaction. On Vulkan, Wave 2 is gated until Frame 1 is
+  // presented (with a 300ms fallback for headless contexts) so cold-cache
+  // Wave-2 compiles never contend on the driver's VkPipelineCache lock with
+  // Frame 1 rasterization.
   if (pipeline_library) {
     pipeline_library->SetAsyncCompileLowPriority(true);
   }
@@ -1280,6 +1290,22 @@ std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
     }
   }
 
+  if (pipeline_library) {
+    if (fml::MessageLoop::IsInitializedForCurrentThread()) {
+      std::weak_ptr<PipelineLibrary> weak_library = pipeline_library;
+      fml::MessageLoopTaskQueues::GetInstance()->RegisterTask(
+          fml::MessageLoop::GetCurrentTaskQueueId(),
+          [weak_library]() {
+            if (auto lib = weak_library.lock()) {
+              lib->ReleaseLowPriorityCompiles();
+            }
+          },
+          fml::TimePoint::Now() + fml::TimeDelta::FromMilliseconds(300));
+    } else {
+      pipeline_library->ReleaseLowPriorityCompiles();
+    }
+  }
+
   return pipelines;
 }
 
@@ -1292,6 +1318,23 @@ void ContentContext::WarmDefaultPipelines(const Context& context) {
   // requested stay in the context's pipeline library, compiled or in flight,
   // where the ContentContexts created later on find them.
   CreateDefaultPipelines(context);
+}
+
+void ContentContext::WarmStartupManifestPipelines(const Context& context) {
+  if (!context.IsValid() ||
+      context.GetBackendType() != Context::BackendType::kVulkan) {
+    return;
+  }
+  auto pipeline_library = context.GetPipelineLibrary();
+  if (!pipeline_library) {
+    return;
+  }
+  TRACE_EVENT0("impeller", "ContentContext::WarmStartupManifestPipelines");
+  const uint64_t fingerprint = ComputeStartupCapsFingerprint(context);
+  const auto manifest =
+      ParseStartupManifest(pipeline_library->LoadStartupManifest(), fingerprint);
+  (void)CreatePipelines(context, /*eager_all=*/false, manifest,
+                        /*enqueue_wave2=*/false);
 }
 
 ContentContext::ContentContext(
@@ -1434,6 +1477,7 @@ void ContentContext::OnFirstFramePresented() const {
       pipeline_library->PersistStartupManifest(std::move(encoded));
     }
   }
+  pipeline_library->ReleaseLowPriorityCompiles();
   pipeline_library->PersistCacheToDisk();
 }
 

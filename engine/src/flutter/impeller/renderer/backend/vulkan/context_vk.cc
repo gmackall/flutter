@@ -435,7 +435,7 @@ void ContextVK::Setup(DeviceSelection selection) {
         // background PSO compilation never preempts the raster, UI, or HWUI
         // RenderThread during startup or frame rendering.
         fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
-        ::setpriority(PRIO_PROCESS, gettid(), 5);
+        ::setpriority(PRIO_PROCESS, gettid(), 0);
 #endif  // FML_OS_ANDROID
       });
 
@@ -799,6 +799,7 @@ size_t RenderPassKeyVK::Hash::operator()(const RenderPassKeyVK& key) const {
   HashAttachmentDescription(seed, key.color0);
   HashAttachmentDescription(seed, key.color0_resolve);
   HashAttachmentDescription(seed, key.depth_stencil);
+  seed = fml::HashCombine(seed, key.enable_input_attachments ? 1u : 0u);
   return seed;
 }
 
@@ -812,6 +813,7 @@ SharedHandleVK<vk::RenderPass> ContextVK::GetOrCreateRenderPass(
     key.color0 = builder.GetColor0();
     key.color0_resolve = builder.GetColor0Resolve();
     key.depth_stencil = builder.GetDepthStencil();
+    key.enable_input_attachments = builder.GetEnableInputAttachments();
     Lock lock(render_pass_cache_mutex_);
     auto it = render_pass_cache_.find(key);
     if (it != render_pass_cache_.end()) {
@@ -861,6 +863,7 @@ void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
 
     auto warm_pass = [&](bool is_swapchain, std::string_view label) {
       RenderPassBuilderVK builder;
+      builder.SetEnableInputAttachments(caps->SupportsFramebufferFetch());
       builder.SetColorAttachment(
           /*index=*/0u,
           /*format=*/color_format,

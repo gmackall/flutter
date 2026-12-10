@@ -110,6 +110,9 @@ class PipelineLibraryVK final
   // |PipelineLibrary|
   void SetAsyncCompileLowPriority(bool low_priority) override;
 
+  // |PipelineLibrary|
+  void ReleaseLowPriorityCompiles() override;
+
   std::unique_ptr<ComputePipelineVK> CreateComputePipeline(
       const ComputePipelineDescriptor& desc,
       PipelineKey pipeline_key);

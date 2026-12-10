@@ -103,6 +103,8 @@ SharedHandleVK<vk::RenderPass> RenderPassVK::CreateVKRenderPass(
   }
 
   RenderPassBuilderVK builder;
+  builder.SetEnableInputAttachments(
+      context.GetCapabilities()->SupportsFramebufferFetch());
   render_target_.IterateAllColorAttachments([&](size_t bind_point,
                                                 const ColorAttachment&
                                                     attachment) -> bool {

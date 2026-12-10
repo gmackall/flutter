@@ -23,6 +23,7 @@
 #include "flutter/fml/thread.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/impeller/base/validation.h"
+#include "flutter/impeller/entity/contents/content_context.h"
 #include "shell/platform/android/android_rendering_selector.h"
 
 namespace fs = std::filesystem;
@@ -276,6 +277,11 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
       const bool use_vulkan = vk_ctx != nullptr;
       if (!cached_vk.has_value() || *cached_vk != use_vulkan) {
         WriteBackendCacheChoice(cache_key, use_vulkan);
+      }
+      if (vk_ctx && vk_ctx->GetImpellerContext()) {
+        auto impeller_ctx = vk_ctx->GetImpellerContext();
+        impeller_ctx->InitializeCommonlyUsedShadersAsync();
+        impeller::ContentContext::WarmStartupManifestPipelines(*impeller_ctx);
       }
     }
     std::unique_ptr<impeller::egl::Display> egl_disp;

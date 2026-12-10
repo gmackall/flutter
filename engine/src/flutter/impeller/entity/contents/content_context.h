@@ -153,6 +153,12 @@ class ContentContext {
   ///
   static void WarmDefaultPipelines(const Context& context);
 
+  /// @brief Eagerly pre-warms only the Wave-1 startup manifest (or Tier-0)
+  ///        pipelines on a thread-safe Vulkan pipeline library as soon as the
+  ///        Vulkan context finishes pre-warming, overlapping Wave-1 compilation
+  ///        with Activity and Dart startup without triggering Wave 2 yet.
+  static void WarmStartupManifestPipelines(const Context& context);
+
   bool IsValid() const;
 
   Tessellator& GetTessellator() const;
@@ -404,7 +410,8 @@ class ContentContext {
   static std::unique_ptr<Pipelines> CreatePipelines(
       const Context& context,
       bool eager_all,
-      const std::vector<std::pair<uint16_t, uint64_t>>& manifest);
+      const std::vector<std::pair<uint16_t, uint64_t>>& manifest,
+      bool enqueue_wave2 = true);
 
   void RecordStartupPipeline(uint16_t id,
                              const ContentContextOptions& opts) const;

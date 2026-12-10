@@ -30,7 +30,8 @@ class PipelineCompileQueueVulkan final
  public:
   static std::shared_ptr<PipelineCompileQueueVulkan> Create(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-      fml::closure on_all_jobs_drained = nullptr);
+      fml::closure on_all_jobs_drained = nullptr,
+      bool gate_normal_priority_until_released = false);
 
   ~PipelineCompileQueueVulkan();
 
@@ -64,6 +65,12 @@ class PipelineCompileQueueVulkan final
   ///
   void PerformJobEagerly(const PipelineDescriptor& desc);
 
+  //----------------------------------------------------------------------------
+  /// @brief      Releases gated normal-priority (Wave 2) jobs so they drain
+  ///             concurrently once high-priority jobs finish.
+  ///
+  void ReleaseNormalPriorityJobs();
+
  private:
   using JobMap = absl::linked_hash_map<PipelineDescriptor,
                                        fml::closure,
@@ -74,7 +81,8 @@ class PipelineCompileQueueVulkan final
 
   explicit PipelineCompileQueueVulkan(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-      fml::closure on_all_jobs_drained);
+      fml::closure on_all_jobs_drained,
+      bool gate_normal_priority_until_released);
 
   void DrainOneHighPriorityJob();
   void DrainNormalPriorityJobs();
@@ -92,6 +100,7 @@ class PipelineCompileQueueVulkan final
   size_t high_priority_in_flight_ IPLR_GUARDED_BY(mutex_) = 0;
   size_t normal_priority_in_flight_ IPLR_GUARDED_BY(mutex_) = 0;
   size_t priorities_elevated_ IPLR_GUARDED_BY(mutex_) = 0;
+  bool normal_priority_released_ IPLR_GUARDED_BY(mutex_) = true;
 };
 
 }  // namespace impeller

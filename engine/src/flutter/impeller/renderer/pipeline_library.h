@@ -147,6 +147,11 @@ class PipelineLibrary : public std::enable_shared_from_this<PipelineLibrary> {
   ///        (Wave 1) startup jobs, while still compiling eagerly.
   virtual void SetAsyncCompileLowPriority(bool low_priority) {}
 
+  /// @brief Releases gated background (Wave 2) pipeline compile jobs to run
+  ///        concurrently on idle worker cores once the first frame has been
+  ///        presented (or after a startup safety timeout).
+  virtual void ReleaseLowPriorityCompiles() {}
+
  protected:
   PipelineLibrary();
 

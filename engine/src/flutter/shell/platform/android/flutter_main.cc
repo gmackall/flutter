@@ -276,10 +276,10 @@ void FlutterMain::PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level) {
   auto [vm_snapshot, isolate_snapshot] =
       DartSnapshot::VMAndIsolateSnapshotsFromSettings(settings);
 
-  DartVMRef vm;
+  std::optional<DartVMRef> vm;
   if (settings.leak_vm) {
-    vm = DartVMRef::Create(settings, std::move(vm_snapshot),
-                           std::move(isolate_snapshot));
+    vm.emplace(DartVMRef::Create(settings, std::move(vm_snapshot),
+                                 std::move(isolate_snapshot)));
   }
 
   if (rendering_api == AndroidRenderingAPI::kImpellerAutoselect) {
@@ -292,9 +292,9 @@ void FlutterMain::PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level) {
   // Overlap AOT root-isolate snapshot deserialization with Impeller GPU
   // pre-warm and FlutterActivity/FlutterEngine Java setup on an idle
   // non-efficiency core. Zero Dart code runs until adopted on the UI thread.
-  if (vm && flutter::DartVM::IsRunningPrecompiledCode()) {
+  if (vm.has_value() && *vm && flutter::DartVM::IsRunningPrecompiledCode()) {
     fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
-    DartIsolate::PrewarmRootIsolate(std::move(vm));
+    DartIsolate::PrewarmRootIsolate(std::move(*vm));
   }
 #endif
 

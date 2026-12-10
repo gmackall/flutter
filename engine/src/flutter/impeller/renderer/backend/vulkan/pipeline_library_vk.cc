@@ -37,7 +37,8 @@ PipelineLibraryVK::PipelineLibraryVK(
             if (auto cache = weak_cache.lock()) {
               cache->PersistCacheToDisk();
             }
-          })) {
+          },
+          /*gate_normal_priority_until_released=*/true)) {
   FML_DCHECK(worker_task_runner_);
   if (!pso_cache_->IsValid() || !worker_task_runner_) {
     return;
@@ -364,6 +365,13 @@ void PipelineLibraryVK::PersistStartupManifest(std::vector<uint8_t> data) {
 // |PipelineLibrary|
 void PipelineLibraryVK::SetAsyncCompileLowPriority(bool low_priority) {
   async_low_priority_.store(low_priority, std::memory_order_relaxed);
+}
+
+// |PipelineLibrary|
+void PipelineLibraryVK::ReleaseLowPriorityCompiles() {
+  if (compile_queue_) {
+    compile_queue_->ReleaseNormalPriorityJobs();
+  }
 }
 
 }  // namespace impeller

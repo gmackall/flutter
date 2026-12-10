@@ -60,6 +60,7 @@ struct RenderPassKeyVK {
   std::optional<vk::AttachmentDescription> color0;
   std::optional<vk::AttachmentDescription> color0_resolve;
   std::optional<vk::AttachmentDescription> depth_stencil;
+  bool enable_input_attachments = true;
 
   bool operator==(const RenderPassKeyVK& other) const = default;
 
