@@ -15,6 +15,7 @@ import com.android.build.api.variant.ApplicationVariant
 import com.flutter.gradle.plugins.PluginHandler
 import com.flutter.gradle.tasks.DeepLinkJsonFromManifestTask
 import com.flutter.gradle.tasks.EnableHcppManifestTask
+import com.flutter.gradle.tasks.StartupPrewarmManifestTask
 import com.flutter.gradle.tasks.GenerateEngineFlagsManifestTask
 import com.flutter.gradle.tasks.PrintTask
 import com.flutter.gradle.tasks.ValidateCompileSdkVersionTask
@@ -1251,6 +1252,34 @@ object FlutterPluginUtils {
                 .wiredWithFiles(
                     EnableHcppManifestTask::manifestFile,
                     EnableHcppManifestTask::updatedManifest
+                ).toTransform(SingleArtifact.MERGED_MANIFEST)
+        }
+    }
+
+    /**
+     * Registers [StartupPrewarmManifestTask] on Flutter application projects so apps using a
+     * custom `android.app.Application` subclass still trigger application-birth pre-warming during
+     * `bindApplication`. Skips module (aar) library projects so add-to-app host apps retain full
+     * control over startup behavior.
+     */
+    @JvmStatic
+    @JvmName("addTasksForStartupPrewarmManifest")
+    internal fun addTasksForStartupPrewarmManifest(project: Project) {
+        if (!isFlutterAppProject(project)) {
+            return
+        }
+        val androidComponents = project.extensions.getByType(AndroidComponentsExtension::class.java)
+        androidComponents.onVariants { variant ->
+            val startupPrewarmManifestUpdater =
+                project.tasks.register(
+                    "injectStartupPrewarmInManifest${capitalize(variant.name)}",
+                    StartupPrewarmManifestTask::class.java
+                )
+            variant.artifacts
+                .use(startupPrewarmManifestUpdater)
+                .wiredWithFiles(
+                    StartupPrewarmManifestTask::manifestFile,
+                    StartupPrewarmManifestTask::updatedManifest
                 ).toTransform(SingleArtifact.MERGED_MANIFEST)
         }
     }

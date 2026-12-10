@@ -6,6 +6,7 @@
 #define FLUTTER_SHELL_PLATFORM_ANDROID_ANDROID_CONTEXT_DYNAMIC_IMPELLER_H_
 
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <thread>
 
@@ -75,10 +76,17 @@ class AndroidContextDynamicImpeller : public AndroidContext {
 
   /// @brief Starts one-shot background pre-creation of the Impeller Vulkan
   ///        or OpenGLES context before Shell::Create runs.
+  ///
+  ///        When |prewarm_io_task_runner| is null, |lazy_io_task_runner_provider|
+  ///        is invoked only on the OpenGLES fallback path after EGL display
+  ///        initialization, allowing Vulkan pre-warming to begin without waiting
+  ///        for ThreadHost creation.
   static void PrewarmImpellerContext(
       int api_level,
       const AndroidContext::ContextSettings& settings,
-      fml::RefPtr<fml::TaskRunner> prewarm_io_task_runner = nullptr);
+      fml::RefPtr<fml::TaskRunner> prewarm_io_task_runner = nullptr,
+      std::function<fml::RefPtr<fml::TaskRunner>()>
+          lazy_io_task_runner_provider = nullptr);
 
   /// @brief Returns the RuntimeStageBackend without blocking if it is already
   ///        known from backend cache or completed selection, allowing
