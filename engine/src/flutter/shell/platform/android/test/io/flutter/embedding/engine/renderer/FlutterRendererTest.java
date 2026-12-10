@@ -1170,4 +1170,26 @@ public class FlutterRendererTest {
     producer.waitOnFence(image);
     verify(fence, times(1)).close();
   }
+
+  @Test
+  public void flushPrewarmFrameTasks_onlyCallsJniWhilePrewarmRequestedWithoutSurface() {
+    FlutterRenderer flutterRenderer = engineRule.getFlutterEngine().getRenderer();
+    Surface fakeSurface = mock(Surface.class);
+
+    // No-op before prewarmSurface() is requested.
+    flutterRenderer.flushPrewarmFrameTasks();
+    verify(fakeFlutterJNI, never()).flushPrewarmFrameTasks();
+
+    // Forwards to JNI once prewarmSurface() has been requested without an attached surface.
+    flutterRenderer.prewarmSurface(1080, 2400);
+    flutterRenderer.flushPrewarmFrameTasks();
+    verify(fakeFlutterJNI, times(1)).flushPrewarmFrameTasks();
+
+    // No-op once a real surface is attached, and stays no-op after surface teardown.
+    flutterRenderer.startRenderingToSurface(fakeSurface, false);
+    flutterRenderer.flushPrewarmFrameTasks();
+    flutterRenderer.stopRenderingToSurface();
+    flutterRenderer.flushPrewarmFrameTasks();
+    verify(fakeFlutterJNI, times(1)).flushPrewarmFrameTasks();
+  }
 }
