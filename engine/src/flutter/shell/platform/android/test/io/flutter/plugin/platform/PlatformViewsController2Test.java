@@ -701,8 +701,14 @@ public class PlatformViewsController2Test {
   }
 
   @Test
-  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  @Config(
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
   public void onEndFrameUsesSeparateMergeDestinationForRasterOnlyFrame() {
+    ShadowRecordingTransaction.reset();
     PlatformViewsController2 controller = new PlatformViewsController2();
     controller.setRegistry(new PlatformViewRegistryImpl());
     FlutterView flutterView = mock(FlutterView.class);
@@ -716,8 +722,85 @@ public class PlatformViewsController2Test {
     controller.swapTransactions();
     controller.onEndFrame();
 
-    verify(rootSurfaceControl).applyTransactionOnDraw(argThat(tx -> tx != null && tx != rasterTx));
-    verify(flutterView).invalidate();
+    // Raster-only frames have no Android View mutations to synchronize with, so they merge into a
+    // fresh destination and apply directly instead of triggering an extra ViewRootImpl traversal.
+    assertEquals(Arrays.asList(rasterTx), ShadowRecordingTransaction.merged);
+    assertEquals(1, ShadowRecordingTransaction.applied.size());
+    assertNotSame(rasterTx, ShadowRecordingTransaction.applied.get(0));
+    verify(rootSurfaceControl, never())
+        .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
+    verify(flutterView, never()).invalidate();
+  }
+
+  @Test
+  @Config(
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void onEndFrame_queuesRasterOnlyFrameBehindStagedPlatformViewFrame() {
+    ShadowRecordingTransaction.reset();
+    PlatformViewsController2 controller =
+        new PlatformViewsController2() {
+          @Override
+          boolean shouldDeferUntilNextTraversal() {
+            return true;
+          }
+        };
+    controller.setRegistry(new PlatformViewRegistryImpl());
+
+    PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    when(viewFactory.create(any(), anyInt(), any()))
+        .thenAnswer(
+            invocation -> {
+              PlatformView pv = mock(PlatformView.class);
+              when(pv.getView()).thenReturn(new View(ApplicationProvider.getApplicationContext()));
+              return pv;
+            });
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    FlutterView flutterView = spy(attach(jni, controller));
+    AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
+    doReturn(rootSurfaceControl).when(flutterView).getRootSurfaceControl();
+    controller.attachToView(flutterView);
+
+    createPlatformView(jni, controller, 1, "testType");
+
+    // Frame 1 displays a platform view and stages for the next Choreographer traversal.
+    FlutterMutatorsStack stack1 = new FlutterMutatorsStack();
+    stack1.pushTransform(new float[] {1, 0, 0, 0, 1, 10, 0, 0, 1});
+    SurfaceControl.Transaction rasterTx1 = createAndPublishRasterTransaction(controller);
+    controller.sealFrameTransactions();
+    controller.onDisplayPlatformView(1, 0, 10, 50, 50, 50, 50, stack1);
+    controller.swapTransactions();
+    controller.onEndFrame();
+
+    verify(rootSurfaceControl, times(1))
+        .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
+    assertTrue(ShadowRecordingTransaction.applied.isEmpty());
+
+    // Frame 2 is raster-only and arrives before Frame 1's traversal finishes; it must wait in
+    // queuedFrame so it cannot overtake Frame 1's staged transaction.
+    ShadowRecordingTransaction.reset();
+    SurfaceControl.Transaction rasterTx2 = createAndPublishRasterTransaction(controller);
+    controller.sealFrameTransactions();
+    controller.swapTransactions();
+    controller.onEndFrame();
+
+    assertTrue(ShadowRecordingTransaction.applied.isEmpty());
+    verify(rootSurfaceControl, times(1))
+        .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
+
+    // Once Frame 1's traversal completes, Frame 2 commits directly via tx.apply().
+    ShadowLooper.idleMainLooper();
+
+    assertEquals(Arrays.asList(rasterTx2), ShadowRecordingTransaction.merged);
+    assertEquals(1, ShadowRecordingTransaction.applied.size());
+    verify(rootSurfaceControl, times(1))
+        .applyTransactionOnDraw(any(SurfaceControl.Transaction.class));
   }
 
   @Test
@@ -1545,17 +1628,24 @@ public class PlatformViewsController2Test {
   @Implements(SurfaceControl.Transaction.class)
   public static class ShadowRecordingTransaction {
     static final List<SurfaceControl.Transaction> merged = new ArrayList<>();
+    static final List<SurfaceControl.Transaction> applied = new ArrayList<>();
 
     @RealObject private SurfaceControl.Transaction realObject;
 
     static void reset() {
       merged.clear();
+      applied.clear();
     }
 
     @Implementation
     protected SurfaceControl.Transaction merge(SurfaceControl.Transaction other) {
       merged.add(other);
       return realObject;
+    }
+
+    @Implementation
+    protected void apply() {
+      applied.add(realObject);
     }
   }
 }

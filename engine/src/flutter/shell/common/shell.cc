@@ -37,6 +37,7 @@
 #include "impeller/renderer/pipeline_library.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
+#include "third_party/dart/runtime/include/dart_api.h"
 #include "third_party/dart/runtime/include/dart_tools_api.h"
 #include "third_party/skia/include/codec/SkBmpDecoder.h"
 #include "third_party/skia/include/codec/SkCodec.h"
@@ -1003,6 +1004,8 @@ void Shell::OnPlatformViewCreated(std::unique_ptr<Surface> surface) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  surface_frame_state_ = SurfaceFrameState::kAwaitingFrame;
+
   // Prevent any request to change the thread configuration for raster and
   // platform queues while the platform view is being created.
   //
@@ -1095,6 +1098,8 @@ void Shell::OnPlatformViewCreatedDeferred(
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewCreatedDeferred");
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  surface_frame_state_ = SurfaceFrameState::kAwaitingFrame;
 
   // `platform_view` and `waiting_for_first_frame_` outlive both the raster task
   // and the IO task it posts because `Shell::~Shell()` drains UI -> Raster ->
@@ -1274,6 +1279,8 @@ void Shell::OnPlatformViewDestroyed() {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  surface_frame_state_ = SurfaceFrameState::kNoSurface;
+
   // Prevent any request to change the thread configuration for raster and
   // platform queues while the platform view is being destroyed.
   //
@@ -1332,6 +1339,47 @@ void Shell::OnPlatformViewDestroyed() {
   // Overall, the longer term plan is to remove this implementation once
   // https://github.com/flutter/flutter/issues/96679 is fixed.
   rasterizer_->TeardownExternalViewEmbedder();
+}
+
+// |PlatformView::Delegate|
+bool Shell::OnPlatformViewEnsureFrameSubmitted() {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  switch (surface_frame_state_.load()) {
+    case SurfaceFrameState::kNoSurface:
+      return false;
+    case SurfaceFrameState::kFrameSubmitted:
+      return true;
+    case SurfaceFrameState::kAwaitingFrame:
+      break;
+  }
+
+  if (!engine_) {
+    return false;
+  }
+
+  if (!task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread()) {
+    // The UI thread builds the frame concurrently. Have it start right away
+    // and let the caller ask again.
+    task_runners_.GetUITaskRunner()->PostTask(
+        [engine = engine_->GetWeakPtr()]() {
+          if (engine) {
+            engine->BeginScheduledFrameNow();
+          }
+        });
+    return false;
+  }
+
+  // The caller may be running underneath Dart code that called out to the
+  // platform. A frame cannot be started from within the isolate.
+  if (Dart_CurrentIsolate() != nullptr) {
+    return false;
+  }
+
+  TRACE_EVENT0("flutter", "Shell::OnPlatformViewEnsureFrameSubmitted");
+  engine_->BeginScheduledFrameNow();
+  return surface_frame_state_.load() == SurfaceFrameState::kFrameSubmitted;
 }
 
 // |PlatformView::Delegate|
@@ -1667,6 +1715,10 @@ void Shell::OnAnimatorFrameBuilt(fml::TimePoint build_start,
                                  fml::TimePoint build_end) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
+
+  SurfaceFrameState awaiting_frame = SurfaceFrameState::kAwaitingFrame;
+  surface_frame_state_.compare_exchange_strong(
+      awaiting_frame, SurfaceFrameState::kFrameSubmitted);
 
   if (settings_.frame_built_callback) {
     settings_.frame_built_callback(build_start, build_end);

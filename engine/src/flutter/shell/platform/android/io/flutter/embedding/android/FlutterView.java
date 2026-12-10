@@ -465,6 +465,22 @@ public class FlutterView extends FrameLayout
   }
 
   /**
+   * Returns true if Flutter's first frame is on its way to the screen and the Android framework
+   * waits for it before presenting the window that contains this {@code FlutterView}.
+   *
+   * <p>The frame has been built and handed to the raster thread, but {@link
+   * #hasRenderedFirstFrame()} is still false. Nothing on the main thread stands between the frame
+   * and the screen, so the Android view hierarchy may draw in the meantime.
+   *
+   * <p>If Flutter has a frame scheduled but not built yet, this builds it first.
+   */
+  /* package */ boolean ensureFirstFrameInFlight() {
+    return flutterSurfaceView != null
+        && renderSurface == flutterSurfaceView
+        && flutterSurfaceView.ensureFirstFrameInFlight();
+  }
+
+  /**
    * Adds the given {@code listener} to this {@code FlutterView}, to be notified upon Flutter's
    * first rendered frame.
    */

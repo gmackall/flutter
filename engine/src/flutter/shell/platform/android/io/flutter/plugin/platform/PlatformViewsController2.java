@@ -95,11 +95,18 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   // Platform-thread only. Clips and overlay visibility share one transaction per frame.
   private SurfaceControl.Transaction pendingPlatformTransaction;
   private SurfaceControl.Transaction activePlatformTransaction;
+  // Platform-thread only: whether the frame being prepared / committed has Android View or
+  // overlay mutations that must be synchronized with a ViewRootImpl draw via
+  // applyTransactionOnDraw(). Raster-only frames (no platform views or overlay changes) apply
+  // their SurfaceControl transaction directly without forcing a redundant ViewRootImpl traversal.
+  private boolean pendingFrameNeedsViewSync = false;
+  private boolean activeFrameNeedsViewSync = false;
 
   private static final class QueuedFrame {
     final ArrayList<Runnable> viewOps = new ArrayList<>();
     @Nullable SurfaceControl.Transaction platformTransaction;
     final ArrayList<SurfaceControl.Transaction> rasterTransactions = new ArrayList<>();
+    boolean needsViewSync = false;
   }
 
   // Platform-thread only: defers a second frame that arrives before the current Choreographer
@@ -602,6 +609,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       return;
     }
 
+    pendingFrameNeedsViewSync = true;
     final FlutterMutatorView parentView = platformViewParent.get(viewId);
     parentView.readyToDisplay(mutatorsStack, x, y, width, height);
     parentView.setVisibility(View.VISIBLE);
@@ -752,6 +760,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       return;
     }
 
+    pendingFrameNeedsViewSync = true;
     final FlutterMutatorView parentView = platformViewParent.get(viewId);
     parentView.setVisibility(View.GONE);
   }
@@ -764,8 +773,13 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       if (queuedFrame == null) {
         queuedFrame = new QueuedFrame();
       }
-      queuedFrame.viewOps.addAll(pendingViewOps);
-      pendingViewOps.clear();
+      if (!pendingViewOps.isEmpty()) {
+        queuedFrame.viewOps.addAll(pendingViewOps);
+        pendingViewOps.clear();
+        queuedFrame.needsViewSync = true;
+      }
+      queuedFrame.needsViewSync |= activeFrameNeedsViewSync;
+      activeFrameNeedsViewSync = false;
       if (activePlatformTransaction != null) {
         if (queuedFrame.platformTransaction == null) {
           queuedFrame.platformTransaction = activePlatformTransaction;
@@ -789,6 +803,9 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   private void commitActiveFrame() {
     final SurfaceControl.Transaction platformTx = activePlatformTransaction;
     activePlatformTransaction = null;
+    final boolean needsViewSync = activeFrameNeedsViewSync || platformTx != null;
+    activeFrameNeedsViewSync = false;
+    final boolean hasRasterTransactions = !activeRasterTransactions.isEmpty();
 
     // Use a fresh destination so cleanup cannot close a raster input still in native use.
     // Bypass newTransaction(), which tests may override to return an existing input.
@@ -807,6 +824,17 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
         flutterView == null ? null : flutterView.getRootSurfaceControl();
     if (rootSurfaceControl == null) {
       // Release the unapplied transaction and its owned fence FDs.
+      tx.close();
+      return;
+    }
+
+    if (!needsViewSync) {
+      // No platform view or overlay mutations are part of this frame, so there is no Android View
+      // draw to synchronize the SurfaceControl transaction with. Apply directly instead of
+      // invalidating FlutterView and delaying presentation to the next ViewRootImpl traversal.
+      if (hasRasterTransactions) {
+        tx.apply();
+      }
       tx.close();
       return;
     }
@@ -857,7 +885,9 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     queuedFrame = null;
 
     final SurfaceControl.Transaction savedPendingPlatformTx = pendingPlatformTransaction;
+    final boolean savedPendingNeedsViewSync = pendingFrameNeedsViewSync;
     pendingPlatformTransaction = next.platformTransaction;
+    pendingFrameNeedsViewSync = next.needsViewSync;
 
     for (Runnable op : next.viewOps) {
       op.run();
@@ -865,6 +895,8 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
 
     activePlatformTransaction = pendingPlatformTransaction;
     pendingPlatformTransaction = savedPendingPlatformTx;
+    activeFrameNeedsViewSync = pendingFrameNeedsViewSync;
+    pendingFrameNeedsViewSync = savedPendingNeedsViewSync;
     activeRasterTransactions.addAll(next.rasterTransactions);
 
     commitActiveFrame();
@@ -890,6 +922,8 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     }
     activePlatformTransaction = pendingPlatformTransaction;
     pendingPlatformTransaction = null;
+    activeFrameNeedsViewSync = pendingFrameNeedsViewSync;
+    pendingFrameNeedsViewSync = false;
   }
 
   /**
@@ -905,6 +939,8 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   private void dropTransactions() {
     frameStagedForTraversal = false;
     choreographerCallbackFired = false;
+    pendingFrameNeedsViewSync = false;
+    activeFrameNeedsViewSync = false;
     pendingViewOps.clear();
     Choreographer.getInstance().removeFrameCallback(traversalFrameCallback);
     if (mainHandler != null) {
@@ -1047,6 +1083,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     if (overlaySurfaceControl == null) {
       return;
     }
+    pendingFrameNeedsViewSync = true;
     SurfaceControl.Transaction tx = platformTransaction();
     tx.setVisibility(overlaySurfaceControl, /*visible=*/ true);
   }
@@ -1066,6 +1103,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     if (overlaySurfaceControl == null) {
       return;
     }
+    pendingFrameNeedsViewSync = true;
     SurfaceControl.Transaction tx = platformTransaction();
     tx.setVisibility(overlaySurfaceControl, /*visible=*/ false);
   }

@@ -5,23 +5,33 @@
 package io.flutter.embedding.android;
 
 import static io.flutter.Build.API_LEVELS;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.annotation.TargetApi;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.PorterDuff;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.renderer.FlutterRenderer;
+import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 
 @RunWith(AndroidJUnit4.class)
 @TargetApi(API_LEVELS.API_30)
@@ -70,5 +80,99 @@ public class FlutterSurfaceViewTest {
     // Verify the behavior under test.
     verify(fakeFlutterJNI, never()).onSurfaceWindowChanged(any(Surface.class));
     verify(fakeFlutterJNI, times(2)).onSurfaceCreated(any(Surface.class));
+  }
+
+  @Test
+  public void itPunchesItsHoleWhileTheFirstFrameIsInFlight() {
+    final FlutterSurfaceView surfaceView =
+        new FlutterSurfaceView(ApplicationProvider.getApplicationContext());
+    FlutterRenderer flutterRenderer = mock(FlutterRenderer.class);
+    surfaceView.attachToRenderer(flutterRenderer);
+    SurfaceHolder holder = surfaceView.getHolder();
+    Canvas canvas = mock(Canvas.class);
+    Runnable finishDrawing = mock(Runnable.class);
+
+    // Nothing is in flight before there is a surface.
+    when(flutterRenderer.ensureFrameSubmitted()).thenReturn(true);
+    assertFalse(surfaceView.ensureFirstFrameInFlight());
+    surfaceView.dispatchDraw(canvas);
+    verify(canvas, never()).drawColor(anyInt(), any(PorterDuff.Mode.class));
+
+    // The surface exists and the framework waits for its redraw, but no frame is submitted yet.
+    when(flutterRenderer.ensureFrameSubmitted()).thenReturn(false);
+    for (SurfaceHolder.Callback callback :
+        shadowOf(surfaceView).getFakeSurfaceHolder().getCallbacks()) {
+      callback.surfaceCreated(holder);
+      ((SurfaceHolder.Callback2) callback).surfaceRedrawNeededAsync(holder, finishDrawing);
+    }
+    assertFalse(surfaceView.ensureFirstFrameInFlight());
+    surfaceView.dispatchDraw(canvas);
+    verify(canvas, never()).drawColor(anyInt(), any(PorterDuff.Mode.class));
+
+    // The frame is submitted: the hole is punched in this drawing pass.
+    when(flutterRenderer.ensureFrameSubmitted()).thenReturn(true);
+    assertTrue(surfaceView.ensureFirstFrameInFlight());
+    surfaceView.dispatchDraw(canvas);
+    verify(canvas, times(1)).drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+
+    // When the redraw finishes, SurfaceView's invalidation has nothing left to change.
+    final boolean[] wasInvalidateSuppressed = {false};
+    doAnswer(
+            invocation -> {
+              wasInvalidateSuppressed[0] = surfaceView.isInvalidateSuppressed();
+              return null;
+            })
+        .when(finishDrawing)
+        .run();
+    ArgumentCaptor<FlutterUiDisplayListener> listenerCaptor =
+        ArgumentCaptor.forClass(FlutterUiDisplayListener.class);
+    verify(flutterRenderer, times(1)).addIsDisplayingFlutterUiListener(listenerCaptor.capture());
+    listenerCaptor.getValue().onFlutterUiDisplayed();
+    verify(finishDrawing, times(1)).run();
+    assertTrue(wasInvalidateSuppressed[0]);
+    assertFalse(surfaceView.isInvalidateSuppressed());
+
+    // Once the redraw is finished, SurfaceView punches the hole.
+    assertFalse(surfaceView.ensureFirstFrameInFlight());
+    surfaceView.dispatchDraw(canvas);
+    verify(canvas, times(1)).drawColor(anyInt(), any(PorterDuff.Mode.class));
+  }
+
+  @Test
+  public void itDoesNotPunchAHoleWhenOrderedOnTop() {
+    // A transparent FlutterSurfaceView sits above its window.
+    final FlutterSurfaceView surfaceView =
+        new FlutterSurfaceView(ApplicationProvider.getApplicationContext(), true);
+    FlutterRenderer flutterRenderer = mock(FlutterRenderer.class);
+    when(flutterRenderer.ensureFrameSubmitted()).thenReturn(true);
+    surfaceView.attachToRenderer(flutterRenderer);
+    SurfaceHolder holder = surfaceView.getHolder();
+    Canvas canvas = mock(Canvas.class);
+    Runnable finishDrawing = mock(Runnable.class);
+    for (SurfaceHolder.Callback callback :
+        shadowOf(surfaceView).getFakeSurfaceHolder().getCallbacks()) {
+      callback.surfaceCreated(holder);
+      ((SurfaceHolder.Callback2) callback).surfaceRedrawNeededAsync(holder, finishDrawing);
+    }
+
+    assertTrue(surfaceView.ensureFirstFrameInFlight());
+    surfaceView.dispatchDraw(canvas);
+    verify(canvas, never()).drawColor(anyInt(), any(PorterDuff.Mode.class));
+
+    // Nothing was punched, so the invalidation that follows the redraw is kept.
+    final boolean[] wasInvalidateSuppressed = {true};
+    doAnswer(
+            invocation -> {
+              wasInvalidateSuppressed[0] = surfaceView.isInvalidateSuppressed();
+              return null;
+            })
+        .when(finishDrawing)
+        .run();
+    ArgumentCaptor<FlutterUiDisplayListener> listenerCaptor =
+        ArgumentCaptor.forClass(FlutterUiDisplayListener.class);
+    verify(flutterRenderer, times(1)).addIsDisplayingFlutterUiListener(listenerCaptor.capture());
+    listenerCaptor.getValue().onFlutterUiDisplayed();
+    verify(finishDrawing, times(1)).run();
+    assertFalse(wasInvalidateSuppressed[0]);
   }
 }
