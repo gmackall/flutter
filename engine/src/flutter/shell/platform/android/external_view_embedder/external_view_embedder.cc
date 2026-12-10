@@ -5,12 +5,13 @@
 #include "flutter/shell/platform/android/external_view_embedder/external_view_embedder.h"
 
 #include <cmath>
+#include <utility>
 
 #include "flow/view_slicer.h"
 #include "flutter/common/constants.h"
-#include "flutter/fml/synchronization/waitable_event.h"
+#include "flutter/fml/make_copyable.h"
+#include "flutter/fml/task_runner.h"
 #include "flutter/fml/trace_event.h"
-#include "fml/make_copyable.h"
 
 namespace flutter {
 
@@ -34,18 +35,57 @@ int32_t ToPhysicalPixels(DlScalar size_points, double device_pixel_ratio) {
 
 }  // namespace
 
+namespace {
+
+void FlattenSlicesIntoCanvas(
+    const std::vector<int64_t>& composition_order,
+    const std::unordered_map<int64_t, std::unique_ptr<EmbedderViewSlice>>&
+        slices,
+    DlCanvas* canvas) {
+  if (canvas == nullptr) {
+    return;
+  }
+  for (int64_t view_id : composition_order) {
+    auto it = slices.find(view_id);
+    if (it == slices.end() || !it->second) {
+      continue;
+    }
+    EmbedderViewSlice* slice = it->second.get();
+    if (slice->canvas() != nullptr) {
+      slice->end_recording();
+    }
+    slice->render_into(canvas);
+  }
+}
+
+}  // namespace
+
 AndroidExternalViewEmbedder::AndroidExternalViewEmbedder(
     const AndroidContext& android_context,
     std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
     std::shared_ptr<AndroidSurfaceFactory> surface_factory,
-    const TaskRunners& task_runners)
+    const TaskRunners& task_runners,
+    std::function<void()> on_schedule_frame)
     : ExternalViewEmbedder(),
       android_context_(android_context),
       jni_facade_(std::move(jni_facade)),
       surface_factory_(std::move(surface_factory)),
       surface_pool_(
           std::make_shared<SurfacePool>(/*use_new_surface_methods=*/false)),
-      task_runners_(task_runners) {}
+      task_runners_(task_runners),
+      on_schedule_frame_(std::move(on_schedule_frame)),
+      state_(std::make_shared<EmbedderState>()) {}
+
+AndroidExternalViewEmbedder::~AndroidExternalViewEmbedder() {
+  std::lock_guard lock(state_->mutex);
+  state_->destroyed = true;
+  state_->want_hc = false;
+  state_->hc_surface_ready = false;
+  state_->java_converted = false;
+  state_->entry_pending = false;
+  state_->exit_pending = false;
+  state_->transition_generation++;
+}
 
 // |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder::PrerollCompositeEmbeddedView(
@@ -97,6 +137,155 @@ void AndroidExternalViewEmbedder::SubmitFlutterView(
 
   if (!FrameHasPlatformLayers()) {
     frame->Submit();
+
+    bool should_post_exit = false;
+    {
+      std::lock_guard lock(state_->mutex);
+      if (state_->want_hc || state_->hc_surface_ready ||
+          state_->entry_pending || state_->java_converted) {
+        should_post_exit =
+            (state_->hc_surface_ready || state_->java_converted) &&
+            !state_->exit_pending;
+        state_->want_hc = false;
+        state_->hc_surface_ready = false;
+        state_->entry_pending = false;
+        if (should_post_exit) {
+          state_->exit_pending = true;
+        }
+        ++state_->transition_generation;
+      }
+    }
+
+    if (should_post_exit) {
+      // Revert the FlutterImageView asynchronously on the platform thread by
+      // reconciling against the latest desired state. Reverting resumes the
+      // previous surface (which can wait on the raster thread), so it runs
+      // asynchronously rather than inside a blocking wait.
+      task_runners_.GetPlatformTaskRunner()->PostTask(
+          [state = state_, jni_facade = jni_facade_]() {
+            bool should_revert = false;
+            {
+              std::lock_guard lock(state->mutex);
+              state->exit_pending = false;
+              if (!state->destroyed && !state->want_hc &&
+                  state->java_converted) {
+                state->java_converted = false;
+                should_revert = true;
+              }
+            }
+            if (should_revert) {
+              jni_facade->FlutterViewRevertImageView();
+            }
+          });
+    }
+    return;
+  }
+
+  bool hc_surface_ready = false;
+  bool should_post_entry = false;
+  uint64_t entry_generation = 0;
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->want_hc = true;
+    hc_surface_ready = state_->hc_surface_ready;
+    if (!hc_surface_ready && !state_->entry_pending) {
+      state_->entry_pending = true;
+      entry_generation = ++state_->transition_generation;
+      should_post_entry = true;
+    }
+  }
+
+  if (!hc_surface_ready) {
+    // Always submit the already-acquired root SurfaceFrame so Vulkan swapchain
+    // images and render_ready semaphores are never leaked across multi-frame
+    // entry transitions or when synchronizeToNativeViewHierarchy is false.
+    // Flatten all post-platform-view slices into the root canvas first so
+    // Flutter UI painted above the platform view is preserved while the
+    // non-HC surface is still on screen.
+    FlattenSlicesIntoCanvas(composition_order_, slices_, frame->Canvas());
+    frame->Submit();
+
+    // Convert the FlutterView to FlutterImageView asynchronously on the
+    // platform thread. Converting calls `swapSurface` (which waits on the
+    // raster thread), so it must run asynchronously rather than inside a
+    // cancelable preemptible wait.
+    if (should_post_entry) {
+      task_runners_.GetPlatformTaskRunner()->PostTask(
+          [state = state_, jni_facade = jni_facade_,
+           on_schedule_frame = on_schedule_frame_, entry_generation]() {
+            bool should_revert_instead = false;
+            {
+              std::lock_guard lock(state->mutex);
+              if (state->destroyed || !state->want_hc ||
+                  state->transition_generation != entry_generation) {
+                if (state->transition_generation == entry_generation) {
+                  state->entry_pending = false;
+                }
+                if (!state->destroyed && !state->want_hc &&
+                    state->java_converted) {
+                  state->java_converted = false;
+                  state->hc_surface_ready = false;
+                  should_revert_instead = true;
+                } else {
+                  return;
+                }
+              }
+            }
+            if (should_revert_instead) {
+              jni_facade->FlutterViewRevertImageView();
+              return;
+            }
+            const bool converted = jni_facade->FlutterViewConvertToImageView();
+            bool should_revert = false;
+            bool should_schedule_frame = false;
+            {
+              std::lock_guard lock(state->mutex);
+              if (state->transition_generation == entry_generation) {
+                state->entry_pending = false;
+              }
+              if (converted) {
+                state->java_converted = true;
+                if (state->destroyed || !state->want_hc ||
+                    state->transition_generation != entry_generation) {
+                  should_revert = !state->destroyed && !state->want_hc;
+                  if (should_revert) {
+                    state->java_converted = false;
+                  }
+                  state->hc_surface_ready = false;
+                } else {
+                  state->hc_surface_ready = true;
+                  should_schedule_frame = true;
+                }
+              }
+            }
+            if (should_revert) {
+              jni_facade->FlutterViewRevertImageView();
+            } else if (should_schedule_frame && on_schedule_frame) {
+              // PlatformViewAndroid::NotifySurfaceWindowChanged already
+              // schedules a frame when swapSurface runs, but scheduling here
+              // also covers synchronizeToNativeViewHierarchy == false and
+              // reuse paths that skip swapSurface.
+              on_schedule_frame();
+            }
+          });
+    }
+    return;
+  }
+
+  // If the platform thread is already in a blocking wait, flatten slices and
+  // submit the root frame so Vulkan swapchain bookkeeping stays balanced (and
+  // synchronizeToNativeViewHierarchy == false does not present a partial
+  // frame), skip acquiring or submitting overlay ImageReader buffers, and
+  // schedule a follow-up frame.
+  if (task_runners_.GetPlatformTaskRunner()->IsPreempted()) {
+    FlattenSlicesIntoCanvas(composition_order_, slices_, frame->Canvas());
+    frame->Submit();
+    pending_composition_entries_.clear();
+    has_pending_commit_ = false;
+    frame_preempted_ = true;
+    if (on_schedule_frame_) {
+      on_schedule_frame_();
+    }
     return;
   }
 
@@ -114,70 +303,95 @@ void AndroidExternalViewEmbedder::SubmitFlutterView(
 
   // Submit the background canvas frame before switching the GL context to
   // the overlay surfaces.
-  //
-  // Skip a frame if the embedding is switching surfaces, and indicate in
-  // `PostPrerollAction` that this frame must be resubmitted.
-  auto should_submit_current_frame = previous_frame_view_count_ > 0;
-  if (should_submit_current_frame) {
-    frame->Submit();
-  }
+  frame->Submit();
+
+  pending_composition_entries_.clear();
+  pending_composition_entries_.reserve(composition_order_.size());
+  frame_preempted_ = false;
 
   for (int64_t view_id : composition_order_) {
     // Round, rather than truncate, the bounds onto the pixel grid. See
     // `ToPhysicalPixels` for why.
     const DlIRect view_rect = DlIRect::Round(GetViewRect(view_id));
     const EmbeddedViewParams& params = view_params_.at(view_id);
-    // Display the platform view. If it's already displayed, then it's
-    // just positioned and sized.
-    jni_facade_->FlutterViewOnDisplayPlatformView(
-        view_id,                //
-        view_rect.GetX(),       //
-        view_rect.GetY(),       //
-        view_rect.GetWidth(),   //
-        view_rect.GetHeight(),  //
-        ToPhysicalPixels(params.sizePoints().width, device_pixel_ratio_),
-        ToPhysicalPixels(params.sizePoints().height, device_pixel_ratio_),
-        params.mutatorsStack()  //
-    );
+
+    PendingCompositionEntry entry;
+    entry.view_id = static_cast<int>(view_id);
+    entry.x = view_rect.GetX();
+    entry.y = view_rect.GetY();
+    entry.width = view_rect.GetWidth();
+    entry.height = view_rect.GetHeight();
+    entry.view_width =
+        ToPhysicalPixels(params.sizePoints().width, device_pixel_ratio_);
+    entry.view_height =
+        ToPhysicalPixels(params.sizePoints().height, device_pixel_ratio_);
+    entry.mutators_stack = params.mutatorsStack();
+
     std::unordered_map<int64_t, DlRect>::const_iterator overlay =
         overlay_layers.find(view_id);
-    if (overlay == overlay_layers.end()) {
-      continue;
+    if (overlay != overlay_layers.end()) {
+      std::unique_ptr<SurfaceFrame> overlay_frame =
+          CreateSurfaceIfNeeded(context,                    //
+                                view_id,                    //
+                                slices_.at(view_id).get(),  //
+                                overlay->second,            //
+                                &entry.overlay              //
+          );
+      if (frame_preempted_) {
+        break;
+      }
+      if (overlay_frame) {
+        overlay_frame->Submit();
+      }
     }
-    std::unique_ptr<SurfaceFrame> frame =
-        CreateSurfaceIfNeeded(context,                    //
-                              view_id,                    //
-                              slices_.at(view_id).get(),  //
-                              overlay->second             //
-        );
-    if (frame && should_submit_current_frame) {
-      frame->Submit();
+
+    pending_composition_entries_.push_back(std::move(entry));
+  }
+
+  if (frame_preempted_) {
+    pending_composition_entries_.clear();
+    has_pending_commit_ = false;
+    if (on_schedule_frame_) {
+      on_schedule_frame_();
     }
+  } else {
+    has_pending_commit_ = true;
   }
 }
 
-// |ExternalViewEmbedder|
 std::unique_ptr<SurfaceFrame>
-AndroidExternalViewEmbedder::CreateSurfaceIfNeeded(GrDirectContext* context,
-                                                   int64_t view_id,
-                                                   EmbedderViewSlice* slice,
-                                                   const DlRect& rect) {
+AndroidExternalViewEmbedder::CreateSurfaceIfNeeded(
+    GrDirectContext* context,
+    int64_t view_id,
+    EmbedderViewSlice* slice,
+    const DlRect& rect,
+    std::optional<PendingOverlay>* out_overlay) {
+  bool was_preempted = false;
   std::shared_ptr<OverlayLayer> layer = surface_pool_->GetLayer(
-      context, android_context_, jni_facade_, surface_factory_);
+      context, android_context_, jni_facade_, surface_factory_,
+      task_runners_.GetPlatformTaskRunner(), &was_preempted);
+  if (was_preempted) {
+    frame_preempted_ = true;
+    return nullptr;
+  }
+  if (!layer || !layer->surface) {
+    return nullptr;
+  }
 
   std::unique_ptr<SurfaceFrame> frame =
       layer->surface->AcquireFrame(frame_size_);
   if (!frame) {
     return nullptr;
   }
-  // Display the overlay surface. If it's already displayed, then it's
-  // just positioned and sized.
-  jni_facade_->FlutterViewDisplayOverlaySurface(layer->id,        //
-                                                rect.GetX(),      //
-                                                rect.GetY(),      //
-                                                rect.GetWidth(),  //
-                                                rect.GetHeight()  //
-  );
+
+  *out_overlay = PendingOverlay{
+      .id = layer->id,
+      .x = static_cast<int>(rect.GetX()),
+      .y = static_cast<int>(rect.GetY()),
+      .width = static_cast<int>(rect.GetWidth()),
+      .height = static_cast<int>(rect.GetHeight()),
+  };
+
   DlCanvas* overlay_canvas = frame->Canvas();
   overlay_canvas->Clear(DlColor::kTransparent());
   // Offset the picture since its absolute position on the scene is determined
@@ -190,28 +404,6 @@ AndroidExternalViewEmbedder::CreateSurfaceIfNeeded(GrDirectContext* context,
 // |ExternalViewEmbedder|
 PostPrerollResult AndroidExternalViewEmbedder::PostPrerollAction(
     const fml::RefPtr<fml::RasterThreadMerger>& raster_thread_merger) {
-  if (!FrameHasPlatformLayers()) {
-    return PostPrerollResult::kSuccess;
-  }
-  if (!raster_thread_merger->IsMerged()) {
-    // The raster thread merger may be disabled if the rasterizer is being
-    // created or teared down.
-    //
-    // In such cases, the current frame is dropped, and a new frame is attempted
-    // with the same layer tree.
-    //
-    // Eventually, the frame is submitted once this method returns `kSuccess`.
-    // At that point, the raster tasks are handled on the platform thread.
-    CancelFrame();
-    raster_thread_merger->MergeWithLease(kDefaultMergedLeaseDuration);
-    return PostPrerollResult::kSkipAndRetryFrame;
-  }
-  raster_thread_merger->ExtendLeaseTo(kDefaultMergedLeaseDuration);
-  // Surface switch requires to resubmit the frame.
-  // TODO(egarciad): https://github.com/flutter/flutter/issues/65652
-  if (previous_frame_view_count_ == 0) {
-    return PostPrerollResult::kResubmitFrame;
-  }
   return PostPrerollResult::kSuccess;
 }
 
@@ -226,21 +418,17 @@ DlCanvas* AndroidExternalViewEmbedder::GetRootCanvas() {
 }
 
 void AndroidExternalViewEmbedder::Reset() {
-  previous_frame_view_count_ = composition_order_.size();
-
   composition_order_.clear();
   slices_.clear();
+  pending_composition_entries_.clear();
+  has_pending_commit_ = false;
+  frame_preempted_ = false;
 }
 
 // |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder::BeginFrame(
     GrDirectContext* context,
-    const fml::RefPtr<fml::RasterThreadMerger>& raster_thread_merger) {
-  // JNI method must be called on the platform thread.
-  if (raster_thread_merger->IsOnPlatformThread()) {
-    jni_facade_->FlutterViewBeginFrame();
-  }
-}
+    const fml::RefPtr<fml::RasterThreadMerger>& raster_thread_merger) {}
 
 // |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder::PrepareFlutterView(
@@ -250,10 +438,8 @@ void AndroidExternalViewEmbedder::PrepareFlutterView(
 
   // Overlay layers are allocated for the current frame size, so the layers in
   // the pool can't be recycled after the size changes. Release them without
-  // waiting for the platform thread: this runs on the raster thread, which is
-  // only merged into the platform thread while platform views are in the
-  // scene, and the platform thread may be waiting for the raster thread, for
-  // example in `PlatformViewAndroid::NotifyChanged` during `surfaceChanged`.
+  // waiting for the platform thread, since the platform thread may be waiting
+  // for the raster thread (for example during surfaceChanged or window swap).
   if (frame_size_ != frame_size) {
     ReleaseOverlayLayers();
 
@@ -281,34 +467,89 @@ void AndroidExternalViewEmbedder::EndFrame(
     bool should_resubmit_frame,
     const fml::RefPtr<fml::RasterThreadMerger>& raster_thread_merger) {
   surface_pool_->RecycleLayers();
-  // JNI method must be called on the platform thread.
-  if (raster_thread_merger->IsOnPlatformThread()) {
-    jni_facade_->FlutterViewEndFrame();
+  if (!has_pending_commit_) {
+    return;
+  }
+
+  has_pending_commit_ = false;
+  std::vector<PendingCompositionEntry> entries =
+      std::move(pending_composition_entries_);
+  pending_composition_entries_.clear();
+
+  uint64_t commit_generation = 0;
+  {
+    std::lock_guard lock(state_->mutex);
+    if (state_->destroyed || !state_->hc_surface_ready) {
+      return;
+    }
+    commit_generation = state_->transition_generation;
+  }
+
+  // Use kCancelIfPending because all captures are owned by value and
+  // FlutterViewOnDisplayPlatformView invokes third-party PlatformView attach
+  // and focus callbacks (which can synchronously dispatch into merged-UI Dart).
+  // Canceling while pending avoids stale commits; detaching while running
+  // prevents deadlocks or FML_CHECK crashes if plugin/Dart code enters a
+  // blocking FML wait. If a running commit detaches, the next frame may briefly
+  // mix root and overlay images for one frame until the scheduled follow-up
+  // frame commits cleanly.
+  fml::PreemptibleWaitResult result =
+      fml::TaskRunner::RunNowOrPostTaskAndWaitWithPreemption(
+          task_runners_.GetPlatformTaskRunner(),
+          [state = state_, jni_facade = jni_facade_, commit_generation,
+           entries = std::move(entries)]() {
+            {
+              std::lock_guard lock(state->mutex);
+              if (state->destroyed || !state->hc_surface_ready ||
+                  state->transition_generation != commit_generation) {
+                return;
+              }
+            }
+            jni_facade->FlutterViewBeginHybridCompositionFrame();
+            for (const PendingCompositionEntry& entry : entries) {
+              jni_facade->FlutterViewOnDisplayPlatformView(
+                  entry.view_id, entry.x, entry.y, entry.width, entry.height,
+                  entry.view_width, entry.view_height, entry.mutators_stack);
+              if (entry.overlay.has_value()) {
+                jni_facade->FlutterViewDisplayOverlaySurface(
+                    entry.overlay->id, entry.overlay->x, entry.overlay->y,
+                    entry.overlay->width, entry.overlay->height);
+              }
+            }
+            jni_facade->FlutterViewEndHybridCompositionFrame();
+          },
+          fml::PreemptionAction::kCancelIfPending);
+
+  if (result == fml::PreemptibleWaitResult::kPreempted && on_schedule_frame_) {
+    on_schedule_frame_();
   }
 }
 
 // |ExternalViewEmbedder|
 bool AndroidExternalViewEmbedder::SupportsDynamicThreadMerging() {
-  return true;
+  return false;
 }
 
 // |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder::Teardown() {
+  // Invariant: every native teardown path (FlutterView detach, surface-lost
+  // revert, engine destroy) also resets the Java FlutterView image-view state,
+  // so clearing java_converted here keeps native and Java state aligned.
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->want_hc = false;
+    state_->hc_surface_ready = false;
+    state_->java_converted = false;
+    state_->entry_pending = false;
+    state_->exit_pending = false;
+    state_->transition_generation++;
+  }
   DestroySurfaces();
 }
 
-// |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder::DestroySurfaces() {
-  if (!surface_pool_->HasLayers() && !surface_pool_->HasPendingDestroy()) {
-    return;
-  }
-  fml::AutoResetWaitableEvent latch;
-  fml::TaskRunner::RunNowOrPostTask(task_runners_.GetPlatformTaskRunner(),
-                                    [&]() {
-                                      surface_pool_->DestroyLayers(jni_facade_);
-                                      latch.Signal();
-                                    });
-  latch.Wait();
+  surface_pool_->DestroyLayers(jni_facade_,
+                               task_runners_.GetPlatformTaskRunner());
 }
 
 void AndroidExternalViewEmbedder::ReleaseOverlayLayers() {
@@ -321,10 +562,9 @@ void AndroidExternalViewEmbedder::ReleaseOverlayLayers() {
   layers.clear();
 
   // Destroy the stale Java overlay surfaces on the platform thread without
-  // waiting. If an earlier-queued raster task runs on the platform thread after
-  // a dynamic thread merge ahead of this task, |SurfacePool::GetLayer| flushes
-  // the pending destroy before allocating a new overlay surface, turning this
-  // posted call into a no-op.
+  // waiting. If a subsequent |SurfacePool::GetLayer| runs on the platform
+  // thread ahead of this task, it flushes the pending destroy before
+  // allocating a new overlay surface, turning this posted call into a no-op.
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetPlatformTaskRunner(),
       [jni_facade = jni_facade_,

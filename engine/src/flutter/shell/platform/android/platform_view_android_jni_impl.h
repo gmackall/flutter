@@ -109,6 +109,14 @@ class PlatformViewAndroidJNIImpl final : public PlatformViewAndroidJNI {
 
   void FlutterViewEndFrame() override;
 
+  void FlutterViewBeginHybridCompositionFrame() override;
+
+  void FlutterViewEndHybridCompositionFrame() override;
+
+  bool FlutterViewConvertToImageView() override;
+
+  void FlutterViewRevertImageView() override;
+
   std::unique_ptr<PlatformViewAndroidJNI::OverlayMetadata>
   FlutterViewCreateOverlaySurface() override;
 

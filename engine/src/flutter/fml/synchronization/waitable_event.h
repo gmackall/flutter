@@ -94,6 +94,13 @@ class ManualResetWaitableEvent final {
   // Blocks the calling thread until the event is signaled.
   void Wait();
 
+  // Blocks the calling thread until the event is signaled without entering a
+  // |ScopedTaskRunnerWaitPreemption| scope. Only use when the waited-on work
+  // is guaranteed never to transitively wait back on the calling thread's task
+  // runner (for example, IO-thread image decoding from the merged UI/platform
+  // thread, where avoiding preemption prevents spurious HC commit drops).
+  void WaitWithoutPreemption();
+
   // Like |Wait()|, but with a timeout. Also unblocks if |timeout| expires
   // without being signaled in which case it returns true (otherwise, it returns
   // false).

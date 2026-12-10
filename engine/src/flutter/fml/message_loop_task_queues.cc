@@ -313,6 +313,15 @@ bool MessageLoopTaskQueues::Owns(TaskQueueId owner,
   return subsumed_set.find(subsumed) != subsumed_set.end();
 }
 
+bool MessageLoopTaskQueues::IsSubsumed(TaskQueueId queue_id) const {
+  std::lock_guard guard(queue_mutex_);
+  auto it = queue_entries_.find(queue_id);
+  if (it == queue_entries_.end()) {
+    return false;
+  }
+  return it->second->subsumed_by != kUnmerged;
+}
+
 std::set<TaskQueueId> MessageLoopTaskQueues::GetSubsumedTaskQueueId(
     TaskQueueId owner) const {
   std::lock_guard guard(queue_mutex_);

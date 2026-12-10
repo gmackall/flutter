@@ -62,48 +62,54 @@ static jmethodID g_flutter_callback_info_constructor = nullptr;
 
 static jfieldID g_jni_shell_holder_field = nullptr;
 
-#define FLUTTER_FOR_EACH_JNI_METHOD(V)                                        \
-  V(g_handle_platform_message_method, handlePlatformMessage,                  \
-    "(Ljava/lang/String;Ljava/nio/ByteBuffer;IJ)V")                           \
-  V(g_handle_platform_message_response_method, handlePlatformMessageResponse, \
-    "(ILjava/nio/ByteBuffer;)V")                                              \
-  V(g_update_semantics_method, updateSemantics,                               \
-    "(Ljava/nio/ByteBuffer;[Ljava/lang/String;[Ljava/nio/ByteBuffer;)V")      \
-  V(g_set_application_locale_method, setApplicationLocale,                    \
-    "(Ljava/lang/String;)V")                                                  \
-  V(g_set_semantics_tree_enabled_method, setSemanticsTreeEnabled, "(Z)V")     \
-  V(g_on_display_platform_view_method, onDisplayPlatformView,                 \
-    "(IIIIIIILio/flutter/embedding/engine/mutatorsstack/"                     \
-    "FlutterMutatorsStack;)V")                                                \
-  V(g_on_begin_frame_method, onBeginFrame, "()V")                             \
-  V(g_on_end_frame_method, onEndFrame, "()V")                                 \
-  V(g_on_display_overlay_surface_method, onDisplayOverlaySurface, "(IIIII)V") \
-  V(g_create_unpublished_transaction_method, createUnpublishedTransaction,    \
-    "()Landroid/view/SurfaceControl$Transaction;")                            \
-  V(g_publish_transaction_method, publishTransaction,                         \
-    "(Landroid/view/SurfaceControl$Transaction;)V")                           \
-  V(g_seal_frame_transactions_method, sealFrameTransactions, "()V")           \
-  V(g_swap_transaction_method, swapTransactions, "()V")                       \
-  V(g_create_overlay_surface2_method, createOverlaySurface2,                  \
-    "()Lio/flutter/embedding/engine/FlutterOverlaySurface;")                  \
-  V(g_destroy_overlay_surface2_method, destroyOverlaySurface2, "()V")         \
-  V(g_on_display_platform_view2_method, onDisplayPlatformView2,               \
-    "(IIIIIIILio/flutter/embedding/engine/mutatorsstack/"                     \
-    "FlutterMutatorsStack;)V")                                                \
-  V(g_hide_platform_view2_method, hidePlatformView2, "(I)V")                  \
-  V(g_on_end_frame2_method, endFrame2, "()V")                                 \
-  V(g_show_overlay_surface2_method, showOverlaySurface2, "()V")               \
-  V(g_hide_overlay_surface2_method, hideOverlaySurface2, "()V")               \
-  V(g_get_scaled_font_size_method, getScaledFontSize, "(FI)F")                \
-  V(g_update_custom_accessibility_actions_method,                             \
-    updateCustomAccessibilityActions,                                         \
-    "(Ljava/nio/ByteBuffer;[Ljava/lang/String;)V")                            \
-  V(g_on_first_frame_method, onFirstFrame, "()V")                             \
-  V(g_on_engine_restart_method, onPreEngineRestart, "()V")                    \
-  V(g_create_overlay_surface_method, createOverlaySurface,                    \
-    "()Lio/flutter/embedding/engine/FlutterOverlaySurface;")                  \
-  V(g_destroy_overlay_surfaces_method, destroyOverlaySurfaces, "()V")         \
-  V(g_maybe_resize_surface_view, maybeResizeSurfaceView, "(II)V")             \
+#define FLUTTER_FOR_EACH_JNI_METHOD(V)                                         \
+  V(g_handle_platform_message_method, handlePlatformMessage,                   \
+    "(Ljava/lang/String;Ljava/nio/ByteBuffer;IJ)V")                            \
+  V(g_handle_platform_message_response_method, handlePlatformMessageResponse,  \
+    "(ILjava/nio/ByteBuffer;)V")                                               \
+  V(g_update_semantics_method, updateSemantics,                                \
+    "(Ljava/nio/ByteBuffer;[Ljava/lang/String;[Ljava/nio/ByteBuffer;)V")       \
+  V(g_set_application_locale_method, setApplicationLocale,                     \
+    "(Ljava/lang/String;)V")                                                   \
+  V(g_set_semantics_tree_enabled_method, setSemanticsTreeEnabled, "(Z)V")      \
+  V(g_on_display_platform_view_method, onDisplayPlatformView,                  \
+    "(IIIIIIILio/flutter/embedding/engine/mutatorsstack/"                      \
+    "FlutterMutatorsStack;)V")                                                 \
+  V(g_on_begin_frame_method, onBeginFrame, "()V")                              \
+  V(g_on_end_frame_method, onEndFrame, "()V")                                  \
+  V(g_on_begin_hybrid_composition_frame_method, onBeginHybridCompositionFrame, \
+    "()V")                                                                     \
+  V(g_on_end_hybrid_composition_frame_method, onEndHybridCompositionFrame,     \
+    "()V")                                                                     \
+  V(g_convert_to_image_view_method, convertToImageView, "()Z")                 \
+  V(g_revert_image_view_method, revertImageView, "()V")                        \
+  V(g_on_display_overlay_surface_method, onDisplayOverlaySurface, "(IIIII)V")  \
+  V(g_create_unpublished_transaction_method, createUnpublishedTransaction,     \
+    "()Landroid/view/SurfaceControl$Transaction;")                             \
+  V(g_publish_transaction_method, publishTransaction,                          \
+    "(Landroid/view/SurfaceControl$Transaction;)V")                            \
+  V(g_seal_frame_transactions_method, sealFrameTransactions, "()V")            \
+  V(g_swap_transaction_method, swapTransactions, "()V")                        \
+  V(g_create_overlay_surface2_method, createOverlaySurface2,                   \
+    "()Lio/flutter/embedding/engine/FlutterOverlaySurface;")                   \
+  V(g_destroy_overlay_surface2_method, destroyOverlaySurface2, "()V")          \
+  V(g_on_display_platform_view2_method, onDisplayPlatformView2,                \
+    "(IIIIIIILio/flutter/embedding/engine/mutatorsstack/"                      \
+    "FlutterMutatorsStack;)V")                                                 \
+  V(g_hide_platform_view2_method, hidePlatformView2, "(I)V")                   \
+  V(g_on_end_frame2_method, endFrame2, "()V")                                  \
+  V(g_show_overlay_surface2_method, showOverlaySurface2, "()V")                \
+  V(g_hide_overlay_surface2_method, hideOverlaySurface2, "()V")                \
+  V(g_get_scaled_font_size_method, getScaledFontSize, "(FI)F")                 \
+  V(g_update_custom_accessibility_actions_method,                              \
+    updateCustomAccessibilityActions,                                          \
+    "(Ljava/nio/ByteBuffer;[Ljava/lang/String;)V")                             \
+  V(g_on_first_frame_method, onFirstFrame, "()V")                              \
+  V(g_on_engine_restart_method, onPreEngineRestart, "()V")                     \
+  V(g_create_overlay_surface_method, createOverlaySurface,                     \
+    "()Lio/flutter/embedding/engine/FlutterOverlaySurface;")                   \
+  V(g_destroy_overlay_surfaces_method, destroyOverlaySurfaces, "()V")          \
+  V(g_maybe_resize_surface_view, maybeResizeSurfaceView, "(II)V")              \
   //
 
 #define FLUTTER_DECLARE_JNI(global_field, jni_name, jni_arg) \
@@ -1904,6 +1910,62 @@ void PlatformViewAndroidJNIImpl::FlutterViewEndFrame() {
   }
 
   env->CallVoidMethod(java_object.obj(), g_on_end_frame_method);
+
+  FML_CHECK(fml::jni::CheckException(env));
+}
+
+void PlatformViewAndroidJNIImpl::FlutterViewBeginHybridCompositionFrame() {
+  JNIEnv* env = fml::jni::AttachCurrentThread();
+
+  auto java_object = java_object_.get(env);
+  if (java_object.is_null()) {
+    return;
+  }
+
+  env->CallVoidMethod(java_object.obj(),
+                      g_on_begin_hybrid_composition_frame_method);
+
+  FML_CHECK(fml::jni::CheckException(env));
+}
+
+void PlatformViewAndroidJNIImpl::FlutterViewEndHybridCompositionFrame() {
+  JNIEnv* env = fml::jni::AttachCurrentThread();
+
+  auto java_object = java_object_.get(env);
+  if (java_object.is_null()) {
+    return;
+  }
+
+  env->CallVoidMethod(java_object.obj(),
+                      g_on_end_hybrid_composition_frame_method);
+
+  FML_CHECK(fml::jni::CheckException(env));
+}
+
+bool PlatformViewAndroidJNIImpl::FlutterViewConvertToImageView() {
+  JNIEnv* env = fml::jni::AttachCurrentThread();
+
+  auto java_object = java_object_.get(env);
+  if (java_object.is_null()) {
+    return false;
+  }
+
+  jboolean result =
+      env->CallBooleanMethod(java_object.obj(), g_convert_to_image_view_method);
+
+  FML_CHECK(fml::jni::CheckException(env));
+  return result == JNI_TRUE;
+}
+
+void PlatformViewAndroidJNIImpl::FlutterViewRevertImageView() {
+  JNIEnv* env = fml::jni::AttachCurrentThread();
+
+  auto java_object = java_object_.get(env);
+  if (java_object.is_null()) {
+    return;
+  }
+
+  env->CallVoidMethod(java_object.obj(), g_revert_image_view_method);
 
   FML_CHECK(fml::jni::CheckException(env));
 }

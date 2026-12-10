@@ -127,6 +127,8 @@ public class FlutterView extends FrameLayout
 
   @Nullable @VisibleForTesting /* package */ RenderSurface renderSurface;
   @Nullable private RenderSurface previousRenderSurface;
+  @Nullable private FlutterUiDisplayListener revertImageViewListener;
+  @Nullable private FlutterRenderer revertImageViewRenderer;
   private final Set<FlutterUiDisplayListener> flutterUiDisplayListeners = new HashSet<>();
   private boolean isFlutterUiDisplayed;
 
@@ -1315,9 +1317,7 @@ public class FlutterView extends FrameLayout
     }
 
     getContext().getContentResolver().unregisterContentObserver(systemSettingsObserver);
-
-    flutterEngine.getPlatformViewsController().detachFromView();
-    flutterEngine.getPlatformViewsController2().detachFromView();
+    cancelRevertImageViewListener();
 
     // Disconnect the FlutterEngine's PlatformViewsController from the AccessibilityBridge.
     flutterEngine.getPlatformViewsController().detachAccessibilityBridge();
@@ -1349,8 +1349,18 @@ public class FlutterView extends FrameLayout
     if (isContentSizingEnabled) {
       flutterRenderer.removeResizingFlutterUiListener(flutterUiResizeListener);
     }
+    // Drain any unacquired queued images before stopping native rendering so the raster thread
+    // cannot be blocked in ImageReader BufferQueueProducer while stopRenderingToSurface() waits.
+    if (flutterImageView != null) {
+      flutterImageView.drainPendingImages();
+    }
     flutterRenderer.stopRenderingToSurface();
     flutterRenderer.setSemanticsEnabled(false);
+
+    // Detach platform view controllers after stopping native rendering so the raster thread
+    // has finished using any overlay ImageReaders before detachFromView() closes them.
+    flutterEngine.getPlatformViewsController().detachFromView();
+    flutterEngine.getPlatformViewsController2().detachFromView();
 
     // Revert the image view to previous surface
     if (previousRenderSurface != null && renderSurface == flutterImageView) {
@@ -1364,8 +1374,27 @@ public class FlutterView extends FrameLayout
     flutterEngine = null;
   }
 
+  private void cancelRevertImageViewListener() {
+    if (revertImageViewListener != null && revertImageViewRenderer != null) {
+      revertImageViewRenderer.removeIsDisplayingFlutterUiListener(revertImageViewListener);
+    }
+    revertImageViewListener = null;
+    revertImageViewRenderer = null;
+  }
+
+  private boolean isRenderSurfaceAvailableForRendering() {
+    if (renderSurface instanceof FlutterSurfaceView) {
+      return ((FlutterSurfaceView) renderSurface).isSurfaceAvailableForRendering();
+    }
+    if (renderSurface instanceof FlutterTextureView) {
+      return ((FlutterTextureView) renderSurface).isSurfaceAvailableForRendering();
+    }
+    return true;
+  }
+
   private void releaseImageView() {
     if (flutterImageView != null) {
+      flutterImageView.detachFromRenderer();
       flutterImageView.closeImageReader();
       // Remove the FlutterImageView that was previously added by {@code convertToImageView} to
       // avoid leaks when this FlutterView is reused later in the scenario where multiple
@@ -1392,12 +1421,19 @@ public class FlutterView extends FrameLayout
    * Otherwise, it resizes the {@link FlutterImageView} based on the current view size.
    */
   public void convertToImageView() {
+    cancelRevertImageViewListener();
+    if (renderSurface == flutterImageView && flutterImageView != null) {
+      flutterImageView.resizeIfNeeded(getWidth(), getHeight());
+      return;
+    }
+
     renderSurface.pause();
 
     if (flutterImageView == null) {
       flutterImageView = createImageView();
       addView(flutterImageView);
     } else {
+      flutterImageView.clearCurrentImage();
       flutterImageView.resizeIfNeeded(getWidth(), getHeight());
     }
 
@@ -1422,34 +1458,64 @@ public class FlutterView extends FrameLayout
     }
     if (previousRenderSurface == null) {
       Log.v(TAG, "Tried to revert the image view, but no previous surface was used.");
+      // In image render mode (FlutterView constructed directly with a FlutterImageView), there is
+      // no previous surface to restore, but callers still expect onDone to run cleanup (such as
+      // hiding platform views and overlays).
+      onDone.run();
       return;
     }
 
+    cancelRevertImageViewListener();
     renderSurface = previousRenderSurface;
     previousRenderSurface = null;
 
-    final FlutterRenderer renderer = flutterEngine.getRenderer();
-
-    if (flutterEngine == null || renderer == null) {
-      flutterImageView.detachFromRenderer();
+    if (flutterEngine == null || flutterEngine.getRenderer() == null) {
       releaseImageView();
       onDone.run();
       return;
     }
+    final FlutterRenderer renderer = flutterEngine.getRenderer();
+
+    // Pause the image view and drain unacquired/pending-close buffers before resuming the previous
+    // surface so a concurrent size change cannot swap back onto its ImageReader and the raster
+    // thread cannot be stalled in BufferQueueProducer while resume() waits on raster.
+    flutterImageView.pause();
+    flutterImageView.drainPendingImages();
+
     // Resume rendering to the previous surface.
     // This surface is typically `FlutterSurfaceView` or `FlutterTextureView`.
     renderSurface.resume();
 
+    // If the previous surface is not currently available (e.g., its Surface was destroyed while
+    // paused) yet the renderer still reports displaying UI (on flutterImageView), resume() did
+    // not swap the native renderer off flutterImageView. Stop rendering before closing the
+    // ImageReader and complete immediately.
+    if (!isRenderSurfaceAvailableForRendering() && renderer.isDisplayingFlutterUi()) {
+      renderer.stopRenderingToSurface();
+      releaseImageView();
+      onDone.run();
+      return;
+    }
+
     // Install a Flutter UI listener to wait until the first frame is rendered
     // in the new surface to call the `onDone` callback.
-    renderer.addIsDisplayingFlutterUiListener(
+    final FlutterUiDisplayListener listener =
         new FlutterUiDisplayListener() {
           @Override
           public void onFlutterUiDisplayed() {
+            if (revertImageViewListener != this) {
+              return;
+            }
+            revertImageViewListener = null;
+            revertImageViewRenderer = null;
             renderer.removeIsDisplayingFlutterUiListener(this);
             onDone.run();
             if (!(renderSurface instanceof FlutterImageView) && flutterImageView != null) {
-              flutterImageView.detachFromRenderer();
+              if (!isRenderSurfaceAvailableForRendering()) {
+                // If the previous surface was still unavailable when onFlutterUiDisplayed fired,
+                // the frame came from flutterImageView; stop rendering before closing its reader.
+                renderer.stopRenderingToSurface();
+              }
               releaseImageView();
             }
           }
@@ -1458,7 +1524,10 @@ public class FlutterView extends FrameLayout
           public void onFlutterUiNoLongerDisplayed() {
             // no-op
           }
-        });
+        };
+    revertImageViewListener = listener;
+    revertImageViewRenderer = renderer;
+    renderer.addIsDisplayingFlutterUiListener(listener);
   }
 
   public void attachOverlaySurfaceToRender(@NonNull FlutterImageView view) {

@@ -1327,6 +1327,51 @@ public class FlutterJNI {
 
   @SuppressWarnings("unused")
   @UiThread
+  public void onBeginHybridCompositionFrame() {
+    ensureRunningOnMainThread();
+    if (platformViewsController == null) {
+      throw new RuntimeException(
+          "platformViewsController must be set before attempting to begin the frame");
+    }
+    platformViewsController.onBeginHybridCompositionFrame();
+  }
+
+  @SuppressWarnings("unused")
+  @UiThread
+  public void onEndHybridCompositionFrame() {
+    ensureRunningOnMainThread();
+    if (platformViewsController == null) {
+      throw new RuntimeException(
+          "platformViewsController must be set before attempting to end the frame");
+    }
+    platformViewsController.onEndHybridCompositionFrame();
+  }
+
+  @SuppressWarnings("unused")
+  @UiThread
+  public boolean convertToImageView() {
+    ensureRunningOnMainThread();
+    if (platformViewsController == null) {
+      throw new RuntimeException(
+          "platformViewsController must be set before converting to an image view");
+    }
+    return platformViewsController.convertToImageViewIfNeeded();
+  }
+
+  @SuppressWarnings("unused")
+  @UiThread
+  public void revertImageView() {
+    ensureRunningOnMainThread();
+    if (platformViewsController == null) {
+      throw new RuntimeException(
+          "platformViewsController must be set before reverting the image view");
+    }
+    platformViewsController.revertImageViewIfNeeded();
+  }
+
+  @SuppressWarnings("unused")
+  @UiThread
+  @Nullable
   public FlutterOverlaySurface createOverlaySurface() {
     ensureRunningOnMainThread();
     if (platformViewsController == null) {

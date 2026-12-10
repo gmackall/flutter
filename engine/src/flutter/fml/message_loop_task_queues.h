@@ -128,6 +128,9 @@ class MessageLoopTaskQueues {
   /// Returns \p true if \p owner owns the \p subsumed task queue.
   bool Owns(TaskQueueId owner, TaskQueueId subsumed) const;
 
+  /// Returns \p true if \p queue_id is currently subsumed by another queue.
+  bool IsSubsumed(TaskQueueId queue_id) const;
+
   // Returns the subsumed task queue if any or |TaskQueueId::kUnmerged|
   // otherwise.
   std::set<TaskQueueId> GetSubsumedTaskQueueId(TaskQueueId owner) const;

@@ -195,6 +195,44 @@ class PlatformViewAndroidJNI {
   ///
   virtual void FlutterViewEndFrame() = 0;
 
+  //----------------------------------------------------------------------------
+  /// @brief      Begins a hybrid composition frame commit from the raster
+  ///             thread, deferring synchronous surface transitions for the
+  ///             duration of the commit.
+  ///
+  /// @note       Must be called from the platform thread.
+  ///
+  virtual void FlutterViewBeginHybridCompositionFrame() = 0;
+
+  //----------------------------------------------------------------------------
+  /// @brief      Ends a hybrid composition frame commit started by
+  ///             |FlutterViewBeginHybridCompositionFrame|.
+  ///
+  /// @note       Must be called from the platform thread.
+  ///
+  virtual void FlutterViewEndHybridCompositionFrame() = 0;
+
+  //----------------------------------------------------------------------------
+  /// @brief      Converts the FlutterView render surface to a
+  ///             FlutterImageView if needed for hybrid composition.
+  ///
+  /// @return     True if the view is ready to render hybrid composition frames
+  ///             (either converted or synchronization is disabled), false if no
+  ///             FlutterView is attached.
+  ///
+  /// @note       Must be called from the platform thread.
+  ///
+  virtual bool FlutterViewConvertToImageView() = 0;
+
+  //----------------------------------------------------------------------------
+  /// @brief      Reverts the FlutterView render surface from FlutterImageView
+  ///             back to its previous surface, or hides active platform views
+  ///             and overlays if no conversion was performed.
+  ///
+  /// @note       Must be called from the platform thread.
+  ///
+  virtual void FlutterViewRevertImageView() = 0;
+
   //------------------------------------------------------------------------------
   /// The metadata returned from Java which is converted into an |OverlayLayer|
   /// by |SurfacePool|.

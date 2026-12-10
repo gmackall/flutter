@@ -25,7 +25,10 @@ AndroidImageGenerator::AndroidImageGenerator(sk_sp<SkData> data)
     : data_(std::move(data)), image_info_(SkImageInfo::MakeUnknown(-1, -1)) {}
 
 const SkImageInfo& AndroidImageGenerator::GetInfo() {
-  header_decoded_latch_.Wait();
+  // Decode runs on the IO task runner and never transitively waits on platform
+  // or raster, so skip preemption to avoid spurious HC frame drops on the
+  // merged UI/platform thread.
+  header_decoded_latch_.WaitWithoutPreemption();
   return image_info_;
 }
 
@@ -53,7 +56,10 @@ bool AndroidImageGenerator::GetPixels(const SkImageInfo& info,
                                       size_t row_bytes,
                                       unsigned int frame_index,
                                       std::optional<unsigned int> prior_frame) {
-  fully_decoded_latch_.Wait();
+  // Decode runs on the IO task runner and never transitively waits on platform
+  // or raster, so skip preemption to avoid spurious HC frame drops on the
+  // merged UI/platform thread.
+  fully_decoded_latch_.WaitWithoutPreemption();
 
   if (!software_decoded_data_) {
     return false;

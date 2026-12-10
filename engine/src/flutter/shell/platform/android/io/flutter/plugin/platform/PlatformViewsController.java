@@ -137,6 +137,14 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
   // Tracks whether the flutterView has been converted to use a FlutterImageView.
   private boolean flutterViewConvertedToImageView = false;
 
+  // True while executing a hybrid composition frame commit from the raster thread; suppresses
+  // synchronous convertToImageView()/revertImageView() calls that block on the raster thread.
+  private boolean deferSurfaceTransitions = false;
+
+  // Tracks a single deferred convertToImageView runnable posted during a hybrid composition commit
+  // so duplicate posts are avoided and pending posts are canceled on revert or detach.
+  @Nullable private Runnable pendingConvertToImageView = null;
+
   // When adding platform views using Hybrid Composition, the engine converts the render surface
   // to a FlutterImageView to help improve animation synchronization on Android. This flag allows
   // disabling this conversion through the PlatformView platform channel.
@@ -144,6 +152,10 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
 
   // Overlay layer IDs that were displayed since the start of the current frame.
   private final HashSet<Integer> currentFrameUsedOverlayLayerIds;
+
+  // Overlay layer IDs whose ImageReaders have been destroyed and are awaiting removal from
+  // overlayLayerViews during the next finishFrame() or detachFromView().
+  private final HashSet<Integer> destroyedOverlayLayerIds;
 
   // Platform view IDs that were displayed since the start of the current frame.
   private final HashSet<Integer> currentFrameUsedPlatformViewIds;
@@ -804,6 +816,7 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
     contextToEmbeddedView = new HashMap<>();
     overlayLayerViews = new SparseArray<>();
     currentFrameUsedOverlayLayerIds = new HashSet<>();
+    destroyedOverlayLayerIds = new HashSet<>();
     currentFrameUsedPlatformViewIds = new HashSet<>();
     viewWrappers = new SparseArray<>();
     platformViews = new SparseArray<>();
@@ -903,21 +916,25 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
    * fragment needs to be displayed, a new Flutter view is created, so attachToView is called again.
    */
   public void detachFromView() {
-    // Remove wrapper for platform views that use GL texture.
-    for (int index = 0; index < viewWrappers.size(); index++) {
-      final PlatformViewWrapper view = viewWrappers.valueAt(index);
-      flutterView.removeView(view);
-    }
-    // Remove wrapper for platform views that are composed at the view hierarchy level.
-    for (int index = 0; index < platformViewParent.size(); index++) {
-      final FlutterMutatorView view = platformViewParent.valueAt(index);
-      flutterView.removeView(view);
+    if (flutterView != null) {
+      // Remove wrapper for platform views that use GL texture.
+      for (int index = 0; index < viewWrappers.size(); index++) {
+        final PlatformViewWrapper view = viewWrappers.valueAt(index);
+        flutterView.removeView(view);
+      }
+      // Remove wrapper for platform views that are composed at the view hierarchy level.
+      for (int index = 0; index < platformViewParent.size(); index++) {
+        final FlutterMutatorView view = platformViewParent.valueAt(index);
+        flutterView.removeView(view);
+      }
     }
 
+    cancelPendingConvertToImageView();
     destroyOverlaySurfaces();
     removeOverlaySurfaces();
     flutterView = null;
     flutterViewConvertedToImageView = false;
+    deferSurfaceTransitions = false;
 
     // Notify that the platform view have been detached from FlutterView.
     for (int index = 0; index < platformViews.size(); index++) {
@@ -1168,8 +1185,86 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
     channelHandler.dispose(viewId);
   }
 
-  private void initializeRootImageViewIfNeeded() {
+  private void cancelPendingConvertToImageView() {
+    if (pendingConvertToImageView != null) {
+      if (flutterView != null) {
+        flutterView.removeCallbacks(pendingConvertToImageView);
+      }
+      pendingConvertToImageView = null;
+    }
+  }
+
+  /**
+   * Converts the attached {@link FlutterView} to a {@link
+   * io.flutter.embedding.android.FlutterImageView} if synchronization to the native view hierarchy
+   * is enabled.
+   *
+   * <p>Returns {@code true} if the view is ready to render hybrid composition frames (either
+   * already converted, newly converted, or synchronization is disabled), or {@code false} if no
+   * {@link FlutterView} is attached.
+   */
+  public boolean convertToImageViewIfNeeded() {
+    cancelPendingConvertToImageView();
+    if (flutterView == null) {
+      return false;
+    }
     if (synchronizeToNativeViewHierarchy && !flutterViewConvertedToImageView) {
+      flutterView.convertToImageView();
+      flutterViewConvertedToImageView = true;
+    }
+    return true;
+  }
+
+  /**
+   * Reverts the attached {@link FlutterView} from {@link
+   * io.flutter.embedding.android.FlutterImageView} back to its previous render surface, or hides
+   * any active platform views and overlay surfaces if no conversion was performed.
+   */
+  public void revertImageViewIfNeeded() {
+    cancelPendingConvertToImageView();
+    currentFrameUsedOverlayLayerIds.clear();
+    currentFrameUsedPlatformViewIds.clear();
+    if (flutterView == null) {
+      flutterViewConvertedToImageView = false;
+      return;
+    }
+    if (flutterViewConvertedToImageView) {
+      flutterViewConvertedToImageView = false;
+      flutterView.revertImageView(
+          () -> {
+            // Destroy overlay surfaces once the surface reversion is completed.
+            finishFrame(false);
+          });
+    } else {
+      finishFrame(false);
+    }
+  }
+
+  private void initializeRootImageViewIfNeeded() {
+    if (flutterView == null) {
+      return;
+    }
+    if (synchronizeToNativeViewHierarchy && !flutterViewConvertedToImageView) {
+      if (deferSurfaceTransitions) {
+        if (pendingConvertToImageView != null) {
+          return;
+        }
+        // Defer surface swap until after the preemptible commit finishes so we never enter a
+        // platform->raster wait inside a hybrid composition commit.
+        final FlutterView targetView = flutterView;
+        final Runnable[] runnableHolder = new Runnable[1];
+        runnableHolder[0] =
+            () -> {
+              if (pendingConvertToImageView != runnableHolder[0] || flutterView != targetView) {
+                return;
+              }
+              pendingConvertToImageView = null;
+              convertToImageViewIfNeeded();
+            };
+        pendingConvertToImageView = runnableHolder[0];
+        targetView.post(runnableHolder[0]);
+        return;
+      }
       flutterView.convertToImageView();
       flutterViewConvertedToImageView = true;
     }
@@ -1255,6 +1350,9 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
       int viewWidth,
       int viewHeight,
       @NonNull FlutterMutatorsStack mutatorsStack) {
+    if (flutterView == null) {
+      return;
+    }
     initializeRootImageViewIfNeeded();
     if (!initializePlatformViewIfNeeded(viewId)) {
       return;
@@ -1286,6 +1384,9 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
    *     only visible for testing.
    */
   public void onDisplayOverlaySurface(int id, int x, int y, int width, int height) {
+    if (flutterView == null || destroyedOverlayLayerIds.contains(id)) {
+      return;
+    }
     if (overlayLayerViews.get(id) == null) {
       throw new IllegalStateException("The overlay surface (id:" + id + ") doesn't exist");
     }
@@ -1311,16 +1412,47 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
   }
 
   /**
+   * Begins a hybrid composition frame commit from the raster thread. While active, synchronous
+   * surface conversions and reversions (which wait on the raster thread) are deferred so the commit
+   * completes without triggering preemption and rescheduling mid-frame.
+   */
+  public void onBeginHybridCompositionFrame() {
+    deferSurfaceTransitions = true;
+    onBeginFrame();
+  }
+
+  /** Ends a hybrid composition frame commit started by {@link #onBeginHybridCompositionFrame}. */
+  public void onEndHybridCompositionFrame() {
+    try {
+      onEndFrame();
+    } finally {
+      deferSurfaceTransitions = false;
+    }
+  }
+
+  /**
    * Called by {@code FlutterJNI} when the Flutter frame was submitted.
    *
    * <p>This member is not intended for public use, and is only visible for testing.
    */
   public void onEndFrame() {
+    if (flutterView == null) {
+      return;
+    }
     // If there are no platform views in the current frame,
     // then revert the image view surface and use the previous surface.
     //
     // Otherwise, acquire the latest image.
     if (flutterViewConvertedToImageView && currentFrameUsedPlatformViewIds.isEmpty()) {
+      if (deferSurfaceTransitions) {
+        // Do not synchronously revert inside a preemptible commit (e.g., if all platform views
+        // in this frame were concurrently disposed on the UI thread). Keep the background image
+        // updated and hide unused overlays/views; the upcoming 0-PV frame will perform the
+        // asynchronous revert via revertImageViewIfNeeded().
+        final boolean isFrameRenderedUsingImageReaders = flutterView.acquireLatestImageViewFrame();
+        finishFrame(isFrameRenderedUsingImageReaders);
+        return;
+      }
       flutterViewConvertedToImageView = false;
       flutterView.revertImageView(
           () -> {
@@ -1344,9 +1476,20 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
   }
 
   private void finishFrame(boolean isFrameRenderedUsingImageReaders) {
-    for (int i = 0; i < overlayLayerViews.size(); i++) {
+    if (flutterView == null) {
+      return;
+    }
+    for (int i = overlayLayerViews.size() - 1; i >= 0; i--) {
       final int overlayId = overlayLayerViews.keyAt(i);
       final PlatformOverlayView overlayView = overlayLayerViews.valueAt(i);
+
+      if (destroyedOverlayLayerIds.contains(overlayId)) {
+        overlayView.setVisibility(View.GONE);
+        flutterView.removeView(overlayView);
+        overlayLayerViews.removeAt(i);
+        destroyedOverlayLayerIds.remove(overlayId);
+        continue;
+      }
 
       if (currentFrameUsedOverlayLayerIds.contains(overlayId)) {
         flutterView.attachOverlaySurfaceToRender(overlayView);
@@ -1409,8 +1552,11 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
    *
    * <p>This member is not intended for public use, and is only visible for testing.
    */
-  @NonNull
+  @Nullable
   public FlutterOverlaySurface createOverlaySurface() {
+    if (flutterView == null) {
+      return null;
+    }
     // Overlay surfaces have the same size as the background surface.
     //
     // This allows to reuse these surfaces in consecutive frames even
@@ -1431,10 +1577,15 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
    * <p>This method is used only internally by {@code FlutterJNI}.
    */
   public void destroyOverlaySurfaces() {
-    for (int viewId = 0; viewId < overlayLayerViews.size(); viewId++) {
-      final PlatformOverlayView overlayView = overlayLayerViews.valueAt(viewId);
+    for (int i = 0; i < overlayLayerViews.size(); i++) {
+      final int overlayId = overlayLayerViews.keyAt(i);
+      if (destroyedOverlayLayerIds.contains(overlayId)) {
+        continue;
+      }
+      final PlatformOverlayView overlayView = overlayLayerViews.valueAt(i);
       overlayView.detachFromRenderer();
       overlayView.closeImageReader();
+      destroyedOverlayLayerIds.add(overlayId);
       // Don't remove overlayView from the view hierarchy since this method can
       // be called while the Android framework is iterating over the array of views.
       // See ViewGroup#dispatchDetachedFromWindow(), and
@@ -1451,6 +1602,7 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
       flutterView.removeView(overlayLayerViews.valueAt(viewId));
     }
     overlayLayerViews.clear();
+    destroyedOverlayLayerIds.clear();
   }
 
   @VisibleForTesting

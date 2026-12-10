@@ -5,6 +5,11 @@
 #ifndef FLUTTER_FML_TASK_RUNNER_H_
 #define FLUTTER_FML_TASK_RUNNER_H_
 
+#include <condition_variable>
+#include <cstddef>
+#include <memory>
+#include <mutex>
+
 #include "flutter/fml/closure.h"
 #include "flutter/fml/macros.h"
 #include "flutter/fml/memory/ref_counted.h"
@@ -15,6 +20,89 @@
 namespace fml {
 
 class MessageLoopImpl;
+
+/// Result of |TaskRunner::RunNowOrPostTaskAndWaitWithPreemption|.
+enum class PreemptibleWaitResult {
+  /// The task completed on the target task runner before returning.
+  kCompleted,
+  /// The wait was preempted because the target task runner's thread entered
+  /// (or was already in) a blocking synchronization wait.
+  kPreempted,
+};
+
+/// Action to take on the posted task if a wait in
+/// |TaskRunner::RunNowOrPostTaskAndWaitWithPreemption| is preempted.
+enum class PreemptionAction {
+  /// If preempted before the target thread begins executing the task, cancel
+  /// the task so it will not run later. Once execution has started on the
+  /// target thread, the caller remains blocked until completion so the closure
+  /// may safely capture stack variables from the calling frame by reference.
+  ///
+  /// CONTRACT: A |kCancelTask| closure must not itself enter a blocking
+  /// synchronization wait on the target thread (enforced via |FML_CHECK|).
+  kCancelTask,
+  /// If preempted before the target thread begins executing the task, cancel
+  /// the task so it will not run later. If preempted after execution has
+  /// already started on the target thread, detach and return |kPreempted|
+  /// immediately while the task finishes asynchronously on the target thread.
+  ///
+  /// Unlike |kCancelTask|, |kCancelIfPending| permits the running closure to
+  /// enter blocking synchronization waits on the target thread without
+  /// deadlocking or tripping |FML_CHECK|.
+  ///
+  /// WARNING: Because the task may still be executing after
+  /// |RunNowOrPostTaskAndWaitWithPreemption| returns |kPreempted|, the task
+  /// closure MUST NOT capture stack variables from the calling frame by
+  /// reference.
+  kCancelIfPending,
+  /// If preempted, stop waiting on the calling thread immediately, but still
+  /// execute the task asynchronously on the target task runner once it
+  /// unblocks.
+  ///
+  /// WARNING: Because the task may execute after
+  /// |RunNowOrPostTaskAndWaitWithPreemption| returns |kPreempted|, the task
+  /// closure MUST NOT capture stack variables from the calling frame by
+  /// reference.
+  kRunAsynchronously,
+};
+
+/// Coordinates preemption of blocking waits from a non-main/worker thread
+/// (such as the raster thread) onto a target MessageLoop-backed task runner
+/// (typically the main/platform thread) whenever that target thread enters a
+/// blocking synchronization wait.
+class TaskRunnerWaitPreemptor {
+ public:
+  TaskRunnerWaitPreemptor() = default;
+  ~TaskRunnerWaitPreemptor() = default;
+
+  void BeginPreemption();
+
+  void EndPreemption();
+
+  bool IsPreempted() const {
+    std::lock_guard lock(mutex_);
+    return preempt_count_ > 0;
+  }
+
+  bool HasWaitersForTesting() const {
+    std::lock_guard lock(mutex_);
+    return waiting_count_ > 0;
+  }
+
+  static TaskRunnerWaitPreemptor* GetCurrentThreadPreemptor();
+
+ private:
+  friend class TaskRunner;
+
+  bool IsPreemptedLocked() const { return preempt_count_ > 0; }
+
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  size_t preempt_count_ = 0;
+  size_t waiting_count_ = 0;
+
+  FML_DISALLOW_COPY_AND_ASSIGN(TaskRunnerWaitPreemptor);
+};
 
 /// An interface over the ability to schedule tasks on a \p TaskRunner.
 class BasicTaskRunner {
@@ -73,15 +161,94 @@ class TaskRunner : public fml::RefCountedThreadSafe<TaskRunner>,
   static void RunNowAndFlushMessages(const fml::RefPtr<fml::TaskRunner>& runner,
                                      const fml::closure& task);
 
+  /// Runs |task| synchronously on |target_task_runner| (inline if already on
+  /// |target_task_runner|, or by posting and waiting), UNLESS
+  /// |target_task_runner|'s thread is currently in (or enters) a blocking
+  /// synchronization wait, in which case the wait is immediately preempted
+  /// and returns |PreemptibleWaitResult::kPreempted|.
+  ///
+  /// Intended for use by non-main threads (such as the raster thread) when
+  /// posting a task to and waiting on the main/platform thread. While the
+  /// calling thread is blocked waiting for |target_task_runner|, the calling
+  /// thread's own |TaskRunnerWaitPreemptor| (if any) is also marked as
+  /// preempted so transitive multi-thread wait cycles cannot deadlock.
+  ///
+  /// Requires a |MessageLoop|-backed |target_task_runner| when posting
+  /// off-thread (enforced via |FML_CHECK|). Wait preemption targets
+  /// |target_task_runner|'s own |MessageLoopImpl| and does not redirect across
+  /// dynamically merged/subsumed |RasterThreadMerger| queues. If the target
+  /// |MessageLoopImpl| terminates and drops the posted task before it runs,
+  /// returns |PreemptibleWaitResult::kPreempted| rather than hanging.
+  ///
+  /// Deadlock freedom relies on blocking waits on |target_task_runner|'s
+  /// thread going through instrumented |fml| synchronization primitives
+  /// (|WaitableEvent|, |CountDownLatch|, |SyncSwitch|) or an explicit
+  /// |ScopedTaskRunnerWaitPreemption|.
+  ///
+  /// CONTRACT: Every caller MUST handle |PreemptibleWaitResult::kPreempted|
+  /// and MUST be able to safely continue execution on the calling thread
+  /// without the return value or side effects of |task|. When |action| is
+  /// |PreemptionAction::kCancelTask|, |task| must not enter a blocking
+  /// synchronization wait on the target thread (enforced via |FML_CHECK|).
+  [[nodiscard]] static PreemptibleWaitResult
+  RunNowOrPostTaskAndWaitWithPreemption(
+      const fml::RefPtr<fml::TaskRunner>& target_task_runner,
+      fml::closure task,
+      PreemptionAction action = PreemptionAction::kCancelTask);
+
+  /// Returns true if this task runner's thread is currently inside a
+  /// |ScopedTaskRunnerWaitPreemption| wait.
+  bool IsPreempted() const {
+    return wait_preemptor_ && wait_preemptor_->IsPreempted();
+  }
+
+  const std::shared_ptr<TaskRunnerWaitPreemptor>& GetWaitPreemptorForTesting()
+      const {
+    return wait_preemptor_;
+  }
+
  protected:
   explicit TaskRunner(fml::RefPtr<MessageLoopImpl> loop);
 
  private:
   fml::RefPtr<MessageLoopImpl> loop_;
+  std::shared_ptr<TaskRunnerWaitPreemptor> wait_preemptor_;
 
   FML_FRIEND_MAKE_REF_COUNTED(TaskRunner);
   FML_FRIEND_REF_COUNTED_THREAD_SAFE(TaskRunner);
   FML_DISALLOW_COPY_AND_ASSIGN(TaskRunner);
+};
+
+/// RAII scope guard that marks the current thread's (or a specified)
+/// |TaskRunnerWaitPreemptor| as currently in a blocking synchronization wait,
+/// preempting any synchronous wait targeting that task runner via
+/// |TaskRunner::RunNowOrPostTaskAndWaitWithPreemption|.
+///
+/// When constructed with an explicit |preemptor| pointer, the pointee must
+/// outlive the |ScopedTaskRunnerWaitPreemption| instance.
+class ScopedTaskRunnerWaitPreemption {
+ public:
+  ScopedTaskRunnerWaitPreemption()
+      : ScopedTaskRunnerWaitPreemption(
+            TaskRunnerWaitPreemptor::GetCurrentThreadPreemptor()) {}
+
+  explicit ScopedTaskRunnerWaitPreemption(TaskRunnerWaitPreemptor* preemptor)
+      : preemptor_(preemptor) {
+    if (preemptor_) {
+      preemptor_->BeginPreemption();
+    }
+  }
+
+  ~ScopedTaskRunnerWaitPreemption() {
+    if (preemptor_) {
+      preemptor_->EndPreemption();
+    }
+  }
+
+ private:
+  TaskRunnerWaitPreemptor* preemptor_ = nullptr;
+
+  FML_DISALLOW_COPY_AND_ASSIGN(ScopedTaskRunnerWaitPreemption);
 };
 
 }  // namespace fml

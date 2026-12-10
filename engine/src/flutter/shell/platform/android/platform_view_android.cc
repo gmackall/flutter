@@ -467,9 +467,20 @@ std::unique_ptr<Surface> PlatformViewAndroid::CreateRenderingSurface() {
 // |PlatformView|
 std::shared_ptr<ExternalViewEmbedder>
 PlatformViewAndroid::CreateExternalViewEmbedder() {
+  auto platform_task_runner = task_runners_.GetPlatformTaskRunner();
+  auto weak_platform_view = GetWeakPtr();
   return std::make_shared<AndroidExternalViewEmbedderWrapper>(
       android_meets_hcpp_criteria_, *android_context_, jni_facade_,
-      surface_factory_, task_runners_);
+      surface_factory_, task_runners_,
+      [platform_task_runner = std::move(platform_task_runner),
+       weak_platform_view = std::move(weak_platform_view)]() {
+        fml::TaskRunner::RunNowOrPostTask(
+            platform_task_runner, [weak_platform_view]() {
+              if (weak_platform_view) {
+                weak_platform_view->ScheduleFrame();
+              }
+            });
+      });
 }
 
 // |PlatformView|

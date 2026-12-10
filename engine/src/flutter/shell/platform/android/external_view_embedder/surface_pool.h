@@ -5,9 +5,13 @@
 #ifndef FLUTTER_SHELL_PLATFORM_ANDROID_EXTERNAL_VIEW_EMBEDDER_SURFACE_POOL_H_
 #define FLUTTER_SHELL_PLATFORM_ANDROID_EXTERNAL_VIEW_EMBEDDER_SURFACE_POOL_H_
 
+#include <cstdint>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "flutter/flow/surface.h"
+#include "flutter/fml/task_runner.h"
 #include "flutter/shell/platform/android/context/android_context.h"
 #include "flutter/shell/platform/android/surface/android_surface.h"
 
@@ -51,15 +55,26 @@ class SurfacePool {
 
   // Gets a layer from the pool if available, or allocates a new one. If
   // |TakeLayers| left stale Java overlay surfaces pending destruction, flushes
-  // them first via `jni_facade` (requiring the platform thread whenever
-  // |HasPendingDestroy| is true or a new/resized HC layer must be created).
+  // them first via `jni_facade`.
+  //
+  // When `platform_task_runner` is provided and a Java call is required (to
+  // flush pending destroys or allocate a new overlay surface), the Java work is
+  // executed via a cancelable preemptible wait on `platform_task_runner`. If
+  // preempted by the platform thread, sets `*was_preempted` to true (when
+  // non-null) and returns nullptr.
+  //
+  // Returns nullptr if overlay surface creation fails (for example, if the
+  // FlutterView was detached).
+  //
   // Finally, it marks the layer as used. That is, it increments
   // `available_layer_index_`.
   std::shared_ptr<OverlayLayer> GetLayer(
       GrDirectContext* gr_context,
       const AndroidContext& android_context,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
-      const std::shared_ptr<AndroidSurfaceFactory>& surface_factory);
+      const std::shared_ptr<AndroidSurfaceFactory>& surface_factory,
+      const fml::RefPtr<fml::TaskRunner>& platform_task_runner = nullptr,
+      bool* was_preempted = nullptr);
 
   // Gets the layers in the pool that aren't currently used.
   // This method doesn't mark the layers as unused.
@@ -69,9 +84,14 @@ class SurfacePool {
   void RecycleLayers();
 
   // Destroys all the layers in the pool and any taken layers still awaiting
-  // destruction on the platform thread. Must be called on the platform thread
-  // when |HasLayers| or |HasPendingDestroy| is true.
-  void DestroyLayers(const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
+  // destruction on the platform thread. When `platform_task_runner` is
+  // provided, the Java cleanup is dispatched using a preemptible wait with
+  // `kRunAsynchronously` so callers off the platform thread cannot deadlock
+  // with a platform->raster wait. When `platform_task_runner` is null, the
+  // caller must already be on the platform thread.
+  void DestroyLayers(
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+      const fml::RefPtr<fml::TaskRunner>& platform_task_runner = nullptr);
 
   // Destroys any Java overlay surfaces whose layers were removed by
   // |TakeLayers| if they have not already been destroyed. Must be called on the
@@ -103,6 +123,17 @@ class SurfacePool {
   void TrimLayers();
 
  private:
+  struct SharedState {
+    explicit SharedState(bool use_new_surface_methods)
+        : use_new_surface_methods(use_new_surface_methods) {}
+
+    std::mutex mutex;
+    uint64_t generation = 0;
+    bool pending_java_destroy = false;
+    bool has_live_java_overlay = false;
+    const bool use_new_surface_methods;
+  };
+
   // The index of the entry in the layers_ vector that determines the beginning
   // of the unused layers. For example, consider the following vector:
   //  _____
@@ -126,14 +157,12 @@ class SurfacePool {
   // The frame size to be used by future layers.
   DlISize requested_frame_size_;
 
-  // Used to guard public methods.
-  std::mutex mutex_;
-  bool use_new_surface_methods_ = false;
-  bool pending_java_destroy_ = false;
+  // Shared synchronization state captured by platform-thread tasks so they
+  // cannot dereference |this| after the pool is destroyed.
+  std::shared_ptr<SharedState> state_;
 
-  void DestroyLayersLocked(
-      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
-  void DestroyJavaLayersLocked(
+  static void DestroyJavaLayers(
+      const std::shared_ptr<SharedState>& state,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
 };
 
