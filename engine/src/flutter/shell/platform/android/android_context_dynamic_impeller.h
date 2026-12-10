@@ -80,6 +80,10 @@ class AndroidContextDynamicImpeller : public AndroidContext {
   ///        FlutterMain::Init is re-invoked with non-default CLI flags).
   static void DiscardPrewarmedImpellerContext();
 
+  // |AndroidContext|
+  void StartWarmingDefaultPipelines(
+      const fml::RefPtr<fml::TaskRunner>& raster_task_runner) override;
+
   /// @brief Retrieve the Impeller context, or nullptr if setup has not run.
   ///
   ///        Does not block. Callers on threads other than the raster thread

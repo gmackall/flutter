@@ -4,11 +4,13 @@
 
 #include "flutter/shell/platform/android/android_context_gl_impeller.h"
 
+#include "flutter/fml/trace_event.h"
 #include "flutter/impeller/renderer/backend/gles/context_gles.h"
 #include "flutter/impeller/renderer/backend/gles/proc_table_gles.h"
 #include "flutter/impeller/renderer/backend/gles/reactor_gles.h"
 #include "flutter/impeller/toolkit/egl/context.h"
 #include "flutter/impeller/toolkit/egl/surface.h"
+#include "flutter/shell/gpu/gpu_surface_gl_impeller.h"
 #include "impeller/entity/gles/entity_shaders_gles.h"
 #include "impeller/entity/gles/framebuffer_blend_shaders_gles.h"
 #if !SLIMPELLER
@@ -273,6 +275,34 @@ AndroidContextGLImpeller::CreateOnscreenSurface(EGLNativeWindowType window) {
 
 AndroidRenderingAPI AndroidContextGLImpeller::RenderingApi() const {
   return AndroidRenderingAPI::kImpellerOpenGLES;
+}
+
+void AndroidContextGLImpeller::StartWarmingDefaultPipelines(
+    const fml::RefPtr<fml::TaskRunner>& raster_task_runner) {
+  if (started_prewarming_aiks_.exchange(true)) {
+    return;
+  }
+  std::shared_ptr<impeller::Context> impeller_context = GetImpellerContext();
+  if (!impeller_context || !impeller_context->IsValid()) {
+    return;
+  }
+  fml::TaskRunner::RunNowOrPostTask(
+      raster_task_runner,
+      [state = prewarmed_aiks_state_,
+       impeller_context = std::move(impeller_context)]() {
+        TRACE_EVENT0("flutter", "AndroidContextGLImpeller::PrewarmAiksContext");
+        auto aiks = GPUSurfaceGLImpeller::CreateAiksContext(impeller_context);
+        if (aiks && aiks->IsValid()) {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          state->aiks_context = std::move(aiks);
+        }
+      });
+}
+
+std::shared_ptr<impeller::AiksContext>
+AndroidContextGLImpeller::TakePrewarmedAiksContext() {
+  std::lock_guard<std::mutex> lock(prewarmed_aiks_state_->mutex);
+  return std::move(prewarmed_aiks_state_->aiks_context);
 }
 
 }  // namespace flutter

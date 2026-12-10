@@ -5,9 +5,16 @@
 #include "impeller/renderer/backend/gles/pipeline_library_gles.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <sstream>
 #include <string>
+#include <vector>
 
+#include "flutter/fml/build_config.h"
+#include "flutter/fml/file.h"
+#include "flutter/fml/mapping.h"
+#include "flutter/fml/paths.h"
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/promise.h"
 #include "impeller/renderer/backend/gles/pipeline_gles.h"
@@ -15,7 +22,268 @@
 #include "impeller/renderer/pipeline_descriptor.h"
 #include "third_party/abseil-cpp/absl/strings/str_cat.h"
 
+#if defined(FML_OS_ANDROID)
+#include <sys/system_properties.h>
+#endif
+
 namespace impeller {
+
+namespace {
+
+constexpr uint32_t kProgramBinaryCacheMagic = 0x494D474Cu;  // "IMGL"
+constexpr uint32_t kProgramBinaryCacheVersion = 1u;
+constexpr const char* kProgramBinaryCacheFileName = "flutter.impeller.glcache";
+constexpr size_t kMaxCachedProgramBinaryBytes = 2u * 1024u * 1024u;
+constexpr size_t kMaxTotalCacheBytes = 16u * 1024u * 1024u;
+
+struct BinaryCacheKey {
+  uint64_t h1 = 0;
+  uint64_t h2 = 0;
+
+  bool operator==(const BinaryCacheKey& other) const {
+    return h1 == other.h1 && h2 == other.h2;
+  }
+
+  struct Hash {
+    size_t operator()(const BinaryCacheKey& k) const {
+      return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL));
+    }
+  };
+};
+
+void Fnv1aUpdate(uint64_t& h1, uint64_t& h2, const void* data, size_t len) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    h1 ^= bytes[i];
+    h1 *= 1099511628211ULL;
+    h2 ^= static_cast<uint64_t>(bytes[i]) + 0x9E3779B97F4A7C15ULL + (h2 << 6) +
+          (h2 >> 2);
+  }
+}
+
+void Fnv1aUpdateString(uint64_t& h1, uint64_t& h2, std::string_view str) {
+  uint64_t len = str.size();
+  Fnv1aUpdate(h1, h2, &len, sizeof(len));
+  if (!str.empty()) {
+    Fnv1aUpdate(h1, h2, str.data(), str.size());
+  }
+}
+
+uint64_t ComputeDriverFingerprint(const ProcTableGLES& gl) {
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0x6A09E667F3BCC908ULL;
+  if (const DescriptionGLES* desc = gl.GetDescription()) {
+    Fnv1aUpdateString(h1, h2, desc->GetRenderer());
+    Fnv1aUpdateString(h1, h2, desc->GetGlVersionString());
+    Fnv1aUpdateString(h1, h2, desc->GetString());
+  }
+#if defined(FML_OS_ANDROID)
+  char prop[PROP_VALUE_MAX] = {};
+  if (__system_property_get("ro.build.fingerprint", prop) > 0) {
+    Fnv1aUpdateString(h1, h2, prop);
+  }
+  if (__system_property_get("ro.vendor.build.fingerprint", prop) > 0) {
+    Fnv1aUpdateString(h1, h2, prop);
+  }
+#endif
+  return h1 ^ h2;
+}
+
+BinaryCacheKey ComputeProgramBinaryKey(
+    const PipelineDescriptor& desc,
+    const std::shared_ptr<const ShaderFunction>& vert_function,
+    const std::shared_ptr<const ShaderFunction>& frag_function) {
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 0xBB67AE8584CAA73BULL;
+
+  const auto& vert_mapping =
+      ShaderFunctionGLES::Cast(*vert_function).GetSourceMapping();
+  const auto& frag_mapping =
+      ShaderFunctionGLES::Cast(*frag_function).GetSourceMapping();
+  if (vert_mapping) {
+    uint64_t sz = vert_mapping->GetSize();
+    Fnv1aUpdate(h1, h2, &sz, sizeof(sz));
+    Fnv1aUpdate(h1, h2, vert_mapping->GetMapping(), vert_mapping->GetSize());
+  }
+  if (frag_mapping) {
+    uint64_t sz = frag_mapping->GetSize();
+    Fnv1aUpdate(h1, h2, &sz, sizeof(sz));
+    Fnv1aUpdate(h1, h2, frag_mapping->GetMapping(), frag_mapping->GetSize());
+  }
+  const auto& specs = desc.GetSpecializationConstants();
+  uint64_t spec_count = specs.size();
+  Fnv1aUpdate(h1, h2, &spec_count, sizeof(spec_count));
+  for (Scalar c : specs) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &c, sizeof(bits));
+    Fnv1aUpdate(h1, h2, &bits, sizeof(bits));
+  }
+  if (const auto& vdesc = desc.GetVertexDescriptor()) {
+    const auto& inputs = vdesc->GetStageInputs();
+    uint64_t input_count = inputs.size();
+    Fnv1aUpdate(h1, h2, &input_count, sizeof(input_count));
+    for (const ShaderStageIOSlot& slot : inputs) {
+      uint32_t loc = static_cast<uint32_t>(slot.location);
+      Fnv1aUpdate(h1, h2, &loc, sizeof(loc));
+      Fnv1aUpdateString(h1, h2, slot.name ? slot.name : "");
+    }
+  }
+  return BinaryCacheKey{h1, h2};
+}
+
+}  // namespace
+
+class PipelineLibraryGLES::ProgramBinaryCache {
+ public:
+  struct Entry {
+    GLenum format = 0;
+    std::vector<uint8_t> bytes;
+  };
+
+  explicit ProgramBinaryCache(uint64_t driver_fingerprint)
+      : driver_fingerprint_(driver_fingerprint) {
+    LoadFromDisk();
+  }
+
+  ~ProgramBinaryCache() { PersistToDisk(); }
+
+  std::optional<Entry> Find(const BinaryCacheKey& key) {
+    Lock lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  void Erase(const BinaryCacheKey& key) {
+    Lock lock(mutex_);
+    if (entries_.erase(key) > 0) {
+      dirty_ = true;
+    }
+  }
+
+  void Insert(const BinaryCacheKey& key,
+              GLenum format,
+              std::vector<uint8_t> bytes) {
+    if (bytes.empty() || bytes.size() > kMaxCachedProgramBinaryBytes) {
+      return;
+    }
+    Lock lock(mutex_);
+    if (total_bytes_ + bytes.size() > kMaxTotalCacheBytes) {
+      return;
+    }
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+      total_bytes_ -= it->second.bytes.size();
+    }
+    total_bytes_ += bytes.size();
+    entries_[key] = Entry{format, std::move(bytes)};
+    dirty_ = true;
+  }
+
+  void PersistToDisk() {
+    std::vector<uint8_t> serialized;
+    {
+      Lock lock(mutex_);
+      if (!dirty_ || entries_.empty()) {
+        return;
+      }
+      auto cache_dir = fml::paths::GetCachesDirectory();
+      if (!cache_dir.is_valid()) {
+        return;
+      }
+      size_t estimated = 16u + entries_.size() * 24u + total_bytes_;
+      serialized.reserve(estimated);
+      auto append = [&serialized](const void* src, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        serialized.insert(serialized.end(), p, p + n);
+      };
+      append(&kProgramBinaryCacheMagic, sizeof(kProgramBinaryCacheMagic));
+      append(&kProgramBinaryCacheVersion, sizeof(kProgramBinaryCacheVersion));
+      append(&driver_fingerprint_, sizeof(driver_fingerprint_));
+      for (const auto& [key, entry] : entries_) {
+        uint32_t fmt = static_cast<uint32_t>(entry.format);
+        uint32_t len = static_cast<uint32_t>(entry.bytes.size());
+        append(&key.h1, sizeof(key.h1));
+        append(&key.h2, sizeof(key.h2));
+        append(&fmt, sizeof(fmt));
+        append(&len, sizeof(len));
+        append(entry.bytes.data(), entry.bytes.size());
+      }
+      dirty_ = false;
+    }
+    TRACE_EVENT0("impeller", "ProgramBinaryCache::PersistToDisk");
+    auto cache_dir = fml::paths::GetCachesDirectory();
+    if (!cache_dir.is_valid()) {
+      return;
+    }
+    fml::DataMapping mapping(std::move(serialized));
+    fml::WriteAtomically(cache_dir, kProgramBinaryCacheFileName, mapping);
+  }
+
+ private:
+  void LoadFromDisk() {
+    TRACE_EVENT0("impeller", "ProgramBinaryCache::LoadFromDisk");
+    auto cache_dir = fml::paths::GetCachesDirectory();
+    if (!cache_dir.is_valid()) {
+      return;
+    }
+    auto mapping = fml::FileMapping::CreateReadOnly(
+        cache_dir, kProgramBinaryCacheFileName);
+    if (!mapping || !mapping->IsValid()) {
+      return;
+    }
+    const uint8_t* ptr = mapping->GetMapping();
+    const uint8_t* end = ptr + mapping->GetSize();
+    if (static_cast<size_t>(end - ptr) < 16u) {
+      return;
+    }
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint64_t fp = 0;
+    std::memcpy(&magic, ptr, sizeof(magic));
+    ptr += sizeof(magic);
+    std::memcpy(&version, ptr, sizeof(version));
+    ptr += sizeof(version);
+    std::memcpy(&fp, ptr, sizeof(fp));
+    ptr += sizeof(fp);
+    if (magic != kProgramBinaryCacheMagic ||
+        version != kProgramBinaryCacheVersion || fp != driver_fingerprint_) {
+      return;
+    }
+    Lock lock(mutex_);
+    while (static_cast<size_t>(end - ptr) >= 24u) {
+      BinaryCacheKey key;
+      uint32_t fmt = 0;
+      uint32_t len = 0;
+      std::memcpy(&key.h1, ptr, sizeof(key.h1));
+      ptr += sizeof(key.h1);
+      std::memcpy(&key.h2, ptr, sizeof(key.h2));
+      ptr += sizeof(key.h2);
+      std::memcpy(&fmt, ptr, sizeof(fmt));
+      ptr += sizeof(fmt);
+      std::memcpy(&len, ptr, sizeof(len));
+      ptr += sizeof(len);
+      if (len == 0 || len > kMaxCachedProgramBinaryBytes ||
+          static_cast<size_t>(end - ptr) < len ||
+          total_bytes_ + len > kMaxTotalCacheBytes) {
+        break;
+      }
+      std::vector<uint8_t> bytes(ptr, ptr + len);
+      ptr += len;
+      total_bytes_ += bytes.size();
+      entries_[key] = Entry{static_cast<GLenum>(fmt), std::move(bytes)};
+    }
+  }
+
+  const uint64_t driver_fingerprint_;
+  Mutex mutex_;
+  std::unordered_map<BinaryCacheKey, Entry, BinaryCacheKey::Hash> entries_
+      IPLR_GUARDED_BY(mutex_);
+  size_t total_bytes_ IPLR_GUARDED_BY(mutex_) = 0;
+  bool dirty_ IPLR_GUARDED_BY(mutex_) = false;
+};
 
 static size_t GetMaxActiveCompileJobsForReactor(
     const std::shared_ptr<ReactorGLES>& reactor) {
@@ -30,8 +298,25 @@ PipelineLibraryGLES::PipelineLibraryGLES(
     std::shared_ptr<ReactorGLES> reactor,
     std::shared_ptr<fml::BasicTaskRunner> io_task_runner)
     : reactor_(std::move(reactor)) {
+  if (reactor_) {
+    const ProcTableGLES& gl = reactor_->GetProcTable();
+    if (gl.GetProgramBinary.IsAvailable() && gl.ProgramBinary.IsAvailable() &&
+        gl.ProgramParameteri.IsAvailable()) {
+      GLint num_formats = 0;
+      gl.GetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &num_formats);
+      if (num_formats > 0) {
+        binary_cache_ =
+            std::make_shared<ProgramBinaryCache>(ComputeDriverFingerprint(gl));
+      }
+    }
+  }
+  std::function<void()> on_idle;
+  if (binary_cache_) {
+    on_idle = [cache = binary_cache_]() { cache->PersistToDisk(); };
+  }
   compile_queue_ = PipelineCompileQueueGLES::Create(
-      std::move(io_task_runner), GetMaxActiveCompileJobsForReactor(reactor_));
+      std::move(io_task_runner), GetMaxActiveCompileJobsForReactor(reactor_),
+      std::move(on_idle));
 }
 
 size_t PipelineLibraryGLES::GetMaxActiveCompileJobs(
@@ -103,12 +388,14 @@ PipelineLibraryGLES::PendingProgram::PendingProgram(
     const PipelineDescriptor& desc,
     std::shared_ptr<const ShaderFunction> vert_function,
     std::shared_ptr<const ShaderFunction> frag_function,
-    bool threadsafe)
+    bool threadsafe,
+    std::shared_ptr<ProgramBinaryCache> binary_cache)
     : reactor_(std::move(reactor)),
       desc_(desc),
       vert_function_(std::move(vert_function)),
       frag_function_(std::move(frag_function)),
-      threadsafe_(threadsafe) {}
+      threadsafe_(threadsafe),
+      binary_cache_(std::move(binary_cache)) {}
 
 PipelineLibraryGLES::PendingProgram::~PendingProgram() {
   ReleaseShaders();
@@ -129,12 +416,36 @@ absl::Status PipelineLibraryGLES::PendingProgram::Compile() {
   }
   program_ = *program;
 
+  const ProcTableGLES& gl = reactor_->GetProcTable();
+  if (binary_cache_) {
+    BinaryCacheKey key =
+        ComputeProgramBinaryKey(desc_, vert_function_, frag_function_);
+    binary_key_h1_ = key.h1;
+    binary_key_h2_ = key.h2;
+    if (auto cached = binary_cache_->Find(key)) {
+      TRACE_EVENT0("impeller", "PendingProgram::LoadBinary");
+      gl.ProgramBinary.function(program_, cached->format, cached->bytes.data(),
+                                static_cast<GLsizei>(cached->bytes.size()));
+      GLint link_status = GL_FALSE;
+      gl.GetProgramiv(program_, GL_LINK_STATUS, &link_status);
+      if (link_status == GL_TRUE) {
+        binary_loaded_ = true;
+        link_pending_ = false;
+        return absl::OkStatus();
+      }
+      // Driver rejected the cached binary; drain any GL error and recompile.
+      while (gl.ProgramBinary.error_fn &&
+             gl.ProgramBinary.error_fn() != GL_NO_ERROR) {
+      }
+      binary_cache_->Erase(key);
+    }
+  }
+
   if (absl::Status status = CompileShaders(); !status.ok()) {
     ReleaseShaders();
     return status;
   }
 
-  const ProcTableGLES& gl = reactor_->GetProcTable();
   gl.AttachShader(program_, vert_shader_);
   gl.AttachShader(program_, frag_shader_);
   shaders_attached_ = true;
@@ -147,6 +458,11 @@ absl::Status PipelineLibraryGLES::PendingProgram::Compile() {
     );
   }
 
+  if (binary_cache_) {
+    gl.ProgramParameteri.function(program_, GL_PROGRAM_BINARY_RETRIEVABLE_HINT,
+                                  GL_TRUE);
+  }
+
   gl.LinkProgram(program_);
   link_pending_ = true;
   return absl::OkStatus();
@@ -155,6 +471,10 @@ absl::Status PipelineLibraryGLES::PendingProgram::Compile() {
 absl::StatusOr<std::shared_ptr<UniqueHandleGLES>>
 PipelineLibraryGLES::PendingProgram::Wait() {
   TRACE_EVENT0("impeller", "PendingProgram::Wait");
+  if (binary_loaded_) {
+    binary_loaded_ = false;
+    return handle_;
+  }
   if (!link_pending_) {
     return absl::FailedPreconditionError(
         "Compile must succeed before calling Wait.");
@@ -164,6 +484,28 @@ PipelineLibraryGLES::PendingProgram::Wait() {
   ReleaseShaders();
   if (!status.ok()) {
     return status;
+  }
+  if (binary_cache_) {
+    const ProcTableGLES& gl = reactor_->GetProcTable();
+    GLint binary_length = 0;
+    gl.GetProgramiv(program_, GL_PROGRAM_BINARY_LENGTH, &binary_length);
+    if (binary_length > 0 &&
+        static_cast<size_t>(binary_length) <= kMaxCachedProgramBinaryBytes) {
+      std::vector<uint8_t> bytes(static_cast<size_t>(binary_length));
+      GLsizei actual_length = 0;
+      GLenum binary_format = 0;
+      gl.GetProgramBinary.function(program_, binary_length, &actual_length,
+                                   &binary_format, bytes.data());
+      if (actual_length > 0 && actual_length <= binary_length) {
+        bytes.resize(static_cast<size_t>(actual_length));
+        binary_cache_->Insert(BinaryCacheKey{binary_key_h1_, binary_key_h2_},
+                              binary_format, std::move(bytes));
+      } else {
+        while (gl.GetProgramBinary.error_fn &&
+               gl.GetProgramBinary.error_fn() != GL_NO_ERROR) {
+        }
+      }
+    }
   }
   return handle_;
 }
@@ -307,7 +649,7 @@ void PipelineLibraryGLES::StartPipelineCreation(PipelineCreation& creation) {
   std::unique_ptr<PendingProgram> pending_program =
       std::make_unique<PendingProgram>(
           reactor, creation.descriptor, creation.vert_function,
-          creation.frag_function, creation.threadsafe);
+          creation.frag_function, creation.threadsafe, library.binary_cache_);
   if (absl::Status status = pending_program->Compile(); !status.ok()) {
     VALIDATION_LOG << "Could not link pipeline program: " << status.message();
     creation.promise->set_value(nullptr);

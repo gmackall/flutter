@@ -17,9 +17,14 @@ namespace flutter {
 
 class GPUSurfaceGLImpeller final : public Surface {
  public:
-  explicit GPUSurfaceGLImpeller(GPUSurfaceGLDelegate* delegate,
-                                std::shared_ptr<impeller::Context> context,
-                                bool render_to_surface);
+  explicit GPUSurfaceGLImpeller(
+      GPUSurfaceGLDelegate* delegate,
+      std::shared_ptr<impeller::Context> context,
+      bool render_to_surface,
+      std::shared_ptr<impeller::AiksContext> aiks_context = nullptr);
+
+  static std::shared_ptr<impeller::AiksContext> CreateAiksContext(
+      std::shared_ptr<impeller::Context> context);
 
   // |Surface|
   ~GPUSurfaceGLImpeller() override;

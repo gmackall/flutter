@@ -177,6 +177,7 @@ class PlatformViewAndroid final : public PlatformView {
   bool surface_prewarm_requested_ = false;
   const std::shared_ptr<DetachedRenderingState> detached_rendering_ =
       std::make_shared<DetachedRenderingState>();
+  mutable std::atomic<bool> impeller_resource_context_initialized_{false};
 
   // |PlatformView|
   void UpdateSemantics(

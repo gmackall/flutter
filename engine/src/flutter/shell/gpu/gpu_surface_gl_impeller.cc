@@ -12,10 +12,21 @@
 
 namespace flutter {
 
+std::shared_ptr<impeller::AiksContext> GPUSurfaceGLImpeller::CreateAiksContext(
+    std::shared_ptr<impeller::Context> context) {
+  if (!context || !context->IsValid()) {
+    return nullptr;
+  }
+  auto aiks_context = std::make_shared<impeller::AiksContext>(
+      std::move(context), impeller::TypographerContextSkia::Make());
+  return aiks_context->IsValid() ? aiks_context : nullptr;
+}
+
 GPUSurfaceGLImpeller::GPUSurfaceGLImpeller(
     GPUSurfaceGLDelegate* delegate,
     std::shared_ptr<impeller::Context> context,
-    bool render_to_surface)
+    bool render_to_surface,
+    std::shared_ptr<impeller::AiksContext> prewarmed_aiks_context)
     : weak_factory_(this) {
   if (delegate == nullptr) {
     return;
@@ -25,10 +36,11 @@ GPUSurfaceGLImpeller::GPUSurfaceGLImpeller(
     return;
   }
 
-  auto aiks_context = std::make_shared<impeller::AiksContext>(
-      context, impeller::TypographerContextSkia::Make());
+  auto aiks_context = prewarmed_aiks_context
+                          ? std::move(prewarmed_aiks_context)
+                          : CreateAiksContext(context);
 
-  if (!aiks_context->IsValid()) {
+  if (!aiks_context || !aiks_context->IsValid()) {
     return;
   }
 

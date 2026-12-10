@@ -26,6 +26,20 @@ bool Surface::IsValid() const {
   return surface_ != EGL_NO_SURFACE;
 }
 
+std::pair<int32_t, int32_t> Surface::GetSize() const {
+  if (display_ == EGL_NO_DISPLAY || surface_ == EGL_NO_SURFACE) {
+    return {0, 0};
+  }
+  EGLint width = 0;
+  EGLint height = 0;
+  if (::eglQuerySurface(display_, surface_, EGL_WIDTH, &width) != EGL_TRUE ||
+      ::eglQuerySurface(display_, surface_, EGL_HEIGHT, &height) != EGL_TRUE) {
+    IMPELLER_LOG_EGL_ERROR;
+    return {0, 0};
+  }
+  return {static_cast<int32_t>(width), static_cast<int32_t>(height)};
+}
+
 bool Surface::Present() const {
   const auto result = ::eglSwapBuffers(display_, surface_) == EGL_TRUE;
   if (!result) {

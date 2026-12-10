@@ -5,6 +5,7 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_PIPELINE_LIBRARY_GLES_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_PIPELINE_LIBRARY_GLES_H_
 
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -114,10 +115,13 @@ class PipelineLibraryGLES final
                                         ProgramKey::Hash,
                                         ProgramKey::Equal>;
 
+  class ProgramBinaryCache;
+
   std::shared_ptr<ReactorGLES> reactor_;
   PipelineMap pipelines_;
   Mutex programs_mutex_;
   ProgramMap programs_ IPLR_GUARDED_BY(programs_mutex_);
+  std::shared_ptr<ProgramBinaryCache> binary_cache_;
   std::shared_ptr<PipelineCompileQueueGLES> compile_queue_;
 
   explicit PipelineLibraryGLES(
@@ -161,7 +165,8 @@ class PipelineLibraryGLES final
                    const PipelineDescriptor& desc,
                    std::shared_ptr<const ShaderFunction> vert_function,
                    std::shared_ptr<const ShaderFunction> frag_function,
-                   bool threadsafe);
+                   bool threadsafe,
+                   std::shared_ptr<ProgramBinaryCache> binary_cache = nullptr);
 
     ~PendingProgram();
 
@@ -200,12 +205,16 @@ class PipelineLibraryGLES final
     std::shared_ptr<const ShaderFunction> vert_function_;
     std::shared_ptr<const ShaderFunction> frag_function_;
     bool threadsafe_ = false;
+    std::shared_ptr<ProgramBinaryCache> binary_cache_;
     std::shared_ptr<UniqueHandleGLES> handle_;
     GLuint program_ = 0;
     GLuint vert_shader_ = 0;
     GLuint frag_shader_ = 0;
     bool shaders_attached_ = false;
     bool link_pending_ = false;
+    bool binary_loaded_ = false;
+    uint64_t binary_key_h1_ = 0;
+    uint64_t binary_key_h2_ = 0;
   };
 
   //----------------------------------------------------------------------------
