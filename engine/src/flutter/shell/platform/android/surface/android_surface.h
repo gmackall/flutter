@@ -14,6 +14,7 @@
 #include "flutter/shell/platform/android/surface/android_native_window.h"
 
 namespace impeller {
+class AiksContext;
 class Context;
 }  // namespace impeller
 
@@ -45,6 +46,8 @@ class AndroidSurface {
   virtual std::unique_ptr<Surface> CreateSnapshotSurface();
 
   virtual std::shared_ptr<impeller::Context> GetImpellerContext();
+
+  virtual std::shared_ptr<impeller::AiksContext> GetAiksContext() const;
 
   virtual void SetupImpellerSurface();
 

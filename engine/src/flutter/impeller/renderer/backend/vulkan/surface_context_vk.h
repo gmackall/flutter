@@ -107,6 +107,9 @@ class SurfaceContextVK : public Context,
   void InitializeCommonlyUsedShadersIfNeeded() const override;
 
   // |Context|
+  void InitializeCommonlyUsedShadersAsync() const override;
+
+  // |Context|
   void DisposeThreadLocalCachedResources() override;
 
   // |Context|

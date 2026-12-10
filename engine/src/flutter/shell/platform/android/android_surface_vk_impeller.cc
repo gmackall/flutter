@@ -12,6 +12,7 @@
 #include "flutter/fml/memory/ref_ptr.h"
 #include "flutter/impeller/renderer/backend/vulkan/context_vk.h"
 #include "flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h"
+#include "flutter/impeller/typographer/backends/skia/typographer_context_skia.h"
 #include "flutter/shell/gpu/gpu_surface_vulkan_impeller.h"
 #include "flutter/vulkan/vulkan_native_surface_android.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h"
@@ -34,7 +35,22 @@ bool AndroidSurfaceVKImpeller::IsValid() const {
   return is_valid_;
 }
 
+void AndroidSurfaceVKImpeller::SetupImpellerSurface() {
+  if (!is_valid_ || !surface_context_vk_ || aiks_context_) {
+    return;
+  }
+  auto aiks_context = std::make_shared<impeller::AiksContext>(
+      surface_context_vk_, impeller::TypographerContextSkia::Make());
+  if (aiks_context->IsValid()) {
+    aiks_context_ = std::move(aiks_context);
+  }
+}
+
 void AndroidSurfaceVKImpeller::TeardownOnScreenContext() {
+  if (aiks_context_) {
+    aiks_context_->ClearRenderTargetCache();
+    aiks_context_->GetContentContext().ResetTransientsBuffers();
+  }
   surface_context_vk_->TeardownSwapchain();
 }
 
@@ -48,8 +64,14 @@ std::unique_ptr<Surface> AndroidSurfaceVKImpeller::CreateGPUSurface(
     return nullptr;
   }
 
+  if (!aiks_context_) {
+    SetupImpellerSurface();
+  }
+
   std::unique_ptr<GPUSurfaceVulkanImpeller> gpu_surface =
-      std::make_unique<GPUSurfaceVulkanImpeller>(nullptr, surface_context_vk_);
+      std::make_unique<GPUSurfaceVulkanImpeller>(
+          nullptr, surface_context_vk_, /*render_to_surface=*/true,
+          aiks_context_);
 
   if (!gpu_surface->IsValid()) {
     return nullptr;
@@ -112,6 +134,11 @@ bool AndroidSurfaceVKImpeller::SetNativeWindow(
 std::shared_ptr<impeller::Context>
 AndroidSurfaceVKImpeller::GetImpellerContext() {
   return surface_context_vk_;
+}
+
+std::shared_ptr<impeller::AiksContext>
+AndroidSurfaceVKImpeller::GetAiksContext() const {
+  return aiks_context_;
 }
 
 }  // namespace flutter

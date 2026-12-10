@@ -212,3 +212,28 @@ TEST(MessageLoop, CanCreateConcurrentMessageLoop) {
   latch.Wait();
   ASSERT_GE(thread_ids.size(), 1u);
 }
+
+TEST(MessageLoop, ConcurrentMessageLoopRunsWorkerInitBeforeTasks) {
+  std::atomic<size_t> init_count{0};
+  thread_local bool worker_initialized = false;
+  auto loop = fml::ConcurrentMessageLoop::Create(2u, [&]() {
+    worker_initialized = true;
+    init_count.fetch_add(1u);
+  });
+  auto task_runner = loop->GetTaskRunner();
+  const size_t kTasks = 8u;
+  fml::CountDownLatch latch(kTasks);
+  std::atomic<size_t> tasks_saw_init{0};
+  for (size_t i = 0; i < kTasks; ++i) {
+    task_runner->PostTask([&]() {
+      if (worker_initialized) {
+        tasks_saw_init.fetch_add(1u);
+      }
+      latch.CountDown();
+    });
+  }
+  latch.Wait();
+  loop->Terminate();
+  ASSERT_EQ(tasks_saw_init.load(), kTasks);
+  ASSERT_EQ(init_count.load(), 2u);
+}

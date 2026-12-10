@@ -63,7 +63,9 @@ class PipelineLibraryVK final
   /// Whether a pipeline has been created since the last persist was posted.
   /// Set on the thread that creates the pipeline, and cleared when a persist
   /// is posted.
-  std::atomic_bool cache_dirty_ = false;
+  std::shared_ptr<std::atomic_bool> cache_dirty_ =
+      std::make_shared<std::atomic_bool>(false);
+  std::atomic_bool async_low_priority_ = false;
   std::shared_ptr<PipelineCompileQueueVulkan> compile_queue_;
 
   PipelineLibraryVK(
@@ -95,6 +97,18 @@ class PipelineLibraryVK final
 
   // |PipelineLibrary|
   void PerformEagerly(const PipelineDescriptor& descriptor) override;
+
+  // |PipelineLibrary|
+  void PersistCacheToDisk() override;
+
+  // |PipelineLibrary|
+  std::vector<uint8_t> LoadStartupManifest() const override;
+
+  // |PipelineLibrary|
+  void PersistStartupManifest(std::vector<uint8_t> data) override;
+
+  // |PipelineLibrary|
+  void SetAsyncCompileLowPriority(bool low_priority) override;
 
   std::unique_ptr<ComputePipelineVK> CreateComputePipeline(
       const ComputePipelineDescriptor& desc,

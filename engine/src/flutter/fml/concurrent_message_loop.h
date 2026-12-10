@@ -22,7 +22,8 @@ class ConcurrentMessageLoop
     : public std::enable_shared_from_this<ConcurrentMessageLoop> {
  public:
   static std::shared_ptr<ConcurrentMessageLoop> Create(
-      size_t worker_count = std::thread::hardware_concurrency());
+      size_t worker_count = std::thread::hardware_concurrency(),
+      fml::closure worker_init = nullptr);
 
   virtual ~ConcurrentMessageLoop();
 
@@ -37,7 +38,8 @@ class ConcurrentMessageLoop
   bool RunsTasksOnCurrentThread();
 
  protected:
-  explicit ConcurrentMessageLoop(size_t worker_count);
+  explicit ConcurrentMessageLoop(size_t worker_count,
+                                 fml::closure worker_init = nullptr);
   virtual void ExecuteTask(const fml::closure& task);
 
  private:

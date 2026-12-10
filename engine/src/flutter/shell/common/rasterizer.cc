@@ -719,6 +719,7 @@ std::unique_ptr<FrameItem> Rasterizer::DrawToSurfacesUnsafe(
 
   // Second traverse: draw all layer trees.
   std::vector<std::unique_ptr<LayerTreeTask>> resubmitted_tasks;
+  bool any_succeeded = false;
   for (std::unique_ptr<LayerTreeTask>& task : tasks) {
     int64_t view_id = task->view_id;
     std::unique_ptr<LayerTree> layer_tree = std::move(task->layer_tree);
@@ -731,6 +732,7 @@ std::unique_ptr<FrameItem> Rasterizer::DrawToSurfacesUnsafe(
     auto& view_record = EnsureViewRecord(task->view_id);
     view_record.last_draw_status = status;
     if (status == DrawSurfaceStatus::kSuccess) {
+      any_succeeded = true;
       view_record.last_successful_task = std::make_unique<LayerTreeTask>(
           view_id, std::move(layer_tree), device_pixel_ratio);
     } else if (status == DrawSurfaceStatus::kRetry) {
@@ -742,6 +744,15 @@ std::unique_ptr<FrameItem> Rasterizer::DrawToSurfacesUnsafe(
   // See https://github.com/flutter/flutter/issues/135530, item 4.
   frame_timings_recorder.RecordRasterEnd(
       NOT_SLIMPELLER(&compositor_context_->raster_cache()));
+
+  if (!first_frame_presented_ && any_succeeded) {
+    first_frame_presented_ = true;
+#if IMPELLER_SUPPORTS_RENDERING
+    if (auto aiks_context = surface_->GetAiksContext()) {
+      aiks_context->GetContentContext().OnFirstFramePresented();
+    }
+#endif
+  }
 
   FireNextFrameCallbackIfPresent();
 

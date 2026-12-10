@@ -46,12 +46,24 @@ class AndroidSurfaceVKImpeller : public AndroidSurface {
   std::shared_ptr<impeller::Context> GetImpellerContext() override;
 
   // |AndroidSurface|
+  std::shared_ptr<impeller::AiksContext> GetAiksContext() const override;
+
+  // |AndroidSurface|
+  void SetupImpellerSurface() override;
+
+  const std::shared_ptr<impeller::SurfaceContextVK>& GetSurfaceContextVK()
+      const {
+    return surface_context_vk_;
+  }
+
+  // |AndroidSurface|
   bool SetNativeWindow(
       fml::RefPtr<AndroidNativeWindow> window,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
 
  private:
   std::shared_ptr<impeller::SurfaceContextVK> surface_context_vk_;
+  std::shared_ptr<impeller::AiksContext> aiks_context_;
   fml::RefPtr<AndroidNativeWindow> native_window_;
   bool is_valid_ = false;
 

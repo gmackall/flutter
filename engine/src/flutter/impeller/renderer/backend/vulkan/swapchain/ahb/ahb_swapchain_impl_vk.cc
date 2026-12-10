@@ -105,6 +105,9 @@ AHBSwapchainImplVK::AHBSwapchainImplVK(
 
   auto control = surface_control_.lock();
   is_valid_ = control && control->IsValid();
+  if (is_valid_) {
+    pool_->PrewarmAsync();
+  }
 }
 
 AHBSwapchainImplVK::~AHBSwapchainImplVK() {

@@ -4,7 +4,11 @@
 
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_texture_pool_vk.h"
 
+#include "flutter/fml/closure.h"
+#include "flutter/fml/concurrent_message_loop.h"
+#include "flutter/fml/make_copyable.h"
 #include "flutter/fml/trace_event.h"
+#include "impeller/renderer/backend/vulkan/context_vk.h"
 
 namespace impeller {
 
@@ -21,6 +25,7 @@ AHBTexturePoolVK::AHBTexturePoolVK(std::weak_ptr<Context> context,
 AHBTexturePoolVK::~AHBTexturePoolVK() = default;
 
 AHBTexturePoolVK::PoolEntry AHBTexturePoolVK::Pop() {
+  std::shared_ptr<PrewarmSlot> prewarm_slot;
   {
     Lock lock(pool_mutex_);
     if (!pool_.empty()) {
@@ -30,8 +35,46 @@ AHBTexturePoolVK::PoolEntry AHBTexturePoolVK::Pop() {
       pool_.pop_front();
       return entry;
     }
+    prewarm_slot = std::move(in_flight_prewarm_);
+  }
+  if (prewarm_slot) {
+    prewarm_slot->ready.Wait();
+    if (prewarm_slot->texture) {
+      return PoolEntry{std::move(prewarm_slot->texture)};
+    }
   }
   return PoolEntry{CreateTexture()};
+}
+
+void AHBTexturePoolVK::PrewarmAsync() {
+  if (!is_valid_) {
+    return;
+  }
+  auto context = context_.lock();
+  if (!context) {
+    return;
+  }
+  auto worker = ContextVK::Cast(*context).GetConcurrentWorkerTaskRunner();
+  if (!worker) {
+    return;
+  }
+  auto slot = std::make_shared<PrewarmSlot>();
+  {
+    Lock lock(pool_mutex_);
+    if (!pool_.empty() || in_flight_prewarm_) {
+      return;
+    }
+    in_flight_prewarm_ = slot;
+  }
+  worker->PostTask(fml::MakeCopyable(
+      [weak_self = weak_from_this(), slot,
+       signal = fml::ScopedCleanupClosure([slot]() {
+         slot->ready.Signal();
+       })]() mutable {
+        if (auto self = weak_self.lock()) {
+          slot->texture = self->CreateTexture();
+        }
+      }));
 }
 
 void AHBTexturePoolVK::Push(std::shared_ptr<AHBTextureSourceVK> texture,
