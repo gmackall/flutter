@@ -13,6 +13,8 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
@@ -130,6 +132,13 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
         }
       }
     }
+    long majflt_before_dlopen = 0;
+#if defined(OS_ANDROID) || defined(__ANDROID__)
+    struct rusage ru_before{};
+    if (getrusage(RUSAGE_THREAD, &ru_before) == 0) {
+      majflt_before_dlopen = ru_before.ru_majflt;
+    }
+#endif
     if (!native_library) {
       native_library = OpenNativeLibraryCached(path, library_cache);
       if (!native_library) {
@@ -172,7 +181,15 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
 #if defined(OS_ANDROID) || defined(__ANDROID__)
       static std::once_flag app_prefetch_once;
       const void* sym_ptr = symbol_mapping->GetMapping();
-      std::call_once(app_prefetch_once, [sym_ptr]() {
+      std::call_once(app_prefetch_once, [sym_ptr, majflt_before_dlopen]() {
+        // Fallback for split APKs / custom packaging where JNI_OnLoad's
+        // flutter-io-ra did not already warm libapp.so: only spawn if dlopen of
+        // libapp.so actually incurred major disk faults on this thread.
+        struct rusage ru_after{};
+        if (getrusage(RUSAGE_THREAD, &ru_after) != 0 ||
+            (ru_after.ru_majflt - majflt_before_dlopen) < 2) {
+          return;
+        }
         Dl_info dli{};
         if (!dladdr(sym_ptr, &dli) || !dli.dli_fbase) {
           return;
@@ -192,7 +209,7 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
         };
         std::array<Range, 4> ranges{};
         size_t count = 0;
-        constexpr size_t kMaxSegmentPrefetch = 6 * 1024 * 1024;
+        constexpr size_t kMaxSegmentPrefetch = 16 * 1024 * 1024;
         for (uint16_t i = 0; i < ehdr->e_phnum && count < ranges.size(); ++i) {
           if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_W) == 0) {
             uintptr_t raw = base + phdrs[i].p_vaddr;
@@ -203,26 +220,17 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
           }
         }
         if (count > 0) {
-          // 1us cold-cache probe: skip thread spawn and madvise on warm launches
-          // when libapp.so is already resident in the OS page cache.
-          bool any_cold = false;
-          for (size_t i = 0; i < count; ++i) {
-            const uintptr_t probe =
-                (ranges[i].addr + (ranges[i].len / 2)) & ~(page_size - 1);
-            unsigned char resident = 0;
-            if (mincore(reinterpret_cast<void*>(probe), page_size, &resident) != 0 ||
-                (resident & 1) == 0) {
-              any_cold = true;
-              break;
-            }
-          }
-          if (!any_cold) {
-            return;
-          }
           std::thread([ranges, count]() {
+            prctl(PR_SET_NAME, "flutter-app-ra", 0, 0, 0);
+            TRACE_EVENT0("flutter", "PrefetchLibAppFallback");
+            constexpr size_t kChunkBytes = 128 * 1024;
             for (size_t i = 0; i < count; ++i) {
-              madvise(reinterpret_cast<void*>(ranges[i].addr), ranges[i].len,
-                      MADV_WILLNEED);
+              for (size_t off = 0; off < ranges[i].len; off += kChunkBytes) {
+                const size_t chunk =
+                    std::min(kChunkBytes, ranges[i].len - off);
+                madvise(reinterpret_cast<void*>(ranges[i].addr + off), chunk,
+                        MADV_WILLNEED);
+              }
             }
           }).detach();
         }
