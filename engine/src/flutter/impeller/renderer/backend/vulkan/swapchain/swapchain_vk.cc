@@ -82,7 +82,50 @@ std::shared_ptr<SwapchainVK> SwapchainVK::Create(
   // Fallback to KHR swapchains if AHB swapchains aren't available.
   return Create(context, std::move(surface), window.GetSize(), enable_msaa);
 }
+
+std::shared_ptr<SwapchainVK> SwapchainVK::CreateDetached(
+    const std::shared_ptr<Context>& context,
+    const ISize& size,
+    const CreateTransactionCB& cb,
+    bool enable_msaa) {
+  TRACE_EVENT0("impeller", "CreateDetachedAndroidSwapchain");
+  if (!context || size.IsEmpty()) {
+    return nullptr;
+  }
+  // Only swapchains that present hardware buffers through a surface control
+  // can render before the window exists. A KHR swapchain needs the window to
+  // create its images.
+  if (!ContextVK::Cast(*context).GetShouldEnableSurfaceControlSwapchain() ||
+      !AHBSwapchainVK::IsAvailableOnPlatform()) {
+    return nullptr;
+  }
+  CreateTransactionCB callback =
+      android_get_device_api_level() >= 34 ? cb : CreateTransactionCB({});
+  auto ahb_swapchain = std::shared_ptr<AHBSwapchainVK>(
+      new AHBSwapchainVK(context, nullptr, callback, size, enable_msaa,
+                         /*detached=*/true));
+  if (!ahb_swapchain->IsValid()) {
+    return nullptr;
+  }
+  return ahb_swapchain;
+}
+
+SwapchainVK::AttachResult SwapchainVK::AttachWindow(
+    ANativeWindow* window,
+    bool present_detached_drawable) {
+  return AttachResult::kFailed;
+}
 #endif  // FML_OS_ANDROID
+
+void SwapchainVK::DiscardDetachedDrawable() {}
+
+bool SwapchainVK::IsDetached() const {
+  return false;
+}
+
+ISize SwapchainVK::GetDetachedSize() const {
+  return {};
+}
 
 SwapchainVK::SwapchainVK() = default;
 

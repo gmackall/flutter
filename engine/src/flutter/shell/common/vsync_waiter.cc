@@ -100,6 +100,30 @@ void VsyncWaiter::FireCallback(fml::TimePoint frame_start_time,
   }
 }
 
+bool VsyncWaiter::FireCallbackNow() {
+  FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
+
+  Callback callback;
+  {
+    std::scoped_lock lock(callback_mutex_);
+    callback_.swap(callback);
+  }
+  if (!callback) {
+    return false;
+  }
+
+  TRACE_EVENT0("flutter", "VsyncFireCallbackNow");
+  // There is no vsync signal to take the frame times from. Use the same
+  // placeholder as `Animator::Render` does for frames the framework produces
+  // out of band.
+  const fml::TimePoint now = fml::TimePoint::Now();
+  std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder =
+      std::make_unique<FrameTimingsRecorder>();
+  frame_timings_recorder->RecordVsync(now, now);
+  callback(std::move(frame_timings_recorder));
+  return true;
+}
+
 void VsyncWaiter::PauseDartEventLoopTasks() {
   auto ui_task_queue_id = task_runners_.GetUITaskRunner()->GetTaskQueueId();
   auto task_queues = fml::MessageLoopTaskQueues::GetInstance();

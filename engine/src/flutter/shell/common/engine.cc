@@ -515,6 +515,10 @@ void Engine::ScheduleFrame(bool regenerate_layer_trees) {
   animator_->RequestFrame(regenerate_layer_trees);
 }
 
+bool Engine::BeginScheduledFrameNow() {
+  return animator_->BeginScheduledFrameNow();
+}
+
 void Engine::OnAllViewsRendered() {
   animator_->OnAllViewsRendered();
 }

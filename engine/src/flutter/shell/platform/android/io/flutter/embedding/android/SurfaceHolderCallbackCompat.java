@@ -147,11 +147,19 @@ public class SurfaceHolderCallbackCompat implements SurfaceHolder.Callback2 {
       return;
     }
     // Run `finishDrawing` when the Flutter UI is ready to display.
+    pendingRedrawCount++;
     flutterRenderer.addIsDisplayingFlutterUiListener(
         new FlutterUiDisplayListener() {
+          private boolean isFinished = false;
+
           @Override
           public void onFlutterUiDisplayed() {
-            finishDrawing.run();
+            if (isFinished) {
+              return;
+            }
+            isFinished = true;
+            pendingRedrawCount--;
+            flutterSurfaceView.finishRedraw(finishDrawing);
             if (flutterRenderer != null) {
               flutterRenderer.removeIsDisplayingFlutterUiListener(this);
             }
@@ -162,6 +170,25 @@ public class SurfaceHolderCallbackCompat implements SurfaceHolder.Callback2 {
             // no-op
           }
         });
+    if (pendingRedrawCount > 0) {
+      // The Android framework is now waiting for this surface's content before it presents the
+      // window. Build the frame right away rather than at the next vsync.
+      flutterSurfaceView.ensureFirstFrameInFlight();
+    }
+  }
+
+  // The number of `surfaceRedrawNeededAsync` calls whose `finishDrawing` has not run yet.
+  private int pendingRedrawCount = 0;
+
+  /**
+   * Returns true while the Android framework waits for Flutter to redraw the surface, i.e. between
+   * a call to {@link #surfaceRedrawNeededAsync(SurfaceHolder, Runnable)} and the invocation of the
+   * {@code finishDrawing} callback it was given.
+   *
+   * <p>The framework does not present the window that contains the surface during that time.
+   */
+  boolean isRedrawPending() {
+    return pendingRedrawCount > 0;
   }
 
   /**

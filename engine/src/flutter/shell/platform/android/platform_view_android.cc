@@ -193,6 +193,47 @@ PlatformViewAndroid::~PlatformViewAndroid() {
   ++*surface_generation_;
 }
 
+void PlatformViewAndroid::PrewarmSurface(const DlISize& size) {
+  // Only the first native window is worth prewarming a surface for: later
+  // ones are created while the application is already running.
+  if (!android_surface_ || surface_prewarm_requested_ || size.IsEmpty() ||
+      surface_generation_->load() != 0) {
+    return;
+  }
+  surface_prewarm_requested_ = true;
+  prewarmed_surface_size_ = size;
+
+  // `this` is safe to capture in these callbacks without a latch for the
+  // reason given in `NotifyCreated`.
+  PlatformView::PrewarmedSurface prewarmed_surface;
+  prewarmed_surface.create = [this, size, jni_facade = jni_facade_]()
+      -> std::unique_ptr<Surface> {
+    if (surface_generation_->load() != 0) {
+      // The native window was created in the meantime.
+      return nullptr;
+    }
+    if (!android_surface_->PrepareDetachedRendering(size, jni_facade)) {
+      return nullptr;
+    }
+    std::unique_ptr<Surface> surface = CreateRenderingSurface();
+    if (!surface || !surface->IsValid()) {
+      android_surface_->TeardownOnScreenContext();
+      return nullptr;
+    }
+    detached_rendering_->dropped_frame.store(false);
+    detached_rendering_->detached.store(true);
+    return surface;
+  };
+  prewarmed_surface.discard_frame = [this]() {
+    android_surface_->DiscardDetachedFrame();
+  };
+  prewarmed_surface.abandon = [this]() {
+    detached_rendering_->detached.store(false);
+    android_surface_->TeardownOnScreenContext();
+  };
+  PlatformView::NotifyPrewarmSurface(std::move(prewarmed_surface));
+}
+
 void PlatformViewAndroid::NotifyCreated(
     fml::RefPtr<AndroidNativeWindow> native_window) {
   if (android_surface_) {
@@ -204,23 +245,60 @@ void PlatformViewAndroid::NotifyCreated(
   // `this` is safe to capture without a latch: the shell only invokes this
   // callback while its rasterizer is alive, and `Shell::~Shell()` destroys the
   // rasterizer on the raster task runner before destroying `platform_view_`.
-  PlatformView::NotifyCreatedDeferred(
-      [this, generation, native_window = std::move(native_window),
+  PlatformView::SurfaceFactory surface_factory =
+      [this, generation, native_window,
        jni_facade = jni_facade_]() mutable -> std::unique_ptr<Surface> {
+    if (surface_generation_->load() != generation) {
+      return nullptr;
+    }
+    if (android_surface_) {
+      android_surface_->SetNativeWindow(std::move(native_window), jni_facade);
+    }
+    std::unique_ptr<Surface> surface = CreateRenderingSurface();
+    if (!surface || !surface->IsValid()) {
+      FML_LOG(ERROR) << "Failed to create platform view rendering surface";
+      return nullptr;
+    }
+    return surface;
+  };
+
+  if (!surface_prewarm_requested_) {
+    PlatformView::NotifyCreatedDeferred(std::move(surface_factory));
+    return;
+  }
+  surface_prewarm_requested_ = false;
+
+  // The rasterizer may already be rendering to a surface that is not attached
+  // to a native window. If so, attach it to this window instead of setting up
+  // a new surface.
+  const bool prewarmed_size_matches =
+      native_window && native_window->IsValid() &&
+      native_window->GetSize() == prewarmed_surface_size_ &&
+      !detached_rendering_->dropped_frame.load();
+  PlatformView::NotifyCreatedWithPrewarmedSurface(
+      [this, generation, native_window, jni_facade = jni_facade_]() mutable
+          -> PlatformView::PrewarmedSurfaceAttachResult {
+        detached_rendering_->detached.store(false);
+        // A frame that could not be composited without the window makes the
+        // one that was rendered before it stale.
+        const bool present_detached_frame =
+            !detached_rendering_->dropped_frame.exchange(false);
         if (surface_generation_->load() != generation) {
-          return nullptr;
+          return PlatformView::PrewarmedSurfaceAttachResult::kFailed;
         }
-        if (android_surface_) {
-          android_surface_->SetNativeWindow(std::move(native_window),
-                                            jni_facade);
+        switch (android_surface_->AttachNativeWindow(
+            std::move(native_window), jni_facade, present_detached_frame)) {
+          case AndroidSurface::AttachResult::kAttachedAndPresented:
+            return PlatformView::PrewarmedSurfaceAttachResult::
+                kAttachedAndPresented;
+          case AndroidSurface::AttachResult::kAttached:
+            return PlatformView::PrewarmedSurfaceAttachResult::kAttached;
+          case AndroidSurface::AttachResult::kFailed:
+            break;
         }
-        std::unique_ptr<Surface> surface = CreateRenderingSurface();
-        if (!surface || !surface->IsValid()) {
-          FML_LOG(ERROR) << "Failed to create platform view rendering surface";
-          return nullptr;
-        }
-        return surface;
-      });
+        return PlatformView::PrewarmedSurfaceAttachResult::kFailed;
+      },
+      std::move(surface_factory), prewarmed_size_matches);
 }
 
 void PlatformViewAndroid::NotifySurfaceWindowChanged(
@@ -243,6 +321,7 @@ void PlatformViewAndroid::NotifySurfaceWindowChanged(
 
 void PlatformViewAndroid::NotifyDestroyed() {
   ++*surface_generation_;
+  surface_prewarm_requested_ = false;
   PlatformView::NotifyDestroyed();
 
   if (android_surface_) {
@@ -469,7 +548,7 @@ std::shared_ptr<ExternalViewEmbedder>
 PlatformViewAndroid::CreateExternalViewEmbedder() {
   return std::make_shared<AndroidExternalViewEmbedderWrapper>(
       android_meets_hcpp_criteria_, *android_context_, jni_facade_,
-      surface_factory_, task_runners_);
+      surface_factory_, task_runners_, detached_rendering_);
 }
 
 // |PlatformView|

@@ -63,6 +63,20 @@ class AndroidSurfaceDynamicImpeller : public AndroidSurface {
   // |AndroidSurface|
   void SetupImpellerSurface() override;
 
+  // |AndroidSurface|
+  bool PrepareDetachedRendering(
+      const DlISize& size,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
+
+  // |AndroidSurface|
+  void DiscardDetachedFrame() override;
+
+  // |AndroidSurface|
+  AttachResult AttachNativeWindow(
+      fml::RefPtr<AndroidNativeWindow> window,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+      bool present_detached_frame) override;
+
  private:
   std::shared_ptr<AndroidContextDynamicImpeller> android_context_;
   std::unique_ptr<AndroidSurfaceVKImpeller> vulkan_surface_;

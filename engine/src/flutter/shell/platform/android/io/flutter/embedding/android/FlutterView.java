@@ -155,6 +155,10 @@ public class FlutterView extends FrameLayout
   // Provides access to foldable/hinge information
   @Nullable private WindowInfoRepositoryCallbackAdapterWrapper windowInfoRepo;
   // Directly implemented View behavior that communicates with Flutter.
+  // Whether Flutter was sent predicted viewport metrics, and Android has not given this view its
+  // size since. See applyPredictedViewportMetrics.
+  private boolean isWaitingForSizeAfterPrediction;
+
   private final FlutterRenderer.ViewportMetrics viewportMetrics =
       new FlutterRenderer.ViewportMetrics();
 
@@ -452,6 +456,22 @@ public class FlutterView extends FrameLayout
   }
 
   /**
+   * Returns true if Flutter's first frame is on its way to the screen and the Android framework
+   * waits for it before presenting the window that contains this {@code FlutterView}.
+   *
+   * <p>The frame has been built and handed to the raster thread, but {@link
+   * #hasRenderedFirstFrame()} is still false. Nothing on the main thread stands between the frame
+   * and the screen, so the Android view hierarchy may draw in the meantime.
+   *
+   * <p>If Flutter has a frame scheduled but not built yet, this builds it first.
+   */
+  /* package */ boolean ensureFirstFrameInFlight() {
+    return flutterSurfaceView != null
+        && renderSurface == flutterSurfaceView
+        && flutterSurfaceView.ensureFirstFrameInFlight();
+  }
+
+  /**
    * Adds the given {@code listener} to this {@code FlutterView}, to be notified upon Flutter's
    * first rendered frame.
    */
@@ -518,6 +538,7 @@ public class FlutterView extends FrameLayout
             + height);
     viewportMetrics.width = width;
     viewportMetrics.height = height;
+    isWaitingForSizeAfterPrediction = false;
 
     if (isContentSizingEnabled && heightMode == MeasureSpec.UNSPECIFIED) {
       Log.d(TAG, "FlutterView height is set to wrap content - updating viewport metrics to max");
@@ -1309,6 +1330,8 @@ public class FlutterView extends FrameLayout
       return;
     }
 
+    isWaitingForSizeAfterPrediction = false;
+
     // Notify engine attachment listeners of the detachment.
     for (FlutterEngineAttachmentListener listener : flutterEngineAttachmentListeners) {
       listener.onFlutterEngineDetachedFromFlutterView();
@@ -1587,12 +1610,46 @@ public class FlutterView extends FrameLayout
     super.onMeasure(widthMeasureSpec, heightMeasureSpec);
   }
 
+  /**
+   * Sends Flutter the viewport metrics that this view is predicted to have once Android has laid it
+   * out, so that Flutter can lay out and render its first frame before that happens.
+   *
+   * <p>The prediction does not have to be right. Android reports the actual metrics as usual, and
+   * Flutter is sent them if they differ, as it is for any other change of the metrics.
+   *
+   * <p>This has no effect once this view has been laid out.
+   */
+  void applyPredictedViewportMetrics(@NonNull FlutterRenderer.ViewportMetrics predicted) {
+    if (!isAttachedToFlutterEngine() || viewportMetrics.width != 0 || viewportMetrics.height != 0) {
+      return;
+    }
+    viewportMetrics.copyFrom(predicted);
+    sendViewportMetricsToFlutter();
+    // Without a prediction, Flutter is not sent any metrics until Android has given this view a
+    // size, because metrics without a size are not valid. That also keeps Flutter from seeing the
+    // insets that Android dispatches before it has laid out the window, which it may revise
+    // during the same traversal. Keep it that way now that the metrics have a (predicted) size.
+    isWaitingForSizeAfterPrediction = true;
+  }
+
+  /** Returns a copy of the viewport metrics that Flutter was last sent for this view. */
+  @NonNull
+  FlutterRenderer.ViewportMetrics copyViewportMetrics() {
+    final FlutterRenderer.ViewportMetrics copy = new FlutterRenderer.ViewportMetrics();
+    copy.copyFrom(viewportMetrics);
+    return copy;
+  }
+
   private void sendViewportMetricsToFlutter() {
     if (!isAttachedToFlutterEngine()) {
       Log.w(
           TAG,
           "Tried to send viewport metrics from Android to Flutter but this "
               + "FlutterView was not attached to a FlutterEngine.");
+      return;
+    }
+
+    if (isWaitingForSizeAfterPrediction) {
       return;
     }
 

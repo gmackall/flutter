@@ -16,7 +16,9 @@ import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.ViewTreeObserver.OnPreDrawListener;
+import android.view.ViewTreeObserver.OnWindowAttachListener;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import androidx.annotation.NonNull;
@@ -33,6 +35,7 @@ import io.flutter.embedding.engine.FlutterEngineGroup;
 import io.flutter.embedding.engine.FlutterEngineGroupCache;
 import io.flutter.embedding.engine.FlutterShellArgs;
 import io.flutter.embedding.engine.dart.DartExecutor;
+import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
 import io.flutter.plugin.platform.PlatformPlugin;
 import io.flutter.plugin.view.SensitiveContentPlugin;
@@ -98,6 +101,14 @@ import java.util.List;
   private boolean isAttached;
   private Integer previousVisibility;
   @Nullable private FlutterEngineGroup engineGroup;
+  // Remembers the viewport metrics of the FlutterView across launches of the application, so that
+  // Flutter can render its first frame before Android has laid out the view. Null if that is not
+  // supported.
+  @Nullable private ViewportMetricsMemo viewportMetricsMemo;
+  @Nullable private ViewportMetricsMemo.Key viewportMetricsKey;
+  // The viewport metrics that the FlutterView is predicted to have, until they have been sent to
+  // Flutter.
+  @Nullable private FlutterRenderer.ViewportMetrics predictedViewportMetrics;
 
   @NonNull
   private final FlutterUiDisplayListener flutterUiDisplayListener =
@@ -107,6 +118,7 @@ import java.util.List;
           host.onFlutterUiDisplayed();
           isFlutterUiDisplayed = true;
           isFirstFrameRendered = true;
+          rememberViewportMetrics();
         }
 
         @Override
@@ -191,11 +203,22 @@ import java.util.List;
   void onAttach(@NonNull Context context) {
     ensureAlive();
 
+    if (android.os.Build.VERSION.SDK_INT >= API_LEVELS.API_34
+        && host.getRenderMode() == RenderMode.surface) {
+      // Start reading the remembered viewport metrics now. They are needed once the FlutterView
+      // has been created, which is after the FlutterEngine has been set up below.
+      viewportMetricsMemo = ViewportMetricsMemo.getInstance(context);
+      if (viewportMetricsMemo != null) {
+        viewportMetricsMemo.loadAsync(FlutterInjector.instance().executorService());
+      }
+    }
+
     // When "retain instance" is true, the FlutterEngine will survive configuration
     // changes. Therefore, we create a new one only if one does not already exist.
     if (flutterEngine == null) {
       setUpFlutterEngine();
     }
+    predictViewportMetrics();
 
     if (host.shouldAttachEngineToActivity()) {
       // Notify any plugins that are currently attached to our FlutterEngine that they
@@ -407,6 +430,10 @@ import java.util.List;
     if (host.attachToEngineAutomatically()) {
       Log.v(TAG, "Attaching FlutterEngine to FlutterView.");
       flutterView.attachToFlutterEngine(flutterEngine);
+      if (predictedViewportMetrics != null) {
+        flutterView.applyPredictedViewportMetrics(predictedViewportMetrics);
+        predictedViewportMetrics = null;
+      }
     }
     flutterView.setId(flutterViewId);
 
@@ -414,6 +441,56 @@ import java.util.List;
       delayFirstAndroidViewDraw(flutterView);
     }
     return flutterView;
+  }
+
+  /**
+   * Predicts the viewport metrics of the {@link FlutterView}, which are those that it had the last
+   * time the application was launched in the same window configuration, and tells Flutter the size
+   * of the {@code Surface} that it is going to be given.
+   *
+   * <p>Android does not lay out the {@link FlutterView} or create its {@code Surface} until after
+   * the {@code Activity} has been resumed. With the predicted metrics, which {@link #onCreateView}
+   * sends once the {@link FlutterView} exists, Flutter can lay out and render its first frame in
+   * the meantime instead of waiting for that. If the prediction turns out to be wrong, that frame
+   * is discarded and Flutter renders its first frame the usual way.
+   *
+   * <p>This is done as soon as the {@link FlutterEngine} exists, so that the engine has as much
+   * time as possible to set up the resources that it renders with.
+   */
+  private void predictViewportMetrics() {
+    if (viewportMetricsMemo == null
+        || host.getActivity() == null
+        || flutterEngine == null
+        || flutterEngine.getRenderer() == null) {
+      return;
+    }
+    viewportMetricsKey = ViewportMetricsMemo.Key.forActivity(host.getActivity());
+    if (viewportMetricsKey == null) {
+      return;
+    }
+    if (flutterEngine.getRenderer().hasViewportMetrics()) {
+      // The FlutterEngine has laid out frames for another view already.
+      return;
+    }
+    predictedViewportMetrics = viewportMetricsMemo.lookup(viewportMetricsKey);
+    if (predictedViewportMetrics == null) {
+      return;
+    }
+    flutterEngine
+        .getRenderer()
+        .prewarmSurface(predictedViewportMetrics.width, predictedViewportMetrics.height);
+  }
+
+  private void rememberViewportMetrics() {
+    if (viewportMetricsMemo == null || viewportMetricsKey == null || flutterView == null) {
+      return;
+    }
+    viewportMetricsMemo.store(
+        viewportMetricsKey,
+        flutterView.copyViewportMetrics(),
+        FlutterInjector.instance().executorService());
+    // Only the metrics of the first frame are worth remembering.
+    viewportMetricsKey = null;
   }
 
   void onRestoreInstanceState(@Nullable Bundle bundle) {
@@ -535,7 +612,12 @@ import java.util.List;
   }
 
   /**
-   * Delays the first drawing of the {@code flutterView} until the Flutter first has been displayed.
+   * Delays the first drawing of the {@code flutterView} until Flutter's first frame is displayed,
+   * or is on its way to the screen and the Android framework waits for it before it presents the
+   * window.
+   *
+   * <p>In the latter case the Android view hierarchy draws while Flutter rasterizes its frame,
+   * instead of one vsync after Flutter is done. See {@link FlutterView#ensureFirstFrameInFlight()}.
    */
   private void delayFirstAndroidViewDraw(FlutterView flutterView) {
     if (host.getRenderMode() != RenderMode.surface) {
@@ -556,14 +638,38 @@ import java.util.List;
         new OnPreDrawListener() {
           @Override
           public boolean onPreDraw() {
-            if (isFlutterUiDisplayed && activePreDrawListener != null) {
+            final boolean canDraw = isFlutterUiDisplayed || flutterView.ensureFirstFrameInFlight();
+            if (canDraw && activePreDrawListener != null) {
               flutterView.getViewTreeObserver().removeOnPreDrawListener(this);
               activePreDrawListener = null;
             }
-            return isFlutterUiDisplayed;
+            return canDraw;
           }
         };
     flutterView.getViewTreeObserver().addOnPreDrawListener(activePreDrawListener);
+
+    // A SurfaceView creates its surface from a pre-draw listener of its own, which it registers
+    // when it is attached to the window. Pre-draw listeners run in registration order, so the
+    // listener above would run first and could never let the drawing pass that creates the
+    // surface proceed. Once the view hierarchy is attached, move it behind the SurfaceView's.
+    final OnPreDrawListener preDrawListener = activePreDrawListener;
+    flutterView
+        .getViewTreeObserver()
+        .addOnWindowAttachListener(
+            new OnWindowAttachListener() {
+              @Override
+              public void onWindowAttached() {
+                final ViewTreeObserver observer = flutterView.getViewTreeObserver();
+                observer.removeOnWindowAttachListener(this);
+                if (activePreDrawListener == preDrawListener) {
+                  observer.removeOnPreDrawListener(preDrawListener);
+                  observer.addOnPreDrawListener(preDrawListener);
+                }
+              }
+
+              @Override
+              public void onWindowDetached() {}
+            });
   }
 
   /**

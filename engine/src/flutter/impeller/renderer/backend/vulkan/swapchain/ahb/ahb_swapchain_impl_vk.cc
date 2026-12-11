@@ -73,9 +73,10 @@ std::shared_ptr<AHBSwapchainImplVK> AHBSwapchainImplVK::Create(
     std::weak_ptr<android::SurfaceControl> surface_control,
     const CreateTransactionCB& cb,
     const ISize& size,
-    bool enable_msaa) {
+    bool enable_msaa,
+    bool detached) {
   auto impl = std::shared_ptr<AHBSwapchainImplVK>(new AHBSwapchainImplVK(
-      context, std::move(surface_control), cb, size, enable_msaa));
+      context, std::move(surface_control), cb, size, enable_msaa, detached));
   return impl->IsValid() ? impl : nullptr;
 }
 
@@ -84,8 +85,11 @@ AHBSwapchainImplVK::AHBSwapchainImplVK(
     std::weak_ptr<android::SurfaceControl> surface_control,
     const CreateTransactionCB& cb,
     const ISize& size,
-    bool enable_msaa)
-    : surface_control_(std::move(surface_control)), cb_(cb) {
+    bool enable_msaa,
+    bool detached)
+    : surface_control_(std::move(surface_control)),
+      cb_(cb),
+      detached_(detached) {
   desc_ = android::HardwareBufferDescriptor::MakeForSwapchainImage(size);
   pool_ = std::make_shared<AHBTexturePoolVK>(context, desc_);
   if (!pool_->IsValid()) {
@@ -103,6 +107,17 @@ AHBSwapchainImplVK::AHBSwapchainImplVK(
     frame_data_.push_back(std::move(sync));
   }
 
+  if (detached_) {
+    // A detached swapchain renders into hardware buffers before there is a
+    // surface control to present them to. See |AttachSurfaceControl|.
+    //
+    // Pre-allocate the first swapchain image asynchronously on the worker pool
+    // so 1.raster does not block on Gralloc Binder IPC + Vulkan import, while
+    // still reserving only 1 buffer (exact memory parity for static apps).
+    pool_->PrewarmAsync();
+    is_valid_ = true;
+    return;
+  }
   auto control = surface_control_.lock();
   is_valid_ = control && control->IsValid();
 }
@@ -165,6 +180,14 @@ std::unique_ptr<Surface> AHBSwapchainImplVK::AcquireNextDrawable() {
     return nullptr;
   }
 
+  // While detached, no surface control is displaying pending_present_, so a
+  // newer frame replaces it. Recycle it into the pool before popping so
+  // multiple frames rendered before attach reuse the single hardware buffer
+  // (synchronized via its present_ready sync FD) instead of allocating another.
+  if (detached_ && pending_present_.has_value()) {
+    DiscardPendingPresent();
+  }
+
   auto pool_entry = pool_->Pop();
 
   if (!pool_entry.IsValid()) {
@@ -213,7 +236,7 @@ bool AHBSwapchainImplVK::Present(
       });
 
   auto control = surface_control_.lock();
-  if (!control || !control->IsValid()) {
+  if (!detached_ && (!control || !control->IsValid())) {
     VALIDATION_LOG << "Surface control died before swapchain image could be "
                       "presented.";
     return false;
@@ -231,11 +254,28 @@ bool AHBSwapchainImplVK::Present(
   }
   reset_final_cmd_buffer.Release();
 
-  android::SurfaceTransaction transaction =
-      (cb_) ? cb_() : impeller::android::SurfaceTransaction();
-  if (!transaction.SetContents(control.get(),               //
+  if (detached_) {
+    // There is nothing to present to yet. Keep the newest image so that it can
+    // be presented as soon as a surface control is attached, and recycle the
+    // image it replaces once the GPU is done rendering to it.
+    DiscardPendingPresent();
+    pending_present_ = PendingPresent{texture, present_ready->CreateFD()};
+    return true;
+  }
+
+  return PresentToSurfaceControl(
+      *control, texture, present_ready->CreateFD(),
+      (cb_) ? cb_() : impeller::android::SurfaceTransaction());
+}
+
+bool AHBSwapchainImplVK::PresentToSurfaceControl(
+    const android::SurfaceControl& control,
+    const std::shared_ptr<AHBTextureSourceVK>& texture,
+    fml::UniqueFD present_ready,
+    android::SurfaceTransaction transaction) {
+  if (!transaction.SetContents(&control,                    //
                                texture->GetBackingStore(),  //
-                               present_ready->CreateFD()    //
+                               std::move(present_ready)     //
                                )) {
     VALIDATION_LOG << "Could not set swapchain image contents on the surface "
                       "control.";
@@ -250,6 +290,47 @@ bool AHBSwapchainImplVK::Present(
     }
     thiz->OnTextureUpdatedOnSurfaceControl(texture, stats, present_id);
   });
+}
+
+bool AHBSwapchainImplVK::AttachSurfaceControl(
+    std::weak_ptr<android::SurfaceControl> surface_control,
+    bool present_pending) {
+  auto control = surface_control.lock();
+  if (!control || !control->IsValid()) {
+    return false;
+  }
+  // No transaction has been applied while detached, so no completion callback
+  // can be reading |surface_control_| concurrently.
+  surface_control_ = std::move(surface_control);
+  detached_ = false;
+  if (!present_pending) {
+    DiscardPendingPresent();
+  }
+  if (!pending_present_.has_value()) {
+    return false;
+  }
+  PendingPresent pending = std::move(pending_present_.value());
+  pending_present_.reset();
+  // This image is not part of a frame that the creator of |cb_| knows about,
+  // so it is presented with a transaction of its own that is applied right
+  // away.
+  return PresentToSurfaceControl(*control, pending.texture,
+                                 std::move(pending.present_ready),
+                                 impeller::android::SurfaceTransaction());
+}
+
+void AHBSwapchainImplVK::DiscardPendingPresent() {
+  if (!pending_present_.has_value()) {
+    return;
+  }
+  // The image can be rendered to again once the GPU is done with it.
+  pool_->Push(std::move(pending_present_->texture),
+              std::move(pending_present_->present_ready));
+  pending_present_.reset();
+}
+
+bool AHBSwapchainImplVK::IsDetached() const {
+  return detached_;
 }
 
 void AHBSwapchainImplVK::AddFinalCommandBuffer(
