@@ -1,0 +1,687 @@
+--- a/src/autofit/afglobal.c	2026-12-09 23:50:45.812916035 +0000
++++ b/src/autofit/afglobal.c	2026-12-10 20:43:32.175299526 +0000
+@@ -27,6 +27,15 @@
+ #  include "ft-hb-ft.h"
+ #endif
+ 
++#if !defined( FT_CONFIG_OPTION_USE_HARFBUZZ ) && \
++    ( defined( __unix__ ) || defined( __APPLE__ ) || defined( __ANDROID__ ) )
++#  define AF_ENABLE_GSTYLES_FASTPATH 1
++#  include <freetype/internal/tttypes.h>
++#  include <pthread.h>
++#  include <stdlib.h>
++#  include <string.h>
++#endif
++
+ 
+   /**************************************************************************
+    *
+@@ -127,6 +136,579 @@
+ 
+   /* Compute the style index of each glyph within a given face. */
+ 
++#ifdef AF_ENABLE_GSTYLES_FASTPATH
++
++  static FT_UInt16
++  af_read_be16( const FT_Byte*  p )
++  {
++    return (FT_UInt16)( ( (FT_UInt16)p[0] << 8 ) | (FT_UInt16)p[1] );
++  }
++
++
++  static FT_UInt32
++  af_read_be32( const FT_Byte*  p )
++  {
++    return ( (FT_UInt32)p[0] << 24 ) | ( (FT_UInt32)p[1] << 16 ) |
++           ( (FT_UInt32)p[2] << 8  ) | (FT_UInt32)p[3];
++  }
++
++
++  typedef struct  AF_GStylesCacheEntry_
++  {
++    FT_UInt64   h1;
++    FT_UInt64   h2;
++    FT_ULong    cmap_size;
++    FT_UInt     glyph_count;
++    FT_UInt     default_script;
++    FT_UInt     fallback_style;
++    FT_UShort   platform_id;
++    FT_UShort   encoding_id;
++    FT_UInt64   stamp;
++    FT_UShort*  styles;
++  } AF_GStylesCacheEntry;
++
++#  define AF_GSTYLES_CACHE_SIZE       16
++#  define AF_GSTYLES_CACHE_MAX_GLYPHS 131072U
++
++  static pthread_mutex_t       af_gstyles_cache_mutex =
++                                 PTHREAD_MUTEX_INITIALIZER;
++  static AF_GStylesCacheEntry  af_gstyles_cache[AF_GSTYLES_CACHE_SIZE];
++  static FT_UInt64             af_gstyles_cache_clock = 0;
++
++
++  static void
++  af_hash_cmap_bytes( const FT_Byte*  data,
++                      FT_ULong        len,
++                      FT_UInt64*      out_h1,
++                      FT_UInt64*      out_h2 )
++  {
++    FT_UInt64  h1 = 14695981039346656037ULL;
++    FT_UInt64  h2 = 0x9E3779B97F4A7C15ULL ^ (FT_UInt64)len;
++    FT_ULong   i  = 0;
++
++    while ( i + 8 <= len )
++    {
++      FT_UInt64  w;
++      memcpy( &w, data + i, 8 );
++      h1 ^= w;
++      h1 *= 1099511628211ULL;
++      h2 ^= w + 0x9E3779B97F4A7C15ULL;
++      h2 *= 0xBF58476D1CE4E5B9ULL;
++      h2 ^= h2 >> 31;
++      i += 8;
++    }
++    while ( i < len )
++    {
++      FT_UInt64  b = data[i++];
++      h1 ^= b;
++      h1 *= 1099511628211ULL;
++      h2 ^= b;
++      h2 *= 0xBF58476D1CE4E5B9ULL;
++      h2 ^= h2 >> 31;
++    }
++    *out_h1 = h1;
++    *out_h2 = h2;
++  }
++
++
++  static FT_Bool
++  af_gstyles_cache_lookup( FT_UInt64   h1,
++                           FT_UInt64   h2,
++                           FT_ULong    cmap_size,
++                           FT_UInt     glyph_count,
++                           FT_UInt     default_script,
++                           FT_UInt     fallback_style,
++                           FT_UShort   platform_id,
++                           FT_UShort   encoding_id,
++                           FT_UShort*  dst )
++  {
++    FT_UInt  i;
++    FT_Bool  found = 0;
++
++    pthread_mutex_lock( &af_gstyles_cache_mutex );
++    for ( i = 0; i < AF_GSTYLES_CACHE_SIZE; i++ )
++    {
++      AF_GStylesCacheEntry*  e = &af_gstyles_cache[i];
++      if ( e->styles                               &&
++           e->h1 == h1                             &&
++           e->h2 == h2                             &&
++           e->cmap_size == cmap_size               &&
++           e->glyph_count == glyph_count           &&
++           e->default_script == default_script     &&
++           e->fallback_style == fallback_style     &&
++           e->platform_id == platform_id           &&
++           e->encoding_id == encoding_id )
++      {
++        e->stamp = ++af_gstyles_cache_clock;
++        memcpy( dst, e->styles, (size_t)glyph_count * sizeof ( FT_UShort ) );
++        found = 1;
++        break;
++      }
++    }
++    pthread_mutex_unlock( &af_gstyles_cache_mutex );
++    return found;
++  }
++
++
++  static void
++  af_gstyles_cache_store( FT_UInt64         h1,
++                          FT_UInt64         h2,
++                          FT_ULong          cmap_size,
++                          FT_UInt           glyph_count,
++                          FT_UInt           default_script,
++                          FT_UInt           fallback_style,
++                          FT_UShort         platform_id,
++                          FT_UShort         encoding_id,
++                          const FT_UShort*  src )
++  {
++    FT_UShort*  copy;
++    FT_UInt     i;
++    FT_UInt     victim = 0;
++    FT_UInt64   oldest = ~(FT_UInt64)0;
++
++    if ( glyph_count == 0 || glyph_count > AF_GSTYLES_CACHE_MAX_GLYPHS )
++      return;
++
++    copy = (FT_UShort*)malloc( (size_t)glyph_count * sizeof ( FT_UShort ) );
++    if ( !copy )
++      return;
++    memcpy( copy, src, (size_t)glyph_count * sizeof ( FT_UShort ) );
++
++    pthread_mutex_lock( &af_gstyles_cache_mutex );
++    for ( i = 0; i < AF_GSTYLES_CACHE_SIZE; i++ )
++    {
++      AF_GStylesCacheEntry*  e = &af_gstyles_cache[i];
++      if ( e->styles                               &&
++           e->h1 == h1                             &&
++           e->h2 == h2                             &&
++           e->cmap_size == cmap_size               &&
++           e->glyph_count == glyph_count           &&
++           e->default_script == default_script     &&
++           e->fallback_style == fallback_style     &&
++           e->platform_id == platform_id           &&
++           e->encoding_id == encoding_id )
++      {
++        /* Already populated concurrently by another worker thread. */
++        e->stamp = ++af_gstyles_cache_clock;
++        pthread_mutex_unlock( &af_gstyles_cache_mutex );
++        free( copy );
++        return;
++      }
++      if ( !e->styles )
++      {
++        victim = i;
++        oldest = 0;
++        break;
++      }
++      if ( e->stamp < oldest )
++      {
++        oldest = e->stamp;
++        victim = i;
++      }
++    }
++
++    if ( af_gstyles_cache[victim].styles )
++      free( af_gstyles_cache[victim].styles );
++
++    af_gstyles_cache[victim].h1             = h1;
++    af_gstyles_cache[victim].h2             = h2;
++    af_gstyles_cache[victim].cmap_size      = cmap_size;
++    af_gstyles_cache[victim].glyph_count    = glyph_count;
++    af_gstyles_cache[victim].default_script = default_script;
++    af_gstyles_cache[victim].fallback_style = fallback_style;
++    af_gstyles_cache[victim].platform_id    = platform_id;
++    af_gstyles_cache[victim].encoding_id    = encoding_id;
++    af_gstyles_cache[victim].stamp          = ++af_gstyles_cache_clock;
++    af_gstyles_cache[victim].styles         = copy;
++    pthread_mutex_unlock( &af_gstyles_cache_mutex );
++  }
++
++
++  /* Fast direct SFNT cmap format-12 / format-4 range coverage scan.
++   * Returns 1 if handled bit-exactly, 0 to fall back to generic FreeType loop.
++   */
++  static FT_Bool
++  af_scan_sfnt_cmap_fast( const FT_Byte*  cmap_table,
++                          FT_ULong        cmap_size,
++                          FT_UShort       platform_id,
++                          FT_UShort       encoding_id,
++                          FT_UInt         glyph_count,
++                          FT_UShort*      gstyles )
++  {
++    FT_UInt         num_tables;
++    FT_UInt         t;
++    const FT_Byte*  sub = NULL;
++    const FT_Byte*  cmap_end = cmap_table + cmap_size;
++    FT_UInt16       fmt;
++    FT_UShort       ss;
++
++    if ( cmap_size < 4 )
++      return 0;
++
++    num_tables = af_read_be16( cmap_table + 2 );
++    if ( 4UL + (FT_ULong)num_tables * 8UL > cmap_size )
++      return 0;
++
++    for ( t = 0; t < num_tables; t++ )
++    {
++      const FT_Byte*  rec = cmap_table + 4 + t * 8;
++      if ( af_read_be16( rec ) == platform_id &&
++           af_read_be16( rec + 2 ) == encoding_id )
++      {
++        FT_UInt32  off = af_read_be32( rec + 4 );
++        if ( (FT_ULong)off + 16UL <= cmap_size )
++        {
++          sub = cmap_table + off;
++          break;
++        }
++      }
++    }
++    if ( !sub )
++      return 0;
++
++    fmt = af_read_be16( sub );
++
++    if ( fmt == 12 )
++    {
++      FT_UInt32       num_groups = af_read_be32( sub + 12 );
++      const FT_Byte*  groups     = sub + 16;
++      FT_UInt32       min_cp, max_cp;
++      FT_UInt32       prev_end = 0;
++      FT_UInt32       gi;
++
++      if ( num_groups == 0 ||
++           (FT_ULong)( groups - cmap_table ) + (FT_ULong)num_groups * 12UL >
++             cmap_size )
++        return 0;
++
++      /* Verify strictly monotonic groups so binary search is exact. */
++      for ( gi = 0; gi < num_groups; gi++ )
++      {
++        const FT_Byte*  gp = groups + gi * 12;
++        FT_UInt32       s  = af_read_be32( gp );
++        FT_UInt32       e  = af_read_be32( gp + 4 );
++        if ( s > e || ( gi > 0 && s <= prev_end ) )
++          return 0;
++        prev_end = e;
++      }
++
++      min_cp = af_read_be32( groups );
++      max_cp = prev_end;
++
++      for ( ss = 0; af_style_classes[ss]; ss++ )
++      {
++        AF_StyleClass       style_class  = af_style_classes[ss];
++        AF_ScriptClass      script_class =
++                              af_script_classes[style_class->script];
++        AF_Script_UniRange  range;
++
++        if ( !script_class->script_uni_ranges ||
++             style_class->coverage != AF_COVERAGE_DEFAULT )
++          continue;
++
++        for ( range = script_class->script_uni_ranges;
++              range->first != 0;
++              range++ )
++        {
++          FT_UInt32  r_first = range->first;
++          FT_UInt32  r_last  = range->last;
++          FT_UInt32  lo_idx, hi_idx;
++
++          if ( r_last < min_cp || r_first > max_cp )
++            continue;
++
++          lo_idx = 0;
++          hi_idx = num_groups;
++          while ( lo_idx < hi_idx )
++          {
++            FT_UInt32  mid = lo_idx + ( ( hi_idx - lo_idx ) >> 1 );
++            FT_UInt32  end = af_read_be32( groups + mid * 12 + 4 );
++            if ( end < r_first )
++              lo_idx = mid + 1;
++            else
++              hi_idx = mid;
++          }
++
++          for ( ; lo_idx < num_groups; lo_idx++ )
++          {
++            const FT_Byte*  gp       = groups + lo_idx * 12;
++            FT_UInt32       g_start  = af_read_be32( gp );
++            FT_UInt32       g_end    = af_read_be32( gp + 4 );
++            FT_UInt32       start_id = af_read_be32( gp + 8 );
++            FT_UInt32       ov_lo, ov_hi, cp;
++
++            if ( g_start > r_last )
++              break;
++
++            ov_lo = g_start > r_first ? g_start : r_first;
++            ov_hi = g_end < r_last ? g_end : r_last;
++
++            for ( cp = ov_lo; cp <= ov_hi; cp++ )
++            {
++              FT_UInt32  delta = cp - g_start;
++              FT_UInt    gindex;
++              if ( start_id > 0xFFFFFFFFUL - delta )
++                break;
++              gindex = (FT_UInt)( start_id + delta );
++              if ( gindex >= glyph_count )
++                break;
++              if ( gindex != 0 &&
++                   ( gstyles[gindex] & AF_STYLE_MASK ) == AF_STYLE_UNASSIGNED )
++                gstyles[gindex] = ss | AF_HAS_CMAP_ENTRY;
++            }
++          }
++        }
++
++        for ( range = script_class->script_uni_nonbase_ranges;
++              range->first != 0;
++              range++ )
++        {
++          FT_UInt32  r_first = range->first;
++          FT_UInt32  r_last  = range->last;
++          FT_UInt32  lo_idx, hi_idx;
++
++          if ( r_last < min_cp || r_first > max_cp )
++            continue;
++
++          lo_idx = 0;
++          hi_idx = num_groups;
++          while ( lo_idx < hi_idx )
++          {
++            FT_UInt32  mid = lo_idx + ( ( hi_idx - lo_idx ) >> 1 );
++            FT_UInt32  end = af_read_be32( groups + mid * 12 + 4 );
++            if ( end < r_first )
++              lo_idx = mid + 1;
++            else
++              hi_idx = mid;
++          }
++
++          for ( ; lo_idx < num_groups; lo_idx++ )
++          {
++            const FT_Byte*  gp       = groups + lo_idx * 12;
++            FT_UInt32       g_start  = af_read_be32( gp );
++            FT_UInt32       g_end    = af_read_be32( gp + 4 );
++            FT_UInt32       start_id = af_read_be32( gp + 8 );
++            FT_UInt32       ov_lo, ov_hi, cp;
++
++            if ( g_start > r_last )
++              break;
++
++            ov_lo = g_start > r_first ? g_start : r_first;
++            ov_hi = g_end < r_last ? g_end : r_last;
++
++            for ( cp = ov_lo; cp <= ov_hi; cp++ )
++            {
++              FT_UInt32  delta = cp - g_start;
++              FT_UInt    gindex;
++              if ( start_id > 0xFFFFFFFFUL - delta )
++                break;
++              gindex = (FT_UInt)( start_id + delta );
++              if ( gindex >= glyph_count )
++                break;
++              if ( gindex != 0 && ( gstyles[gindex] & AF_STYLE_MASK ) == ss )
++                gstyles[gindex] |= AF_NONBASE;
++            }
++          }
++        }
++      }
++
++      return 1;
++    }
++
++    if ( fmt == 4 )
++    {
++      FT_UInt16       seg_count_x2 = af_read_be16( sub + 6 );
++      FT_UInt         seg_count    = seg_count_x2 >> 1;
++      const FT_Byte*  end_codes    = sub + 14;
++      const FT_Byte*  start_codes  = end_codes + seg_count_x2 + 2;
++      const FT_Byte*  id_deltas    = start_codes + seg_count_x2;
++      const FT_Byte*  id_roffs     = id_deltas + seg_count_x2;
++      FT_UInt         si;
++      FT_UInt32       min_cp = 0x10000U;
++      FT_UInt32       max_cp = 0;
++      FT_UInt32       prev_end = 0;
++      FT_UInt         eff_segs = 0;
++
++      if ( ( seg_count_x2 & 1 ) != 0 || seg_count == 0 ||
++           id_roffs + seg_count_x2 > cmap_end )
++        return 0;
++
++      for ( si = 0; si < seg_count; si++ )
++      {
++        FT_UInt16  s = af_read_be16( start_codes + si * 2 );
++        FT_UInt16  e = af_read_be16( end_codes + si * 2 );
++        if ( s == 0xFFFFU && e == 0xFFFFU )
++          break;
++        if ( s > e || ( si > 0 && s <= prev_end ) )
++          return 0;
++        if ( si == 0 )
++          min_cp = s;
++        max_cp   = e;
++        prev_end = e;
++        eff_segs = si + 1;
++      }
++
++      if ( eff_segs == 0 )
++        return 1;
++
++      for ( ss = 0; af_style_classes[ss]; ss++ )
++      {
++        AF_StyleClass       style_class  = af_style_classes[ss];
++        AF_ScriptClass      script_class =
++                              af_script_classes[style_class->script];
++        AF_Script_UniRange  range;
++
++        if ( !script_class->script_uni_ranges ||
++             style_class->coverage != AF_COVERAGE_DEFAULT )
++          continue;
++
++        for ( range = script_class->script_uni_ranges;
++              range->first != 0;
++              range++ )
++        {
++          FT_UInt32  r_first = range->first;
++          FT_UInt32  r_last  = range->last;
++          FT_UInt    lo_idx, hi_idx;
++
++          if ( r_first > 0xFFFFU || r_last < min_cp || r_first > max_cp )
++            continue;
++          if ( r_last > 0xFFFFU )
++            r_last = 0xFFFFU;
++
++          lo_idx = 0;
++          hi_idx = eff_segs;
++          while ( lo_idx < hi_idx )
++          {
++            FT_UInt    mid = lo_idx + ( ( hi_idx - lo_idx ) >> 1 );
++            FT_UInt16  e   = af_read_be16( end_codes + mid * 2 );
++            if ( e < r_first )
++              lo_idx = mid + 1;
++            else
++              hi_idx = mid;
++          }
++
++          for ( ; lo_idx < eff_segs; lo_idx++ )
++          {
++            FT_UInt16       s     = af_read_be16( start_codes + lo_idx * 2 );
++            FT_UInt16       e     = af_read_be16( end_codes + lo_idx * 2 );
++            FT_UInt16       delta = af_read_be16( id_deltas + lo_idx * 2 );
++            const FT_Byte*  roff_p = id_roffs + lo_idx * 2;
++            FT_UInt16       roff  = af_read_be16( roff_p );
++            FT_UInt32       ov_lo, ov_hi, cp;
++
++            if ( s > r_last )
++              break;
++
++            ov_lo = s > r_first ? s : r_first;
++            ov_hi = e < r_last ? e : r_last;
++
++            if ( roff == 0 )
++            {
++              for ( cp = ov_lo; cp <= ov_hi; cp++ )
++              {
++                FT_UInt  gindex = (FT_UInt)( ( cp + delta ) & 0xFFFFU );
++                if ( gindex != 0 && gindex < glyph_count &&
++                     ( gstyles[gindex] & AF_STYLE_MASK ) == AF_STYLE_UNASSIGNED )
++                  gstyles[gindex] = ss | AF_HAS_CMAP_ENTRY;
++              }
++            }
++            else
++            {
++              for ( cp = ov_lo; cp <= ov_hi; cp++ )
++              {
++                const FT_Byte*  gp = roff_p + roff + ( cp - s ) * 2;
++                FT_UInt         gindex;
++                if ( gp + 2 > cmap_end )
++                  return 0;
++                gindex = af_read_be16( gp );
++                if ( gindex != 0 )
++                  gindex = (FT_UInt)( ( gindex + delta ) & 0xFFFFU );
++                if ( gindex != 0 && gindex < glyph_count &&
++                     ( gstyles[gindex] & AF_STYLE_MASK ) == AF_STYLE_UNASSIGNED )
++                  gstyles[gindex] = ss | AF_HAS_CMAP_ENTRY;
++              }
++            }
++          }
++        }
++
++        for ( range = script_class->script_uni_nonbase_ranges;
++              range->first != 0;
++              range++ )
++        {
++          FT_UInt32  r_first = range->first;
++          FT_UInt32  r_last  = range->last;
++          FT_UInt    lo_idx, hi_idx;
++
++          if ( r_first > 0xFFFFU || r_last < min_cp || r_first > max_cp )
++            continue;
++          if ( r_last > 0xFFFFU )
++            r_last = 0xFFFFU;
++
++          lo_idx = 0;
++          hi_idx = eff_segs;
++          while ( lo_idx < hi_idx )
++          {
++            FT_UInt    mid = lo_idx + ( ( hi_idx - lo_idx ) >> 1 );
++            FT_UInt16  e   = af_read_be16( end_codes + mid * 2 );
++            if ( e < r_first )
++              lo_idx = mid + 1;
++            else
++              hi_idx = mid;
++          }
++
++          for ( ; lo_idx < eff_segs; lo_idx++ )
++          {
++            FT_UInt16       s     = af_read_be16( start_codes + lo_idx * 2 );
++            FT_UInt16       e     = af_read_be16( end_codes + lo_idx * 2 );
++            FT_UInt16       delta = af_read_be16( id_deltas + lo_idx * 2 );
++            const FT_Byte*  roff_p = id_roffs + lo_idx * 2;
++            FT_UInt16       roff  = af_read_be16( roff_p );
++            FT_UInt32       ov_lo, ov_hi, cp;
++
++            if ( s > r_last )
++              break;
++
++            ov_lo = s > r_first ? s : r_first;
++            ov_hi = e < r_last ? e : r_last;
++
++            if ( roff == 0 )
++            {
++              for ( cp = ov_lo; cp <= ov_hi; cp++ )
++              {
++                FT_UInt  gindex = (FT_UInt)( ( cp + delta ) & 0xFFFFU );
++                if ( gindex != 0 && gindex < glyph_count &&
++                     ( gstyles[gindex] & AF_STYLE_MASK ) == ss )
++                  gstyles[gindex] |= AF_NONBASE;
++              }
++            }
++            else
++            {
++              for ( cp = ov_lo; cp <= ov_hi; cp++ )
++              {
++                const FT_Byte*  gp = roff_p + roff + ( cp - s ) * 2;
++                FT_UInt         gindex;
++                if ( gp + 2 > cmap_end )
++                  return 0;
++                gindex = af_read_be16( gp );
++                if ( gindex != 0 )
++                  gindex = (FT_UInt)( ( gindex + delta ) & 0xFFFFU );
++                if ( gindex != 0 && gindex < glyph_count &&
++                     ( gstyles[gindex] & AF_STYLE_MASK ) == ss )
++                  gstyles[gindex] |= AF_NONBASE;
++              }
++            }
++          }
++        }
++      }
++
++      return 1;
++    }
++
++    return 0;
++  }
++
++#endif /* AF_ENABLE_GSTYLES_FASTPATH */
++
+   static FT_Error
+   af_face_globals_compute_style_coverage( AF_FaceGlobals  globals )
+   {
+@@ -137,6 +719,15 @@
+     FT_UShort   ss;
+     FT_UShort   dflt        = 0xFFFFU; /* a non-valid value */
+     FT_UInt     i;
++#ifdef AF_ENABLE_GSTYLES_FASTPATH
++    FT_Bool     can_cache   = 0;
++    FT_UInt64   cmap_h1     = 0;
++    FT_UInt64   cmap_h2     = 0;
++    FT_ULong    cmap_size   = 0;
++    FT_UShort   plat_id     = 0;
++    FT_UShort   enc_id      = 0;
++    FT_Bool     fast_done   = 0;
++#endif
+ 
+ 
+     /* the value AF_STYLE_UNASSIGNED means `uncovered glyph' */
+@@ -154,6 +745,46 @@
+       goto Exit;
+     }
+ 
++#ifdef AF_ENABLE_GSTYLES_FASTPATH
++    if ( FT_IS_SFNT( face ) && face->charmap )
++    {
++      TT_Face  tt_face = (TT_Face)face;
++      if ( tt_face->cmap_table &&
++           tt_face->cmap_size >= 4 &&
++           tt_face->cmap_size <= ( 4UL * 1024UL * 1024UL ) )
++      {
++        cmap_size = tt_face->cmap_size;
++        plat_id   = face->charmap->platform_id;
++        enc_id    = face->charmap->encoding_id;
++        af_hash_cmap_bytes( tt_face->cmap_table, cmap_size,
++                            &cmap_h1, &cmap_h2 );
++        can_cache = 1;
++
++        if ( af_gstyles_cache_lookup( cmap_h1, cmap_h2, cmap_size,
++                                      globals->glyph_count,
++                                      globals->module->default_script,
++                                      globals->module->fallback_style,
++                                      plat_id, enc_id, gstyles ) )
++        {
++          face->charmap = old_charmap;
++          return FT_Err_Ok;
++        }
++
++        fast_done = af_scan_sfnt_cmap_fast( tt_face->cmap_table, cmap_size,
++                                            plat_id, enc_id,
++                                            globals->glyph_count, gstyles );
++        if ( !fast_done )
++        {
++          /* Reset partially written gstyles before falling back cleanly. */
++          for ( i = 0; i < globals->glyph_count; i++ )
++            gstyles[i] = AF_STYLE_UNASSIGNED;
++        }
++      }
++    }
++
++    if ( !fast_done )
++#endif
++    {
+     /* scan each style in a Unicode charmap */
+     for ( ss = 0; af_style_classes[ss]; ss++ )
+     {
+@@ -252,6 +883,7 @@
+ 
+     /* ... and finally the default OpenType features of the default script */
+     af_shaper_get_coverage( globals, af_style_classes[dflt], gstyles, 1 );
++    }
+ 
+     /* mark ASCII digits */
+     for ( i = 0x30; i <= 0x39; i++ )
+@@ -283,6 +915,17 @@
+       }
+     }
+ 
++#ifdef AF_ENABLE_GSTYLES_FASTPATH
++    if ( can_cache )
++    {
++      af_gstyles_cache_store( cmap_h1, cmap_h2, cmap_size,
++                              globals->glyph_count,
++                              globals->module->default_script,
++                              globals->module->fallback_style,
++                              plat_id, enc_id, gstyles );
++    }
++#endif
++
+ #ifdef FT_DEBUG_LEVEL_TRACE
+ 
+     FT_TRACE4(( "\n" ));
