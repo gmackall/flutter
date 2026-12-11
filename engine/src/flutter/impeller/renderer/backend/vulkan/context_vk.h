@@ -6,6 +6,7 @@
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_CONTEXT_VK_H_
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -286,6 +287,11 @@ class ContextVK final : public Context,
   // |Context|
   void InitializeCommonlyUsedShadersIfNeeded() const override;
 
+  /// Records a tiny throwaway copyBufferToImage sequence for glyph atlas
+  /// transfer formats (R8 and RGBA8) to pre-compile driver-internal transfer
+  /// shaders (e.g. Mali Valhall LLVM blit shaders) off the raster thread.
+  void PrewarmTransferPipelinesIfNeeded() const;
+
   // |Context|
   void DisposeThreadLocalCachedResources() override;
 
@@ -356,6 +362,8 @@ class ContextVK final : public Context,
   };
 
   std::shared_ptr<DeviceHolderImpl> device_holder_;
+  std::shared_ptr<std::once_flag> prewarm_transfer_pipelines_flag_ =
+      std::make_shared<std::once_flag>();
   std::unique_ptr<DriverInfoVK> driver_info_;
   std::unique_ptr<DebugReportVK> debug_report_;
   std::shared_ptr<Allocator> allocator_;

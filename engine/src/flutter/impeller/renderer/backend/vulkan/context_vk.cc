@@ -21,6 +21,8 @@
 #include <sys/time.h>
 #endif  // FML_OS_ANDROID
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -38,6 +40,7 @@
 #include "impeller/renderer/backend/vulkan/debug_report_vk.h"
 #include "impeller/renderer/backend/vulkan/descriptor_pool_vk.h"
 #include "impeller/renderer/backend/vulkan/fence_waiter_vk.h"
+#include "impeller/renderer/backend/vulkan/formats_vk.h"
 #include "impeller/renderer/backend/vulkan/gpu_tracer_vk.h"
 #include "impeller/renderer/backend/vulkan/resource_manager_vk.h"
 #include "impeller/renderer/backend/vulkan/surface_context_vk.h"
@@ -540,6 +543,18 @@ void ContextVK::Setup(DeviceSelection selection) {
   /// debug messengers have had a chance to be set up.
   ///
   SetDebugName(GetDevice(), device_holder_->device.get(), "ImpellerDevice");
+
+  if (driver_info_ && driver_info_->GetVendor() == VendorVK::kARM &&
+      raster_message_loop_) {
+    raster_message_loop_->GetTaskRunner()->PostTask(
+        [weak_context = weak_from_this()]() {
+          auto context = weak_context.lock();
+          if (!context) {
+            return;
+          }
+          context->PrewarmTransferPipelinesIfNeeded();
+        });
+  }
 }
 
 void ContextVK::SetOffscreenFormat(PixelFormat pixel_format) {
@@ -793,6 +808,214 @@ void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
   }
 
   auto pass = builder.Build(GetDevice());
+}
+
+void ContextVK::PrewarmTransferPipelinesIfNeeded() const {
+  if (!prewarm_transfer_pipelines_flag_) {
+    return;
+  }
+  std::call_once(*prewarm_transfer_pipelines_flag_, [this]() {
+    TRACE_EVENT0("impeller", "PrewarmTransferPipelines");
+    std::shared_ptr<DeviceHolderImpl> holder = device_holder_;
+    if (!holder || !holder->GetDevice() || !holder->GetPhysicalDevice() ||
+        !device_capabilities_ || !queues_.graphics_queue) {
+      return;
+    }
+    const vk::Device& device = holder->GetDevice();
+    const vk::PhysicalDeviceMemoryProperties mem_props =
+        holder->GetPhysicalDevice().getMemoryProperties();
+    if (mem_props.memoryTypeCount == 0u) {
+      return;
+    }
+
+    auto find_memory_type =
+        [&mem_props](uint32_t type_bits,
+                     vk::MemoryPropertyFlags required) -> int32_t {
+      for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) != 0u &&
+            (mem_props.memoryTypes[i].propertyFlags & required) == required) {
+          return static_cast<int32_t>(i);
+        }
+      }
+      for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) != 0u) {
+          return static_cast<int32_t>(i);
+        }
+      }
+      return -1;
+    };
+
+    std::vector<vk::UniqueDeviceMemory> memories;
+    std::vector<vk::UniqueImage> images;
+    vk::UniqueBuffer staging_buffer;
+
+    vk::BufferCreateInfo buf_info;
+    buf_info.size = 4096u;
+    buf_info.usage = vk::BufferUsageFlagBits::eTransferSrc;
+    buf_info.sharingMode = vk::SharingMode::eExclusive;
+    auto [buf_res, buf] = device.createBufferUnique(buf_info);
+    if (buf_res != vk::Result::eSuccess || !buf) {
+      return;
+    }
+    staging_buffer = std::move(buf);
+
+    vk::MemoryRequirements buf_reqs =
+        device.getBufferMemoryRequirements(staging_buffer.get());
+    int32_t buf_mem_idx = find_memory_type(
+        buf_reqs.memoryTypeBits, vk::MemoryPropertyFlagBits::eHostVisible);
+    if (buf_mem_idx < 0) {
+      return;
+    }
+    vk::MemoryAllocateInfo buf_alloc_info;
+    buf_alloc_info.allocationSize = std::max<vk::DeviceSize>(buf_reqs.size, 1u);
+    buf_alloc_info.memoryTypeIndex = static_cast<uint32_t>(buf_mem_idx);
+    auto [buf_mem_res, buf_mem] = device.allocateMemoryUnique(buf_alloc_info);
+    if (buf_mem_res != vk::Result::eSuccess || !buf_mem) {
+      return;
+    }
+    if (device.bindBufferMemory(staging_buffer.get(), buf_mem.get(), 0u) !=
+        vk::Result::eSuccess) {
+      return;
+    }
+    memories.push_back(std::move(buf_mem));
+
+    const PixelFormat alpha_fmt =
+        device_capabilities_->GetDefaultGlyphAtlasFormat();
+    const std::array<PixelFormat, 2> target_formats = {
+        alpha_fmt, PixelFormat::kR8G8B8A8UNormInt};
+    const vk::ImageUsageFlags image_usage =
+        vk::ImageUsageFlagBits::eSampled |
+        vk::ImageUsageFlagBits::eTransferSrc |
+        vk::ImageUsageFlagBits::eTransferDst;
+
+    for (size_t i = 0; i < target_formats.size(); ++i) {
+      if (i == 1u && target_formats[1] == target_formats[0]) {
+        continue;
+      }
+      const vk::Format vk_format = ToVKImageFormat(target_formats[i]);
+      if (vk_format == vk::Format::eUndefined) {
+        continue;
+      }
+      vk::ImageCreateInfo img_info;
+      img_info.imageType = vk::ImageType::e2D;
+      img_info.format = vk_format;
+      img_info.extent = vk::Extent3D{16u, 16u, 1u};
+      img_info.mipLevels = 1u;
+      img_info.arrayLayers = 1u;
+      img_info.samples = vk::SampleCountFlagBits::e1;
+      img_info.tiling = vk::ImageTiling::eOptimal;
+      img_info.usage = image_usage;
+      img_info.sharingMode = vk::SharingMode::eExclusive;
+      img_info.initialLayout = vk::ImageLayout::eUndefined;
+
+      auto [img_res, img] = device.createImageUnique(img_info);
+      if (img_res != vk::Result::eSuccess || !img) {
+        continue;
+      }
+      vk::MemoryRequirements img_reqs =
+          device.getImageMemoryRequirements(img.get());
+      int32_t img_mem_idx = find_memory_type(
+          img_reqs.memoryTypeBits, vk::MemoryPropertyFlagBits::eDeviceLocal);
+      if (img_mem_idx < 0) {
+        continue;
+      }
+      vk::MemoryAllocateInfo img_alloc_info;
+      img_alloc_info.allocationSize =
+          std::max<vk::DeviceSize>(img_reqs.size, 1u);
+      img_alloc_info.memoryTypeIndex = static_cast<uint32_t>(img_mem_idx);
+      auto [img_mem_res, img_mem] = device.allocateMemoryUnique(img_alloc_info);
+      if (img_mem_res != vk::Result::eSuccess || !img_mem) {
+        continue;
+      }
+      if (device.bindImageMemory(img.get(), img_mem.get(), 0u) !=
+          vk::Result::eSuccess) {
+        continue;
+      }
+      memories.push_back(std::move(img_mem));
+      images.push_back(std::move(img));
+    }
+
+    if (images.empty()) {
+      return;
+    }
+
+    vk::CommandPoolCreateInfo pool_info;
+    pool_info.queueFamilyIndex = queues_.graphics_queue->GetIndex().family;
+    pool_info.flags = vk::CommandPoolCreateFlagBits::eTransient;
+    auto [pool_res, cmd_pool] = device.createCommandPoolUnique(pool_info);
+    if (pool_res != vk::Result::eSuccess || !cmd_pool) {
+      return;
+    }
+
+    vk::CommandBufferAllocateInfo cb_info;
+    cb_info.commandPool = cmd_pool.get();
+    cb_info.level = vk::CommandBufferLevel::ePrimary;
+    cb_info.commandBufferCount = 1u;
+    auto [cb_res, cmd_buffers] = device.allocateCommandBuffersUnique(cb_info);
+    if (cb_res != vk::Result::eSuccess || cmd_buffers.empty()) {
+      return;
+    }
+    const vk::CommandBuffer& cmd = cmd_buffers[0].get();
+
+    vk::CommandBufferBeginInfo begin_info;
+    begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+    if (cmd.begin(begin_info) != vk::Result::eSuccess) {
+      return;
+    }
+
+    const vk::ImageSubresourceRange full_range(
+        vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u);
+    const vk::ImageSubresourceLayers color_layer(
+        vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u);
+
+    for (const auto& img : images) {
+      vk::ImageMemoryBarrier to_dst;
+      to_dst.srcAccessMask = {};
+      to_dst.dstAccessMask = vk::AccessFlagBits::eShaderRead |
+                             vk::AccessFlagBits::eTransferWrite;
+      to_dst.oldLayout = vk::ImageLayout::eUndefined;
+      to_dst.newLayout = vk::ImageLayout::eTransferDstOptimal;
+      to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_dst.image = img.get();
+      to_dst.subresourceRange = full_range;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                          vk::PipelineStageFlagBits::eFragmentShader |
+                              vk::PipelineStageFlagBits::eTransfer,
+                          {}, nullptr, nullptr, to_dst);
+
+      vk::BufferImageCopy full_copy;
+      full_copy.bufferOffset = 0u;
+      full_copy.bufferRowLength = 0u;
+      full_copy.bufferImageHeight = 0u;
+      full_copy.imageSubresource = color_layer;
+      full_copy.imageOffset = vk::Offset3D{0, 0, 0};
+      full_copy.imageExtent = vk::Extent3D{16u, 16u, 1u};
+      cmd.copyBufferToImage(staging_buffer.get(), img.get(),
+                            vk::ImageLayout::eTransferDstOptimal, full_copy);
+
+      vk::BufferImageCopy sub_copy = full_copy;
+      sub_copy.imageOffset = vk::Offset3D{1, 1, 0};
+      sub_copy.imageExtent = vk::Extent3D{7u, 7u, 1u};
+      cmd.copyBufferToImage(staging_buffer.get(), img.get(),
+                            vk::ImageLayout::eTransferDstOptimal, sub_copy);
+
+      vk::ImageMemoryBarrier to_read;
+      to_read.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      to_read.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+      to_read.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+      to_read.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+      to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_read.image = img.get();
+      to_read.subresourceRange = full_range;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                          vk::PipelineStageFlagBits::eFragmentShader, {},
+                          nullptr, nullptr, to_read);
+    }
+
+    [[maybe_unused]] auto end_res = cmd.end();
+  });
 }
 
 void ContextVK::DisposeThreadLocalCachedResources() {
