@@ -219,14 +219,25 @@ static absl::StatusOr<ISize> ComputeNextAtlasSize(
     std::vector<Rect>& glyph_positions,
     const std::vector<Rect>& glyph_sizes,
     size_t glyph_index_start,
-    int64_t max_texture_height) {
+    int64_t max_texture_height,
+    GlyphAtlas::Type type) {
   // Because we can't grow the skyline packer horizontally, pick a reasonable
-  // large width for all atlases.
+  // large width for all atlases. Color bitmap atlases (RGBA8888, 4 bytes/pixel)
+  // are 4x heavier per pixel than R8 alpha atlases and typically hold far fewer
+  // glyphs on startup. Starting at 4096x128 (2 MiB vs 16 MiB) avoids a
+  // dedicated 16 MiB allocation while holding ~53-80 emoji before doubling
+  // vertically via blit-only growth and preserving full 4096 x max_height
+  // capacity.
   static constexpr int64_t kAtlasWidth = 4096;
   static constexpr int64_t kMinAtlasHeight = 1024;
+  static constexpr int64_t kMinColorAtlasHeight = 128;
 
-  ISize current_size = ISize(kAtlasWidth, kMinAtlasHeight);
-  if (atlas_context->GetAtlasSize().height > current_size.height) {
+  const int64_t min_atlas_height = type == GlyphAtlas::Type::kColorBitmap
+                                       ? kMinColorAtlasHeight
+                                       : kMinAtlasHeight;
+
+  ISize current_size = ISize(kAtlasWidth, min_atlas_height);
+  if (atlas_context->GetAtlasSize().height >= current_size.height) {
     current_size.height = atlas_context->GetAtlasSize().height * 2;
   }
 
@@ -739,7 +750,8 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
                            glyph_positions,      //
                            glyph_sizes,          //
                            first_missing_index,  //
-                           max_texture_height    //
+                           max_texture_height,   //
+                           type                  //
       );
   if (!next_atlas_size.ok()) {
     FML_DLOG(INFO) << "Failed to grow glyph atlas: "
