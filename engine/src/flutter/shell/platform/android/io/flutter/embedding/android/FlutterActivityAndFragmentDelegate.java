@@ -13,6 +13,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -33,6 +35,7 @@ import io.flutter.embedding.engine.FlutterEngineGroup;
 import io.flutter.embedding.engine.FlutterEngineGroupCache;
 import io.flutter.embedding.engine.FlutterShellArgs;
 import io.flutter.embedding.engine.dart.DartExecutor;
+import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
 import io.flutter.plugin.platform.PlatformPlugin;
 import io.flutter.plugin.view.SensitiveContentPlugin;
@@ -107,6 +110,10 @@ import java.util.List;
           host.onFlutterUiDisplayed();
           isFlutterUiDisplayed = true;
           isFirstFrameRendered = true;
+          final PlatformPlugin plugin = platformPlugin;
+          if (plugin != null) {
+            new Handler(Looper.getMainLooper()).post(plugin::flushPendingTaskDescription);
+          }
         }
 
         @Override
@@ -221,6 +228,13 @@ import java.util.List;
     // `Activity` reference. See https://github.com/flutter/flutter/issues/164945.
     final Activity hostActivity = host.getActivity();
     platformPlugin = host.providePlatformPlugin(hostActivity, flutterEngine);
+    final FlutterRenderer renderer = flutterEngine != null ? flutterEngine.getRenderer() : null;
+    if (platformPlugin != null
+        && !isFirstFrameRendered
+        && renderer != null
+        && !renderer.isDisplayingFlutterUi()) {
+      platformPlugin.setDeferTaskDescriptionUntilFirstFrame(true);
+    }
     sensitiveContentPlugin = host.provideSensitiveContentPlugin(hostActivity, flutterEngine);
 
     host.configureFlutterEngine(flutterEngine);

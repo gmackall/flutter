@@ -9,6 +9,7 @@ import static io.flutter.Build.API_LEVELS;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.ContentObserver;
 import android.graphics.Insets;
@@ -154,6 +155,8 @@ public class FlutterView extends FrameLayout
 
   // Provides access to foldable/hinge information
   @Nullable private WindowInfoRepositoryCallbackAdapterWrapper windowInfoRepo;
+  private boolean windowInfoListenerDeferred = false;
+  @Nullable private static volatile Boolean cachedHasHingeSensor;
   // Directly implemented View behavior that communicates with Flutter.
   private final FlutterRenderer.ViewportMetrics viewportMetrics =
       new FlutterRenderer.ViewportMetrics();
@@ -220,6 +223,18 @@ public class FlutterView extends FrameLayout
 
           for (FlutterUiDisplayListener listener : flutterUiDisplayListeners) {
             listener.onFlutterUiDisplayed();
+          }
+          if (windowInfoListenerDeferred && isAttachedToWindow() && windowInfoRepo == null) {
+            windowInfoListenerDeferred = false;
+            if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+              new Handler(Looper.getMainLooper())
+                  .post(
+                      () -> {
+                        if (isAttachedToWindow() && windowInfoRepo == null) {
+                          registerWindowInfoListener();
+                        }
+                      });
+            }
           }
         }
 
@@ -556,15 +571,26 @@ public class FlutterView extends FrameLayout
     }
   }
 
-  /**
-   * Invoked when this is attached to the window.
-   *
-   * <p>We register for {@link androidx.window.layout.WindowInfoTracker} updates.
-   */
-  @Override
+  private static boolean hasHardwareHingeSensor(@NonNull Context context) {
+    final Boolean cached = cachedHasHingeSensor;
+    if (cached != null) {
+      return cached;
+    }
+    boolean result = false;
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_30) {
+      try {
+        final PackageManager pm = context.getPackageManager();
+        result = pm != null && pm.hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE);
+      } catch (Throwable ignored) {
+        result = false;
+      }
+    }
+    cachedHasHingeSensor = result;
+    return result;
+  }
+
   @RequiresApi(API_LEVELS.API_28)
-  protected void onAttachedToWindow() {
-    super.onAttachedToWindow();
+  private void registerWindowInfoListener() {
     this.windowInfoRepo = createWindowInfoRepo();
     Activity activity = ViewUtils.getActivity(getContext());
     if (windowInfoRepo != null && activity != null) {
@@ -578,12 +604,32 @@ public class FlutterView extends FrameLayout
   }
 
   /**
+   * Invoked when this is attached to the window.
+   *
+   * <p>We register for {@link androidx.window.layout.WindowInfoTracker} updates.
+   */
+  @Override
+  @RequiresApi(API_LEVELS.API_28)
+  protected void onAttachedToWindow() {
+    super.onAttachedToWindow();
+    if (!isFlutterUiDisplayed
+        && Build.VERSION.SDK_INT >= API_LEVELS.API_30
+        && !hasHardwareHingeSensor(getContext())) {
+      windowInfoListenerDeferred = true;
+    } else {
+      windowInfoListenerDeferred = false;
+      registerWindowInfoListener();
+    }
+  }
+
+  /**
    * Invoked when this is detached from the window.
    *
    * <p>We unregister from {@link androidx.window.layout.WindowInfoTracker} updates.
    */
   @Override
   protected void onDetachedFromWindow() {
+    windowInfoListenerDeferred = false;
     if (windowInfoRepo != null && windowInfoListener != null) {
       windowInfoRepo.removeWindowLayoutInfoListener(windowInfoListener);
     }

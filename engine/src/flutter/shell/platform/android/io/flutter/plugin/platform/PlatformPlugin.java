@@ -44,6 +44,8 @@ public class PlatformPlugin {
   private PlatformChannel.SystemChromeStyle currentTheme;
   private int mEnabledOverlays;
   private boolean isEdgeToEdge = false;
+  private boolean deferTaskDescriptionUntilFirstFrame = false;
+  @Nullable private PlatformChannel.AppSwitcherDescription pendingTaskDescription;
   private static final String TAG = "PlatformPlugin";
 
   /**
@@ -180,6 +182,29 @@ public class PlatformPlugin {
    */
   public void destroy() {
     this.platformChannel.setPlatformMessageHandler(null);
+    this.pendingTaskDescription = null;
+    this.deferTaskDescriptionUntilFirstFrame = false;
+  }
+
+  /**
+   * Defers {@link Activity#setTaskDescription} Binder IPCs during cold start until the first
+   * Flutter frame is displayed. Task descriptions only affect Android's Recents overview card.
+   */
+  public void setDeferTaskDescriptionUntilFirstFrame(boolean defer) {
+    this.deferTaskDescriptionUntilFirstFrame = defer;
+    if (!defer) {
+      flushPendingTaskDescription();
+    }
+  }
+
+  /** Applies any task description deferred during first-frame startup. */
+  public void flushPendingTaskDescription() {
+    this.deferTaskDescriptionUntilFirstFrame = false;
+    final PlatformChannel.AppSwitcherDescription description = this.pendingTaskDescription;
+    this.pendingTaskDescription = null;
+    if (description != null && !activity.isDestroyed() && !activity.isFinishing()) {
+      applyTaskDescription(description);
+    }
   }
 
   private void playSystemSound(@NonNull PlatformChannel.SoundType soundType) {
@@ -234,6 +259,15 @@ public class PlatformPlugin {
   @SuppressWarnings("deprecation")
   private void setSystemChromeApplicationSwitcherDescription(
       PlatformChannel.AppSwitcherDescription description) {
+    if (deferTaskDescriptionUntilFirstFrame) {
+      pendingTaskDescription = description;
+      return;
+    }
+    applyTaskDescription(description);
+  }
+
+  @SuppressWarnings("deprecation")
+  private void applyTaskDescription(PlatformChannel.AppSwitcherDescription description) {
     if (Build.VERSION.SDK_INT < API_LEVELS.API_28) {
       activity.setTaskDescription(
           new TaskDescription(description.label, /* icon= */ null, description.color));
