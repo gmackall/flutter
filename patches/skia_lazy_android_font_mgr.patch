@@ -1,0 +1,529 @@
+--- a/src/ports/SkFontHost_FreeType.cpp
++++ b/src/ports/SkFontHost_FreeType.cpp
+@@ -237,6 +237,21 @@
+     FT_UShort fFTPaletteEntryCount = 0;
+     std::unique_ptr<SkColor[]> fSkPalette;
+ 
++    // Last outline glyph loaded into fFace->glyph (protected by f_t_mutex()).
++    // Avoids re-running FT_Load_Glyph (auto-hinting + variable-font delta
++    // interpolation) across back-to-back generateMetrics/generateImage calls
++    // and across subpixel variants of the same glyph ID.
++    struct LastLoadedOutline {
++        FT_Size ftSize = nullptr;
++        FT_UInt glyphID = 0;
++        FT_Int32 loadFlags = 0;
++        FT_Matrix matrix22 = {0, 0, 0, 0};
++        bool manualFTTransform = false;
++        bool degenerateMatrix = false;
++        bool valid = false;
++    };
++    LastLoadedOutline fLastOutline;
++
+     static std::unique_ptr<FaceRec> Make(const SkTypeface_FreeType* typeface);
+     ~FaceRec();
+ 
+@@ -1145,6 +1160,10 @@
+ SkScalerContext_FreeType::~SkScalerContext_FreeType() {
+     SkAutoMutexExclusive  ac(f_t_mutex());
+ 
++    if (fFaceRec && fFaceRec->fLastOutline.ftSize == fFTSize) {
++        fFaceRec->fLastOutline.valid = false;
++    }
++
+     if (fFTSize != nullptr) {
+         FT_Done_Size(fFTSize);
+     }
+@@ -1185,6 +1204,28 @@
+ 
+ FT_Error SkScalerContext_FreeType::loadGlyph(FT_UInt glyphID, FT_Int32 flags) {
+     f_t_mutex().assertHeld();
++    const FT_Int32 normalizedFlags = flags & ~FT_LOAD_BITMAP_METRICS_ONLY;
++    const bool canUseOutlineCache =
++            fFaceRec != nullptr && (flags & FT_LOAD_RENDER) == 0 &&
++            (flags & FT_LOAD_IGNORE_TRANSFORM) == 0;
++    if (canUseOutlineCache) {
++        const auto& cached = fFaceRec->fLastOutline;
++        if (cached.valid && fFace->glyph != nullptr &&
++            fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE &&
++            cached.ftSize == fFTSize && cached.glyphID == glyphID &&
++            cached.loadFlags == normalizedFlags &&
++            cached.manualFTTransform == fManualFTTransform &&
++            cached.degenerateMatrix == fDegenerateMatrix &&
++            cached.matrix22.xx == fMatrix22.xx &&
++            cached.matrix22.xy == fMatrix22.xy &&
++            cached.matrix22.yx == fMatrix22.yx &&
++            cached.matrix22.yy == fMatrix22.yy) {
++            return 0;
++        }
++    }
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+     FT_Error err = FT_Load_Glyph(fFace, glyphID, flags);
+     if (err == 0 && fManualFTTransform && !(flags & FT_LOAD_IGNORE_TRANSFORM)) {
+         if (fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+@@ -1192,6 +1233,17 @@
+         }
+         FT_Vector_Transform(&fFace->glyph->advance, &fMatrix22);
+     }
++    if (err == 0 && canUseOutlineCache && fFace->glyph != nullptr &&
++        fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
++        auto& cached = fFaceRec->fLastOutline;
++        cached.ftSize = fFTSize;
++        cached.glyphID = glyphID;
++        cached.loadFlags = normalizedFlags;
++        cached.matrix22 = fMatrix22;
++        cached.manualFTTransform = fManualFTTransform;
++        cached.degenerateMatrix = fDegenerateMatrix;
++        cached.valid = true;
++    }
+     return err;
+ }
+ 
+@@ -1309,6 +1361,9 @@
+     // Traverse the glyph graph with a focus on measuring the required bounding box.
+     // The call to computeColrV1GlyphBoundingBox may modify the face.
+     // Reset the face to load the base glyph for metrics.
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+     if (!SkScalerContextFTUtils::computeColrV1GlyphBoundingBox(fFace, glyphID, bounds) ||
+         this->setupSize()) {
+         return false;
+@@ -1520,6 +1575,7 @@
+         canvas.translate(-glyph.left(), -glyph.top());
+ 
+         SkSpan<SkColor> palette(fFaceRec->fSkPalette.get(), fFaceRec->fFTPaletteEntryCount);
++        fFaceRec->fLastOutline.valid = false;
+         if (glyph.extraBits() == ScalerContextBits::COLRv0) {
+ #ifdef FT_COLOR_H
+             fUtils.drawCOLRv0Glyph(fFace, glyph, fLoadGlyphFlags, palette, &canvas);
+@@ -1555,6 +1611,11 @@
+     }
+ 
+     fUtils.generateGlyphImage(fFace, glyph, imageBuffer, *bitmapMatrix, fPreBlend);
++    if (fFaceRec != nullptr &&
++        (glyph.maskFormat() == SkMask::kLCD16_Format ||
++         fFace->glyph->format != FT_GLYPH_FORMAT_OUTLINE)) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+ }
+ 
+ sk_sp<SkDrawable> SkScalerContext_FreeType::generateDrawable(const SkGlyph& glyph) {
+@@ -1569,6 +1630,9 @@
+     if (this->setupSize()) {
+         return nullptr;
+     }
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+ 
+ #if defined(FT_COLOR_H) || defined(TT_SUPPORT_COLRV1) || defined(FT_CONFIG_OPTION_SVG)
+     if (glyph.extraBits() == ScalerContextBits::COLRv0 ||
+@@ -1828,6 +1892,10 @@
+         return false;
+     }
+ 
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
++
+     if (glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+         const FT_Pos strength = FT_MulFix(face->units_per_EM, face->size->metrics.y_scale)
+                                 / SK_OUTLINE_EMBOLDEN_DIVISOR;
+--- a/src/ports/SkFontHost_FreeType_common.cpp
++++ b/src/ports/SkFontHost_FreeType_common.cpp
+@@ -1774,12 +1774,15 @@
+                     translatedYMin < -kMaxOutlineCoord || translatedYMax > kMaxOutlineCoord) {
+                     return;
+                 }
++                const int savedOutlineFlags = outline->flags;
+                 if (translatedXMin < 0 || translatedYMin < 0 || translatedXMax > targetWidth ||
+                     translatedYMax > targetHeight) {
+                     outline->flags &= ~FT_OUTLINE_HIGH_PRECISION;
+                 }
+ 
+-                FT_Outline_Translate(outline, SkToS32(xShift), SkToS32(yShift));
++                const FT_Pos tx = SkToS32(xShift);
++                const FT_Pos ty = SkToS32(yShift);
++                FT_Outline_Translate(outline, tx, ty);
+ 
+                 FT_Bitmap target;
+                 target.width = glyph.width();
+@@ -1790,6 +1793,12 @@
+                 target.num_grays = 256;
+ 
+                 FT_Outline_Get_Bitmap(face->glyph->library, outline, &target);
++
++                // Restore the outline to its exact pre-translated state so
++                // SkScalerContext_FreeType can reuse fFace->glyph across
++                // subpixel variants without re-running FT_Load_Glyph.
++                FT_Outline_Translate(outline, -tx, -ty);
++                outline->flags = savedOutlineFlags;
+                 if constexpr (kSkShowTextBlitCoverage) {
+                     if (glyph.maskFormat() == SkMask::kBW_Format) {
+                         for (unsigned y = 0; y < target.rows; y += 2) {
+--- a/modules/skshaper/src/SkShaper_harfbuzz.cpp
++++ b/modules/skshaper/src/SkShaper_harfbuzz.cpp
+@@ -208,6 +208,41 @@
+     (HB_VERSION_MAJOR == (x) && HB_VERSION_MINOR >  (y)) || \
+     (HB_VERSION_MAJOR == (x) && HB_VERSION_MINOR == (y) && HB_VERSION_MICRO >= (z))
+ 
++hb_font_funcs_t* skhb_get_ot_fast_font_funcs() {
++    static hb_font_funcs_t* const funcs = [] {
++        // Inherit lock-free OpenType nominal_glyph(s) and glyph_h_advance(s)
++        // directly from the parent hb_ot_font (reading cmap/hmtx/HVAR without
++        // calling FreeType FT_Load_Glyph or allocating throwaway 1x SkStrikes).
++        // Keep skhb_glyph_extents for fallback mark positioning.
++        hb_font_funcs_t* const funcs = hb_font_funcs_create();
++        hb_font_funcs_set_glyph_extents_func(funcs, skhb_glyph_extents, nullptr, nullptr);
++        hb_font_funcs_make_immutable(funcs);
++        return funcs;
++    }();
++    SkASSERT(funcs);
++    return funcs;
++}
++
++static hb_user_data_key_t gOtFastMetricsKey;
++static void* const kOtFastMetricsEligible = reinterpret_cast<void*>(1);
++
++bool can_use_ot_fast_metrics(const SkFont& font, const HBFont& typefaceFont) {
++    // Both kNone and kSlight produce linear (unhinted) horizontal advances in
++    // SkScalerContext_FreeType (linearMetrics = true -> linearHoriAdvance),
++    // matching HarfBuzz's native OpenType hmtx + HVAR reader without invoking
++    // FT_Load_Glyph / af_latin_metrics_init / gvar outline interpolation.
++    const SkFontHinting hinting = font.getHinting();
++    if ((hinting != SkFontHinting::kNone && hinting != SkFontHinting::kSlight) ||
++        !font.isSubpixel() ||
++        font.isEmbolden() ||
++        font.getScaleX() != 1.0f ||
++        font.getSkewX() != 0.0f) {
++        return false;
++    }
++    hb_face_t* face = hb_font_get_face(typefaceFont.get());
++    return face && hb_face_get_user_data(face, &gOtFastMetricsKey) == kOtFastMetricsEligible;
++}
++
+ hb_font_funcs_t* skhb_get_font_funcs() {
+     static hb_font_funcs_t* const funcs = []{
+         // HarfBuzz will use the default (parent) implementation if they aren't set.
+@@ -300,7 +335,15 @@
+     if (!face) {
+         return nullptr;
+     }
+-    hb_face_set_upem(face.get(), typeface.getUnitsPerEm());
++    // HarfBuzz already parses unitsPerEm directly from the SFNT 'head' table
++    // without touching FreeType or gFTMutex. Only query typeface.getUnitsPerEm()
++    // when the face has no valid SFNT 'head' table.
++    hb_blob_t* headTable = hb_face_reference_table(face.get(), HB_TAG('h', 'e', 'a', 'd'));
++    const bool hasHeadTable = headTable != nullptr && hb_blob_get_length(headTable) >= 20;
++    hb_blob_destroy(headTable);
++    if (!hasHeadTable) {
++        hb_face_set_upem(face.get(), typeface.getUnitsPerEm());
++    }
+ 
+     SkDEBUGCODE(
+         hb_face_set_user_data(face.get(), &gDataIdKey, const_cast<SkTypeface*>(&typeface),
+@@ -333,6 +376,23 @@
+         }
+     }
+ 
++    // Mark scalable OpenType/TrueType faces with hmtx+cmap outlines and no
++    // bitmap strikes as eligible for lock-free hb_ot_font shaping when hinting
++    // is off and subpixel positioning is enabled.
++    const bool has_hmtx = typeface.getTableSize(SkSetFourByteTag('h', 'm', 't', 'x')) > 0;
++    const bool has_cmap = typeface.getTableSize(SkSetFourByteTag('c', 'm', 'a', 'p')) > 0;
++    const bool has_outlines = typeface.getTableSize(SkSetFourByteTag('g', 'l', 'y', 'f')) > 0 ||
++                              typeface.getTableSize(SkSetFourByteTag('C', 'F', 'F', ' ')) > 0 ||
++                              typeface.getTableSize(SkSetFourByteTag('C', 'F', 'F', '2')) > 0;
++    const bool has_bitmap_strike =
++        typeface.getTableSize(SkSetFourByteTag('C', 'B', 'D', 'T')) > 0 ||
++        typeface.getTableSize(SkSetFourByteTag('s', 'b', 'i', 'x')) > 0 ||
++        typeface.getTableSize(SkSetFourByteTag('E', 'B', 'D', 'T')) > 0;
++    if (has_hmtx && has_cmap && has_outlines && !has_bitmap_strike) {
++        hb_face_set_user_data(face.get(), &gOtFastMetricsKey, kOtFastMetricsEligible, nullptr, true);
++    }
++
++    hb_font_make_immutable(otFont.get());
+     return otFont;
+ }
+ 
+@@ -346,7 +406,10 @@
+     // Creating a sub font means that non-available functions
+     // are found from the parent.
+     HBFont skFont(hb_font_create_sub_font(typefaceFont.get()));
+-    hb_font_set_funcs(skFont.get(), skhb_get_font_funcs(),
++    hb_font_funcs_t* funcs = can_use_ot_fast_metrics(font, typefaceFont)
++                                 ? skhb_get_ot_fast_font_funcs()
++                                 : skhb_get_font_funcs();
++    hb_font_set_funcs(skFont.get(), funcs,
+                       reinterpret_cast<void *>(new SkFont(font)),
+                       [](void* user_data){ delete reinterpret_cast<SkFont*>(user_data); });
+     int scale = skhb_position(font.getSize());
+@@ -715,7 +778,8 @@
+                     const ScriptRunIterator&,
+                     const FontRunIterator&,
+                     const Feature*, size_t featuresSize,
+-                    float textTracking) const;
++                    float textTracking,
++                    bool computeVisualBounds = true) const;
+ private:
+     const sk_sp<SkFontMgr> fFontMgr; // for fallback
+     HBBuffer               fBuffer;
+@@ -1356,7 +1420,8 @@
+         runs.emplace_back(shape(utf8, utf8Bytes,
+                                 utf8Start, utf8End,
+                                 bidi, language, script, font,
+-                                features, featuresSize, textTracking));
++                                features, featuresSize, textTracking,
++                                /*computeVisualBounds=*/false));
+     }
+ 
+     handler->beginLine();
+@@ -1431,7 +1496,8 @@
+                                   const ScriptRunIterator& script,
+                                   const FontRunIterator& font,
+                                   Feature const * const features, size_t const featuresSize,
+-                                  float const textTracking) const
++                                  float const textTracking,
++                                  bool const computeVisualBounds) const
+ {
+     size_t utf8runLength = utf8End - utf8Start;
+     ShapedRun run(RunHandler::Range(utf8Start - utf8, utf8runLength),
+@@ -1544,13 +1610,16 @@
+                     std::unique_ptr<ShapedGlyph[]>(new ShapedGlyph[len]), len);
+ 
+     // Undo skhb_position with (1.0/(1<<16)) and scale as needed.
+-    AutoSTArray<32, SkGlyphID> glyphIDs(len);
+-    for (unsigned i = 0; i < len; i++) {
+-        glyphIDs[i] = info[i].codepoint;
++    AutoSTArray<32, SkRect> glyphBounds;
++    if (computeVisualBounds) {
++        AutoSTArray<32, SkGlyphID> glyphIDs(len);
++        for (unsigned i = 0; i < len; i++) {
++            glyphIDs[i] = info[i].codepoint;
++        }
++        glyphBounds.reset(len);
++        SkPaint p;
++        run.fFont.getBounds(glyphIDs, glyphBounds, &p);
+     }
+-    AutoSTArray<32, SkRect> glyphBounds(len);
+-    SkPaint p;
+-    run.fFont.getBounds(glyphIDs, glyphBounds, &p);
+ 
+     double SkScalarFromHBPosX = +(1.52587890625e-5) * run.fFont.getScaleX();
+     double SkScalarFromHBPosY = -(1.52587890625e-5);  // HarfBuzz y-up, Skia y-down
+@@ -1568,7 +1637,7 @@
+         glyph.fAdvance.fX = pos[i].x_advance * SkScalarFromHBPosX + trackingAdvance;
+         glyph.fAdvance.fY = pos[i].y_advance * SkScalarFromHBPosY;
+ 
+-        glyph.fHasVisual = !glyphBounds[i].isEmpty(); //!font->currentTypeface()->glyphBoundsAreZero(glyph.fID);
++        glyph.fHasVisual = computeVisualBounds ? !glyphBounds[i].isEmpty() : false;
+ #if SK_HB_VERSION_CHECK(1, 5, 0)
+         glyph.fUnsafeToBreak = info[i].mask & HB_GLYPH_FLAG_UNSAFE_TO_BREAK;
+ #else
+--- a/modules/skparagraph/src/Run.cpp
++++ b/modules/skparagraph/src/Run.cpp
+@@ -12,6 +12,8 @@
+ #include "src/core/SkFloatBits.h"
+ #include "src/core/SkUTF.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <cstring>
+ #include <new>
+ 
+@@ -134,13 +136,65 @@
+ 
+ void Run::copyTo(SkTextBlobBuilder& builder, size_t pos, size_t size) const {
+     SkASSERT(pos + size <= this->size());
+-    const auto& blobBuffer = builder.allocRunPos(fFont, SkToInt(size));
++    const SkPoint* positions = fGlyphData->positions();
++    const SkPoint* offsets = fGlyphData->offsets();
++    const bool hasJustification = !fJustificationShifts.empty();
++
++    // Variable fonts (e.g. Android's Roboto[wdth,wght].ttf) mark head.bbox with
++    // kBoundsInvalid_Flag, causing SkTextBlobBuilder::ConservativeRunBounds to
++    // fall back to TightRunBounds (which creates a throwaway 1x SkStrike and
++    // calls FT_Load_Glyph + autohinting for every glyph on the UI thread).
++    // Supplying a generously padded conservative rect derived from the run's
++    // already-computed font metrics and glyph positions avoids that fallback
++    // while guaranteeing full containment across variation axes.
++    SkRect conservativeBounds;
++    const SkRect* explicitBounds = nullptr;
++    if (size > 0 && !fFontMetrics.hasBounds() &&
++        fFontMetrics.fTop < fFontMetrics.fBottom) {
++        SkPoint p0 = positions[pos];
++        if (hasJustification) {
++            p0.fX += fJustificationShifts[pos].fX;
++        }
++        if (offsets) {
++            p0 += offsets[pos];
++        }
++        SkScalar minX = p0.fX, maxX = p0.fX;
++        SkScalar minY = p0.fY, maxY = p0.fY;
++        for (size_t i = 1; i < size; ++i) {
++            SkPoint p = positions[i + pos];
++            if (hasJustification) {
++                p.fX += fJustificationShifts[i + pos].fX;
++            }
++            if (offsets) {
++                p += offsets[i + pos];
++            }
++            minX = std::min(minX, p.fX);
++            maxX = std::max(maxX, p.fX);
++            minY = std::min(minY, p.fY);
++            maxY = std::max(maxY, p.fY);
++        }
++        const SkScalar sz = fFont.getSize();
++        const SkScalar sx = std::abs(fFont.getScaleX());
++        const SkScalar fontMinX = std::min(fFontMetrics.fXMin * sx, 0.0f);
++        const SkScalar fontMaxX = std::max(fFontMetrics.fXMax * sx, sz * sx);
++        const SkScalar fontTop = std::min({fFontMetrics.fTop, fFontMetrics.fAscent, -sz});
++        const SkScalar fontBottom = std::max({fFontMetrics.fBottom, fFontMetrics.fDescent, sz * 0.5f});
++        const SkScalar padX = std::max(sz * 0.35f, (fontMaxX - fontMinX) * 0.25f) +
++                              std::abs(fFont.getSkewX()) * sz;
++        const SkScalar padY = std::max(sz * 0.25f, (fontBottom - fontTop) * 0.25f);
++        conservativeBounds.setLTRB(minX + fontMinX - padX, minY + fontTop - padY,
++                                   maxX + fontMaxX + padX, maxY + fontBottom + padY);
++        if (conservativeBounds.isFinite()) {
++            explicitBounds = &conservativeBounds;
++        }
++    }
++
++    const auto& blobBuffer = builder.allocRunPos(fFont, SkToInt(size), explicitBounds);
+     sk_careful_memcpy(blobBuffer.glyphs, fGlyphData->glyphs() + pos, size * sizeof(SkGlyphID));
+ 
+-    const SkPoint* offsets = fGlyphData->offsets();
+     for (size_t i = 0; i < size; ++i) {
+-        SkPoint point = fGlyphData->positions()[i + pos];
+-        if (!fJustificationShifts.empty()) {
++        SkPoint point = positions[i + pos];
++        if (hasJustification) {
+             point.fX += fJustificationShifts[i + pos].fX;
+         }
+         if (offsets) {
+--- a/src/core/SkFont.cpp
++++ b/src/core/SkFont.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "include/core/SkFontMetrics.h"
+ #include "include/core/SkFontTypes.h"
++#include "include/core/SkFourByteTag.h"
+ #include "include/core/SkMatrix.h"
+ #include "include/core/SkPaint.h"
+ #include "include/core/SkPath.h"
+@@ -22,8 +23,10 @@
+ #include "include/core/SkTypes.h"
+ #include "include/private/SkDebug.h"
+ #include "include/private/SkFloatingPoint.h"
++#include "include/private/SkMutex.h"
+ #include "include/private/SkTemplates.h"
+ #include "include/private/SkTo.h"
++#include <array>
+ #include "src/core/SkFontPriv.h"
+ #include "src/core/SkGlyph.h"
+ #include "src/core/SkMatrixPriv.h"
+@@ -319,15 +322,100 @@
+     return result;
+ }
+ 
+-SkScalar SkFont::getMetrics(SkFontMetrics* metrics) const {
++namespace {
+ 
+-    auto [strikeSpec, strikeToSourceScale] = SkStrikeSpec::MakeCanonicalized(*this, nullptr);
++struct ScalableFontMetricsCacheEntry {
++    SkTypefaceID id = 0;
++    bool cacheable = false;
++    SkFontMetrics canonicalMetrics{};
++};
++
++constexpr SkScalar kCanonicalFontMetricsSize = 256.0f;
++constexpr size_t kScalableFontMetricsCacheSize = 32;
++
++bool LookupScalableFontMetrics(SkTypeface* tf, SkScalar fontSize, SkFontMetrics* out) {
++    static SkMutex* mutex = new SkMutex();
++    static auto* entries = new std::array<ScalableFontMetricsCacheEntry, kScalableFontMetricsCacheSize>();
++    static size_t nextEvict = 0;
++
++    const SkTypefaceID id = tf->uniqueID();
++    {
++        SkAutoMutexExclusive lock(*mutex);
++        for (const auto& entry : *entries) {
++            if (entry.id == id) {
++                if (!entry.cacheable) {
++                    return false;
++                }
++                *out = entry.canonicalMetrics;
++                SkFontPriv::ScaleFontMetrics(out, fontSize / kCanonicalFontMetricsSize);
++                return true;
++            }
++        }
++    }
++
++    // Only cache real scalable SFNT/OpenType fonts without bitmap strike tables.
++    constexpr SkFontTableTag kHeadTag = SkSetFourByteTag('h', 'e', 'a', 'd');
++    constexpr SkFontTableTag kCbdtTag = SkSetFourByteTag('C', 'B', 'D', 'T');
++    constexpr SkFontTableTag kSbixTag = SkSetFourByteTag('s', 'b', 'i', 'x');
++    constexpr SkFontTableTag kEbdtTag = SkSetFourByteTag('E', 'B', 'D', 'T');
++    const bool isScalableSfnt =
++        tf->getTableSize(kHeadTag) >= 20 &&
++        tf->getTableSize(kCbdtTag) == 0 &&
++        tf->getTableSize(kSbixTag) == 0 &&
++        tf->getTableSize(kEbdtTag) == 0;
++
++    SkFontMetrics canonical{};
++    if (isScalableSfnt) {
++        SkFont canonicalFont(sk_ref_sp(tf), kCanonicalFontMetricsSize);
++        auto [strikeSpec, strikeToSourceScale] =
++            SkStrikeSpec::MakeCanonicalized(canonicalFont, nullptr);
++        auto cache = strikeSpec.findOrCreateStrike();
++        canonical = cache->getFontMetrics();
++        if (strikeToSourceScale != 1) {
++            SkFontPriv::ScaleFontMetrics(&canonical, strikeToSourceScale);
++        }
++    }
++
++    {
++        SkAutoMutexExclusive lock(*mutex);
++        for (const auto& entry : *entries) {
++            if (entry.id == id) {
++                if (!entry.cacheable) {
++                    return false;
++                }
++                *out = entry.canonicalMetrics;
++                SkFontPriv::ScaleFontMetrics(out, fontSize / kCanonicalFontMetricsSize);
++                return true;
++            }
++        }
++        (*entries)[nextEvict] = ScalableFontMetricsCacheEntry{id, isScalableSfnt, canonical};
++        nextEvict = (nextEvict + 1) % kScalableFontMetricsCacheSize;
++    }
+ 
++    if (!isScalableSfnt) {
++        return false;
++    }
++    *out = canonical;
++    SkFontPriv::ScaleFontMetrics(out, fontSize / kCanonicalFontMetricsSize);
++    return true;
++}
++
++}  // namespace
++
++SkScalar SkFont::getMetrics(SkFontMetrics* metrics) const {
+     SkFontMetrics storage;
+     if (nullptr == metrics) {
+         metrics = &storage;
+     }
+ 
++    SkTypeface* tf = this->getTypeface();
++    if (tf != nullptr && fSize > 0 && fScaleX == 1 && fSkewX == 0 &&
++        !this->isEmbolden() && LookupScalableFontMetrics(tf, fSize, metrics)) {
++        return metrics->fDescent - metrics->fAscent + metrics->fLeading;
++    }
++
++    auto [strikeSpec, strikeToSourceScale] = SkStrikeSpec::MakeCanonicalized(*this, nullptr);
++
+     auto cache = strikeSpec.findOrCreateStrike();
+     *metrics = cache->getFontMetrics();
+ 
