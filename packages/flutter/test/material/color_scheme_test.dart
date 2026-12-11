@@ -1228,6 +1228,82 @@ void main() {
       colorsMatchDynamicSchemeColors(schemeVariant, Brightness.light, 0.5); // Medium contrast
       colorsMatchDynamicSchemeColors(schemeVariant, Brightness.dark, 0.5);
     }
+
+    // Verify fast tonalSpot default-contrast path (including shared light/dark
+    // palette cache) matches SchemeTonalSpot bit-for-bit across diverse seeds.
+    const testSeeds = <Color>[
+      Color(0xFF000000),
+      Color(0xFFFFFFFF),
+      Color(0xFF808080),
+      Color(0xFFFF0000),
+      Color(0xFF00FF00),
+      Color(0xFF0000FF),
+      Colors.deepPurple,
+      Colors.indigo,
+      Colors.teal,
+      Colors.amber,
+      Color(0xFF6750A4),
+      Color(0xFF1A2B3C),
+    ];
+    for (final Color seed in testSeeds) {
+      for (final Brightness brightness in Brightness.values) {
+        final ColorScheme scheme = ColorScheme.fromSeed(
+          seedColor: seed,
+          brightness: brightness,
+        );
+        final DynamicScheme ref = SchemeTonalSpot(
+          sourceColorHct: Hct.fromInt(seed.toARGB32()),
+          isDark: brightness == Brightness.dark,
+          contrastLevel: 0.0,
+        );
+        expect(scheme.primary.toARGB32(), MaterialDynamicColors.primary.getArgb(ref));
+        expect(scheme.onPrimary.toARGB32(), MaterialDynamicColors.onPrimary.getArgb(ref));
+        expect(scheme.primaryContainer.toARGB32(), MaterialDynamicColors.primaryContainer.getArgb(ref));
+        expect(scheme.onPrimaryContainer.toARGB32(), MaterialDynamicColors.onPrimaryContainer.getArgb(ref));
+        expect(scheme.primaryFixed.toARGB32(), MaterialDynamicColors.primaryFixed.getArgb(ref));
+        expect(scheme.primaryFixedDim.toARGB32(), MaterialDynamicColors.primaryFixedDim.getArgb(ref));
+        expect(scheme.onPrimaryFixed.toARGB32(), MaterialDynamicColors.onPrimaryFixed.getArgb(ref));
+        expect(scheme.onPrimaryFixedVariant.toARGB32(), MaterialDynamicColors.onPrimaryFixedVariant.getArgb(ref));
+        expect(scheme.secondary.toARGB32(), MaterialDynamicColors.secondary.getArgb(ref));
+        expect(scheme.onSecondary.toARGB32(), MaterialDynamicColors.onSecondary.getArgb(ref));
+        expect(scheme.secondaryContainer.toARGB32(), MaterialDynamicColors.secondaryContainer.getArgb(ref));
+        expect(scheme.onSecondaryContainer.toARGB32(), MaterialDynamicColors.onSecondaryContainer.getArgb(ref));
+        expect(scheme.secondaryFixed.toARGB32(), MaterialDynamicColors.secondaryFixed.getArgb(ref));
+        expect(scheme.secondaryFixedDim.toARGB32(), MaterialDynamicColors.secondaryFixedDim.getArgb(ref));
+        expect(scheme.onSecondaryFixed.toARGB32(), MaterialDynamicColors.onSecondaryFixed.getArgb(ref));
+        expect(scheme.onSecondaryFixedVariant.toARGB32(), MaterialDynamicColors.onSecondaryFixedVariant.getArgb(ref));
+        expect(scheme.tertiary.toARGB32(), MaterialDynamicColors.tertiary.getArgb(ref));
+        expect(scheme.onTertiary.toARGB32(), MaterialDynamicColors.onTertiary.getArgb(ref));
+        expect(scheme.tertiaryContainer.toARGB32(), MaterialDynamicColors.tertiaryContainer.getArgb(ref));
+        expect(scheme.onTertiaryContainer.toARGB32(), MaterialDynamicColors.onTertiaryContainer.getArgb(ref));
+        expect(scheme.tertiaryFixed.toARGB32(), MaterialDynamicColors.tertiaryFixed.getArgb(ref));
+        expect(scheme.tertiaryFixedDim.toARGB32(), MaterialDynamicColors.tertiaryFixedDim.getArgb(ref));
+        expect(scheme.onTertiaryFixed.toARGB32(), MaterialDynamicColors.onTertiaryFixed.getArgb(ref));
+        expect(scheme.onTertiaryFixedVariant.toARGB32(), MaterialDynamicColors.onTertiaryFixedVariant.getArgb(ref));
+        expect(scheme.error.toARGB32(), MaterialDynamicColors.error.getArgb(ref));
+        expect(scheme.onError.toARGB32(), MaterialDynamicColors.onError.getArgb(ref));
+        expect(scheme.errorContainer.toARGB32(), MaterialDynamicColors.errorContainer.getArgb(ref));
+        expect(scheme.onErrorContainer.toARGB32(), MaterialDynamicColors.onErrorContainer.getArgb(ref));
+        expect(scheme.surface.toARGB32(), MaterialDynamicColors.surface.getArgb(ref));
+        expect(scheme.surfaceDim.toARGB32(), MaterialDynamicColors.surfaceDim.getArgb(ref));
+        expect(scheme.surfaceBright.toARGB32(), MaterialDynamicColors.surfaceBright.getArgb(ref));
+        expect(scheme.surfaceContainerLowest.toARGB32(), MaterialDynamicColors.surfaceContainerLowest.getArgb(ref));
+        expect(scheme.surfaceContainerLow.toARGB32(), MaterialDynamicColors.surfaceContainerLow.getArgb(ref));
+        expect(scheme.surfaceContainer.toARGB32(), MaterialDynamicColors.surfaceContainer.getArgb(ref));
+        expect(scheme.surfaceContainerHigh.toARGB32(), MaterialDynamicColors.surfaceContainerHigh.getArgb(ref));
+        expect(scheme.surfaceContainerHighest.toARGB32(), MaterialDynamicColors.surfaceContainerHighest.getArgb(ref));
+        expect(scheme.onSurface.toARGB32(), MaterialDynamicColors.onSurface.getArgb(ref));
+        expect(scheme.onSurfaceVariant.toARGB32(), MaterialDynamicColors.onSurfaceVariant.getArgb(ref));
+        expect(scheme.outline.toARGB32(), MaterialDynamicColors.outline.getArgb(ref));
+        expect(scheme.outlineVariant.toARGB32(), MaterialDynamicColors.outlineVariant.getArgb(ref));
+        expect(scheme.shadow.toARGB32(), MaterialDynamicColors.shadow.getArgb(ref));
+        expect(scheme.scrim.toARGB32(), MaterialDynamicColors.scrim.getArgb(ref));
+        expect(scheme.inverseSurface.toARGB32(), MaterialDynamicColors.inverseSurface.getArgb(ref));
+        expect(scheme.onInverseSurface.toARGB32(), MaterialDynamicColors.inverseOnSurface.getArgb(ref));
+        expect(scheme.inversePrimary.toARGB32(), MaterialDynamicColors.inversePrimary.getArgb(ref));
+        expect(scheme.surfaceTint.toARGB32(), MaterialDynamicColors.primary.getArgb(ref));
+      }
+    }
   });
 
   testWidgets('ColorScheme.of(context) is equivalent to Theme.of(context).colorScheme', (
