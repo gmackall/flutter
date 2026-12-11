@@ -422,6 +422,8 @@ public class FlutterView extends FrameLayout
 
     isContentSizingEnabled = ContentSizingFlag.isEnabled(getContext());
 
+    WindowInfoRepositoryCallbackAdapterWrapper.preload(getContext());
+
     // FlutterView needs to be focusable so that the InputMethodManager can interact with it.
     setFocusable(true);
     setFocusableInTouchMode(true);
@@ -542,9 +544,7 @@ public class FlutterView extends FrameLayout
   @VisibleForTesting()
   protected WindowInfoRepositoryCallbackAdapterWrapper createWindowInfoRepo() {
     try {
-      return new WindowInfoRepositoryCallbackAdapterWrapper(
-          new WindowInfoTrackerCallbackAdapter(
-              WindowInfoTracker.Companion.getOrCreate(getContext())));
+      return WindowInfoRepositoryCallbackAdapterWrapper.create(getContext());
     } catch (NoClassDefFoundError noClassDefFoundError) {
       // Testing environment uses gn/javac, which does not work with aar files. This is why aar
       // are converted to jar files, losing resources and other android-specific files.
@@ -635,6 +635,9 @@ public class FlutterView extends FrameLayout
                 DisplayFeatureType.UNKNOWN,
                 DisplayFeatureState.UNKNOWN));
       }
+    }
+    if (flutterDisplayFeatures.isEmpty() && viewportMetrics.getDisplayFeatures().isEmpty()) {
+      return;
     }
     viewportMetrics.setDisplayFeatures(flutterDisplayFeatures);
     sendViewportMetricsToFlutter();
