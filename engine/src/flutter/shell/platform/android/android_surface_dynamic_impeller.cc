@@ -51,6 +51,7 @@ void AndroidSurfaceDynamicImpeller::SetupImpellerSurface() {
   // blocks until that very setup completes.
   if (auto vk_context = android_context_->GetVKContext()) {
     vulkan_surface_ = std::make_unique<AndroidSurfaceVKImpeller>(vk_context);
+    vulkan_surface_->SetupImpellerSurface();
   } else if (auto gl_context = android_context_->GetGLContext()) {
     gl_surface_ = std::make_unique<AndroidSurfaceGLImpeller>(gl_context);
   } else {
@@ -116,6 +117,14 @@ AndroidSurfaceDynamicImpeller::CreateSnapshotSurface() {
 std::shared_ptr<impeller::Context>
 AndroidSurfaceDynamicImpeller::GetImpellerContext() {
   return android_context_->GetImpellerContext();
+}
+
+std::shared_ptr<impeller::AiksContext>
+AndroidSurfaceDynamicImpeller::GetAiksContext() const {
+  if (vulkan_surface_) {
+    return vulkan_surface_->GetAiksContext();
+  }
+  return nullptr;
 }
 
 }  // namespace flutter

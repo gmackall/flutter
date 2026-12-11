@@ -13,32 +13,40 @@ namespace impeller {
 
 std::shared_ptr<PipelineCompileQueueGLES> PipelineCompileQueueGLES::Create(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-    size_t max_active_jobs) {
+    size_t max_active_jobs,
+    std::function<void()> on_idle) {
   if (!worker_task_runner || max_active_jobs == 0) {
     return nullptr;
   }
   return std::shared_ptr<PipelineCompileQueueGLES>(new PipelineCompileQueueGLES(
-      std::move(worker_task_runner), max_active_jobs));
+      std::move(worker_task_runner), max_active_jobs, std::move(on_idle)));
 }
 
 PipelineCompileQueueGLES::PipelineCompileQueueGLES(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-    size_t max_active_jobs)
+    size_t max_active_jobs,
+    std::function<void()> on_idle)
     : worker_task_runner_(std::move(worker_task_runner)),
-      max_active_jobs_(max_active_jobs) {}
+      max_active_jobs_(max_active_jobs),
+      on_idle_(std::move(on_idle)) {}
 
 PipelineCompileQueueGLES::~PipelineCompileQueueGLES() {
   // Tasks already posted to the worker only hold a weak reference to the queue
   // and become no-ops.
   InactiveJobMap inactive_jobs;
+  InactiveJobMap low_priority_inactive_jobs;
   ActiveJobMap active_jobs;
   {
     Lock lock(mutex_);
     inactive_jobs.swap(inactive_jobs_);
+    low_priority_inactive_jobs.swap(low_priority_inactive_jobs_);
     active_jobs.swap(active_jobs_);
   }
   // Flush any jobs that haven't been started.
   for (auto& [desc, job] : inactive_jobs) {
+    PerformJobImmediately(*job);
+  }
+  for (auto& [desc, job] : low_priority_inactive_jobs) {
     PerformJobImmediately(*job);
   }
   // Jobs that have been started must be finished on the worker, the thread
@@ -51,7 +59,8 @@ PipelineCompileQueueGLES::~PipelineCompileQueueGLES() {
 
 bool PipelineCompileQueueGLES::PostJobForDescriptor(
     const PipelineDescriptor& desc,
-    std::unique_ptr<CompileJob> job) {
+    std::unique_ptr<CompileJob> job,
+    bool low_priority) {
   if (!job) {
     return false;
   }
@@ -60,11 +69,17 @@ bool PipelineCompileQueueGLES::PostJobForDescriptor(
   bool should_schedule = false;
   {
     Lock lock(mutex_);
-    is_duplicate = inactive_jobs_.contains(desc) || active_jobs_.contains(desc);
+    is_duplicate = inactive_jobs_.contains(desc) ||
+                   low_priority_inactive_jobs_.contains(desc) ||
+                   active_jobs_.contains(desc);
     if (!is_duplicate) {
-      inactive_jobs_.try_emplace(desc, std::move(job));
-      should_schedule = !is_processing_;
-      is_processing_ = true;
+      if (low_priority && low_priority_paused_) {
+        low_priority_inactive_jobs_.try_emplace(desc, std::move(job));
+      } else {
+        inactive_jobs_.try_emplace(desc, std::move(job));
+        should_schedule = !is_processing_;
+        is_processing_ = true;
+      }
     }
   }
 
@@ -85,13 +100,49 @@ bool PipelineCompileQueueGLES::PostJobForDescriptor(
   return true;
 }
 
+void PipelineCompileQueueGLES::SetLowPriorityPaused(bool paused) {
+  if (!paused) {
+    ReleaseLowPriorityJobs();
+    return;
+  }
+  Lock lock(mutex_);
+  if (!low_priority_released_) {
+    low_priority_paused_ = true;
+  }
+}
+
+void PipelineCompileQueueGLES::ReleaseLowPriorityJobs() {
+  bool should_schedule = false;
+  {
+    Lock lock(mutex_);
+    low_priority_released_ = true;
+    low_priority_paused_ = false;
+    for (auto& [desc, job] : low_priority_inactive_jobs_) {
+      inactive_jobs_.try_emplace(desc, std::move(job));
+    }
+    low_priority_inactive_jobs_.clear();
+    if (!inactive_jobs_.empty() && !is_processing_) {
+      is_processing_ = true;
+      should_schedule = true;
+    }
+  }
+  if (should_schedule) {
+    ScheduleRun();
+  }
+}
+
 void PipelineCompileQueueGLES::PerformJobEagerly(
     const PipelineDescriptor& desc) {
   std::unique_ptr<CompileJob> job;
   {
     Lock lock(mutex_);
     InactiveJobMap::iterator found = inactive_jobs_.find(desc);
+    InactiveJobMap* source_map = &inactive_jobs_;
     if (found == inactive_jobs_.end()) {
+      found = low_priority_inactive_jobs_.find(desc);
+      source_map = &low_priority_inactive_jobs_;
+    }
+    if (found == source_map->end()) {
       ActiveJobMap::iterator active_job = active_jobs_.find(desc);
       if (active_job == active_jobs_.end()) {
         return;
@@ -117,7 +168,7 @@ void PipelineCompileQueueGLES::PerformJobEagerly(
                       reinterpret_cast<int64_t>(this),  // Trace Counter ID
                       "PrioritiesElevated", priorities_elevated_);
     job = std::move(found->second);
-    inactive_jobs_.erase(found);
+    source_map->erase(found);
   }
   PerformJobImmediately(*job);
 }
@@ -133,6 +184,7 @@ void PipelineCompileQueueGLES::ScheduleRun() {
 void PipelineCompileQueueGLES::Run() {
   ActiveJobMap::iterator active_job;
   bool should_start = false;
+  bool became_idle = false;
   {
     Lock lock(mutex_);
     if (ActiveJobMap::iterator awaited_job = FindAwaitedActiveJob();
@@ -150,8 +202,14 @@ void PipelineCompileQueueGLES::Run() {
     } else {
       // No work remains; stop processing until a new job is posted.
       is_processing_ = false;
-      return;
+      became_idle = true;
     }
+  }
+  if (became_idle) {
+    if (on_idle_) {
+      on_idle_();
+    }
+    return;
   }
   // Only this method adds or removes active jobs, so the iterator remains
   // valid while the job is started or finished outside of the lock.

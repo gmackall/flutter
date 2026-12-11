@@ -5,6 +5,9 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SWAPCHAIN_SWAPCHAIN_TRANSIENTS_VK_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SWAPCHAIN_SWAPCHAIN_TRANSIENTS_VK_H_
 
+#include <memory>
+
+#include "impeller/base/thread.h"
 #include "impeller/core/texture.h"
 #include "impeller/core/texture_descriptor.h"
 #include "impeller/renderer/context.h"
@@ -20,7 +23,8 @@ namespace impeller {
 ///
 ///             The same textures are used for all swapchain images.
 ///
-class SwapchainTransientsVK {
+class SwapchainTransientsVK
+    : public std::enable_shared_from_this<SwapchainTransientsVK> {
  public:
   explicit SwapchainTransientsVK(std::weak_ptr<Context> context,
                                  TextureDescriptor desc,
@@ -40,10 +44,19 @@ class SwapchainTransientsVK {
 
   const std::shared_ptr<Texture>& GetDepthStencilTexture();
 
+  /// @brief On Qualcomm Adreno drivers where input-attachment framebuffer fetch
+  ///        causes lazily-allocated 4x MSAA memory to commit physical pages on
+  ///        the first `vkEndCommandBuffer`, asynchronously pre-creates and
+  ///        commits the swapchain MSAA texture on the worker pool so Frame 1
+  ///        rasterization does not stall inside `EndCommandBuffer()`.
+  void PrewarmAsync();
+
  private:
   std::weak_ptr<Context> context_;
   const TextureDescriptor desc_;
   const bool enable_msaa_;
+  mutable Mutex mutex_;
+  bool prewarm_started_ IPLR_GUARDED_BY(mutex_) = false;
   std::shared_ptr<Texture> cached_msaa_texture_;
   std::shared_ptr<Texture> cached_depth_stencil_;
 

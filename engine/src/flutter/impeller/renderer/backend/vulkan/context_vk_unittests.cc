@@ -299,6 +299,11 @@ TEST(ContextVKTest, WarmUpFunctionCreatesRenderPass) {
   auto functions = GetMockVulkanFunctions(context->GetDevice());
   ASSERT_TRUE(std::find(functions->begin(), functions->end(),
                         "vkCreateRenderPass") != functions->end());
+  // Render pass warmup populates the ContextVK render-pass cache directly
+  // without allocating throwaway command pools, framebuffers, or images.
+  ASSERT_EQ(std::find(functions->begin(), functions->end(),
+                      "vkCreateCommandPool"),
+            functions->end());
 }
 
 TEST(ContextVKTest, FatalMissingValidations) {

@@ -25,6 +25,10 @@ class SurfaceGLES final : public Surface {
       PixelFormat color_format,
       ISize fbo_size);
 
+  static std::unique_ptr<Surface> WrapRenderTarget(
+      SwapCallback swap_callback,
+      const RenderTarget& render_target);
+
   // |Surface|
   ~SurfaceGLES() override;
 

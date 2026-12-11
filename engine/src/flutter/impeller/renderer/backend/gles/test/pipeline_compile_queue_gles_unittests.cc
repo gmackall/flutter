@@ -587,5 +587,93 @@ TEST(PipelineCompileQueueGLESTest, PerformJobEagerlySkipsFinishIfStartFails) {
   queue->PerformJobEagerly(desc);
 }
 
+TEST(PipelineCompileQueueGLESTest, LowPriorityJobsWaitUntilReleased) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  auto queue = PipelineCompileQueueGLES::Create(runner);
+  ASSERT_NE(queue, nullptr);
+
+  queue->SetLowPriorityPaused(true);
+
+  std::vector<std::string> order;
+  PipelineDescriptor desc1;
+  desc1.SetLabel("wave1");
+  PipelineDescriptor desc2;
+  desc2.SetLabel("wave2");
+
+  auto job1 = std::make_unique<::testing::NiceMock<MockCompileJob>>();
+  ON_CALL(*job1, Start()).WillByDefault([&order]() {
+    order.push_back("wave1");
+    return absl::OkStatus();
+  });
+  auto job2 = std::make_unique<::testing::NiceMock<MockCompileJob>>();
+  ON_CALL(*job2, Start()).WillByDefault([&order]() {
+    order.push_back("wave2");
+    return absl::OkStatus();
+  });
+
+  ASSERT_TRUE(
+      queue->PostJobForDescriptor(desc1, std::move(job1), /*low_priority=*/false));
+  ASSERT_TRUE(
+      queue->PostJobForDescriptor(desc2, std::move(job2), /*low_priority=*/true));
+
+  runner->RunAll();
+  ASSERT_EQ(order, std::vector<std::string>{"wave1"});
+
+  queue->ReleaseLowPriorityJobs();
+  runner->RunAll();
+  ASSERT_EQ(order, (std::vector<std::string>{"wave1", "wave2"}));
+}
+
+TEST(PipelineCompileQueueGLESTest, PerformJobEagerlyRunsPausedLowPriorityJob) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  auto queue = PipelineCompileQueueGLES::Create(runner);
+  ASSERT_NE(queue, nullptr);
+
+  queue->SetLowPriorityPaused(true);
+
+  int executed = 0;
+  PipelineDescriptor desc;
+  desc.SetLabel("wave2_urgent");
+  auto job = std::make_unique<::testing::NiceMock<MockCompileJob>>();
+  ON_CALL(*job, Start()).WillByDefault([&executed]() {
+    executed++;
+    return absl::OkStatus();
+  });
+  ASSERT_TRUE(
+      queue->PostJobForDescriptor(desc, std::move(job), /*low_priority=*/true));
+
+  runner->RunAll();
+  EXPECT_EQ(executed, 0);
+
+  queue->PerformJobEagerly(desc);
+  EXPECT_EQ(executed, 1);
+
+  queue->ReleaseLowPriorityJobs();
+  runner->RunAll();
+  EXPECT_EQ(executed, 1);
+}
+
+TEST(PipelineCompileQueueGLESTest, DestructorFinishesPausedLowPriorityJobs) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  auto queue = PipelineCompileQueueGLES::Create(runner);
+  ASSERT_NE(queue, nullptr);
+
+  queue->SetLowPriorityPaused(true);
+
+  int executed = 0;
+  PipelineDescriptor desc;
+  desc.SetLabel("wave2_dtor");
+  auto job = std::make_unique<::testing::NiceMock<MockCompileJob>>();
+  ON_CALL(*job, Start()).WillByDefault([&executed]() {
+    executed++;
+    return absl::OkStatus();
+  });
+  ASSERT_TRUE(
+      queue->PostJobForDescriptor(desc, std::move(job), /*low_priority=*/true));
+
+  queue.reset();
+  EXPECT_EQ(executed, 1);
+}
+
 }  // namespace testing
 }  // namespace impeller

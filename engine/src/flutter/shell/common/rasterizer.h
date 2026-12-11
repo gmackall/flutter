@@ -804,6 +804,7 @@ class Rasterizer final : public SnapshotDelegate,
   static DrawStatus ToDrawStatus(DoDrawStatus status);
 
   bool is_torn_down_ = false;
+  bool first_frame_presented_ = false;
   Delegate& delegate_;
   [[maybe_unused]] MakeGpuImageBehavior gpu_image_behavior_;
   std::shared_ptr<impeller::ImpellerContextFuture> impeller_context_;

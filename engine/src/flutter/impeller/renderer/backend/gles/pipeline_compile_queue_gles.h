@@ -5,6 +5,7 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_PIPELINE_COMPILE_QUEUE_GLES_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_PIPELINE_COMPILE_QUEUE_GLES_H_
 
+#include <functional>
 #include <memory>
 
 #include "flutter/fml/task_runner.h"
@@ -61,7 +62,8 @@ class PipelineCompileQueueGLES final
 
   static std::shared_ptr<PipelineCompileQueueGLES> Create(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-      size_t max_active_jobs = kDefaultMaxActiveJobs);
+      size_t max_active_jobs = kDefaultMaxActiveJobs,
+      std::function<void()> on_idle = nullptr);
 
   ~PipelineCompileQueueGLES();
 
@@ -72,13 +74,30 @@ class PipelineCompileQueueGLES final
   //----------------------------------------------------------------------------
   /// @brief      Post a compile job for the specified descriptor.
   ///
-  /// @param[in]  desc  The description
-  /// @param[in]  job   The job
+  /// @param[in]  desc          The description
+  /// @param[in]  job           The job
+  /// @param[in]  low_priority  If true and low-priority jobs are paused, the
+  ///                           job is held in the Wave 2 queue until
+  ///                           `ReleaseLowPriorityJobs` (or `PerformJobEagerly`
+  ///                           if needed immediately).
   ///
   /// @return     If the job was successfully posted to the worker task runner.
   ///
   bool PostJobForDescriptor(const PipelineDescriptor& desc,
-                            std::unique_ptr<CompileJob> job);
+                            std::unique_ptr<CompileJob> job,
+                            bool low_priority = false);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Pauses background execution of low-priority (Wave 2) jobs
+  ///             until `ReleaseLowPriorityJobs` is called. No-op once released.
+  ///
+  void SetLowPriorityPaused(bool paused);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Moves all paused low-priority (Wave 2) jobs into the active
+  ///             queue and schedules the worker to drain them eagerly.
+  ///
+  void ReleaseLowPriorityJobs();
 
   //----------------------------------------------------------------------------
   /// @brief      Ensures the job for the descriptor is done before returning.
@@ -113,7 +132,8 @@ class PipelineCompileQueueGLES final
 
   PipelineCompileQueueGLES(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-      size_t max_active_jobs);
+      size_t max_active_jobs,
+      std::function<void()> on_idle);
 
   /// Posts a task to the worker that calls `Run`.
   void ScheduleRun();
@@ -145,14 +165,19 @@ class PipelineCompileQueueGLES final
 
   std::shared_ptr<fml::BasicTaskRunner> worker_task_runner_;
   const size_t max_active_jobs_;
+  std::function<void()> on_idle_;
   Mutex mutex_;
   ConditionVariable active_job_removed_;
   /// Jobs that have not been started, oldest first.
   InactiveJobMap inactive_jobs_ IPLR_GUARDED_BY(mutex_);
+  /// Low-priority (Wave 2) jobs held while Frame 1 is in flight.
+  InactiveJobMap low_priority_inactive_jobs_ IPLR_GUARDED_BY(mutex_);
   /// Jobs that have been started on the worker but not yet finished, oldest
   /// first. Only `Run`, on the worker, adds or removes entries.
   ActiveJobMap active_jobs_ IPLR_GUARDED_BY(mutex_);
   bool is_processing_ IPLR_GUARDED_BY(mutex_) = false;
+  bool low_priority_paused_ IPLR_GUARDED_BY(mutex_) = false;
+  bool low_priority_released_ IPLR_GUARDED_BY(mutex_) = false;
   size_t priorities_elevated_ IPLR_GUARDED_BY(mutex_) = 0;
 };
 

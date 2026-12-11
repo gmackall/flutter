@@ -53,6 +53,9 @@ class AndroidSurfaceDynamicImpeller : public AndroidSurface {
   std::shared_ptr<impeller::Context> GetImpellerContext() override;
 
   // |AndroidSurface|
+  std::shared_ptr<impeller::AiksContext> GetAiksContext() const override;
+
+  // |AndroidSurface|
   bool SetNativeWindow(
       fml::RefPtr<AndroidNativeWindow> window,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;

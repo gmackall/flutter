@@ -4,11 +4,13 @@
 
 #include "flutter/shell/platform/android/android_context_gl_impeller.h"
 
+#include "flutter/fml/trace_event.h"
 #include "flutter/impeller/renderer/backend/gles/context_gles.h"
 #include "flutter/impeller/renderer/backend/gles/proc_table_gles.h"
 #include "flutter/impeller/renderer/backend/gles/reactor_gles.h"
 #include "flutter/impeller/toolkit/egl/context.h"
 #include "flutter/impeller/toolkit/egl/surface.h"
+#include "flutter/shell/gpu/gpu_surface_gl_impeller.h"
 #include "impeller/entity/gles/entity_shaders_gles.h"
 #include "impeller/entity/gles/framebuffer_blend_shaders_gles.h"
 #if !SLIMPELLER
@@ -174,13 +176,24 @@ AndroidContextGLImpeller::AndroidContextGLImpeller(
     return;
   }
 
-  // Creating the impeller::Context requires a current context, which requires
-  // some surface.
-  auto offscreen_surface =
-      display_->CreatePixelBufferSurface(*offscreen_config, 1u, 1u);
-  if (!offscreen_context->MakeCurrent(*offscreen_surface)) {
-    FML_LOG(ERROR) << "Could not make offscreen context current.";
-    return;
+  // Creating the impeller::Context requires a current context. Prefer making
+  // |onscreen_context| current surfaceless (EGL_KHR_surfaceless_context / EGL
+  // 1.5) so the driver's one-time per-context initialization of the onscreen
+  // context happens here (pre-surface) instead of stalling surfaceCreated,
+  // while |offscreen_context| initializes in parallel on the IO thread.
+  bool created_on_onscreen = false;
+  std::unique_ptr<impeller::egl::Surface> offscreen_surface;
+  if (onscreen_context->MakeCurrentSurfaceless()) {
+    created_on_onscreen = true;
+    onscreen_supports_surfaceless_ = true;
+  } else {
+    offscreen_surface =
+        display_->CreatePixelBufferSurface(*offscreen_config, 1u, 1u);
+    if (!offscreen_surface ||
+        !offscreen_context->MakeCurrent(*offscreen_surface)) {
+      FML_LOG(ERROR) << "Could not make offscreen context current.";
+      return;
+    }
   }
 
   auto impeller_context = CreateImpellerContext(
@@ -191,9 +204,16 @@ AndroidContextGLImpeller::AndroidContextGLImpeller(
     return;
   }
 
-  if (!offscreen_context->ClearCurrent()) {
-    FML_LOG(ERROR) << "Could not clear offscreen context.";
-    return;
+  if (created_on_onscreen) {
+    if (!onscreen_context->ClearCurrent()) {
+      FML_LOG(ERROR) << "Could not clear onscreen context.";
+      return;
+    }
+  } else {
+    if (!offscreen_context->ClearCurrent()) {
+      FML_LOG(ERROR) << "Could not clear offscreen context.";
+      return;
+    }
   }
   // Setup context listeners.
   impeller::egl::Context::LifecycleListener listener =
@@ -258,12 +278,28 @@ bool AndroidContextGLImpeller::OnscreenContextMakeCurrent(
   return onscreen_context_->MakeCurrent(*onscreen_surface);
 }
 
+bool AndroidContextGLImpeller::OnscreenContextMakeCurrentSurfaceless() {
+  if (!onscreen_context_ || !onscreen_supports_surfaceless_) {
+    return false;
+  }
+
+  return onscreen_context_->MakeCurrentSurfaceless();
+}
+
+bool AndroidContextGLImpeller::OnscreenContextSupportsSurfaceless() const {
+  return onscreen_supports_surfaceless_;
+}
+
 bool AndroidContextGLImpeller::OnscreenContextClearCurrent() {
   if (!onscreen_context_) {
     return false;
   }
 
   return onscreen_context_->ClearCurrent();
+}
+
+EGLDisplay AndroidContextGLImpeller::GetEGLDisplayHandle() const {
+  return display_ ? display_->GetHandle() : EGL_NO_DISPLAY;
 }
 
 std::unique_ptr<impeller::egl::Surface>
@@ -273,6 +309,34 @@ AndroidContextGLImpeller::CreateOnscreenSurface(EGLNativeWindowType window) {
 
 AndroidRenderingAPI AndroidContextGLImpeller::RenderingApi() const {
   return AndroidRenderingAPI::kImpellerOpenGLES;
+}
+
+void AndroidContextGLImpeller::StartWarmingDefaultPipelines(
+    const fml::RefPtr<fml::TaskRunner>& raster_task_runner) {
+  if (started_prewarming_aiks_.exchange(true)) {
+    return;
+  }
+  std::shared_ptr<impeller::Context> impeller_context = GetImpellerContext();
+  if (!impeller_context || !impeller_context->IsValid()) {
+    return;
+  }
+  fml::TaskRunner::RunNowOrPostTask(
+      raster_task_runner,
+      [state = prewarmed_aiks_state_,
+       impeller_context = std::move(impeller_context)]() {
+        TRACE_EVENT0("flutter", "AndroidContextGLImpeller::PrewarmAiksContext");
+        auto aiks = GPUSurfaceGLImpeller::CreateAiksContext(impeller_context);
+        if (aiks && aiks->IsValid()) {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          state->aiks_context = std::move(aiks);
+        }
+      });
+}
+
+std::shared_ptr<impeller::AiksContext>
+AndroidContextGLImpeller::TakePrewarmedAiksContext() {
+  std::lock_guard<std::mutex> lock(prewarmed_aiks_state_->mutex);
+  return std::move(prewarmed_aiks_state_->aiks_context);
 }
 
 }  // namespace flutter

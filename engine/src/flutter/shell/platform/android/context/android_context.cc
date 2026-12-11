@@ -5,6 +5,7 @@
 #include "flutter/shell/platform/android/context/android_context.h"
 
 #include "flutter/impeller/entity/contents/content_context.h"
+#include "flutter/impeller/renderer/pipeline_library.h"
 
 namespace flutter {
 
@@ -69,11 +70,34 @@ void AndroidContext::StartWarmingDefaultPipelines(
   std::shared_ptr<impeller::Context> impeller_context = GetImpellerContext();
   if (impeller_context && impeller_context->GetBackendType() ==
                               impeller::Context::BackendType::kOpenGLES) {
-    // The OpenGL ES pipeline library isn't thread-safe, so the pipelines are
-    // requested on the raster thread, where the ContentContexts use it.
-    fml::TaskRunner::RunNowOrPostTask(raster_task_runner, [impeller_context]() {
-      impeller::ContentContext::WarmDefaultPipelines(*impeller_context);
-    });
+    // Pause Wave 2 (non-Frame-1 gradients/blends/filters) until Frame 1
+    // Present() so Wave 1 compiles without starving startup CPU cores, then
+    // eagerly drain Wave 2 right after Frame 1 (with a 300ms safety fallback
+    // for headless/background engines that never present a frame).
+    std::shared_ptr<impeller::PipelineLibrary> pipeline_library =
+        impeller_context->GetPipelineLibrary();
+    if (pipeline_library) {
+      pipeline_library->SetLowPriorityCompilesPaused(true);
+    }
+    // PipelineLibraryGLES is thread-safe, so request the default pipelines
+    // immediately on the IO thread right after the resource context becomes
+    // current instead of waiting behind surface setup on the raster thread.
+    impeller::ContentContext::WarmDefaultPipelines(*impeller_context);
+    if (pipeline_library) {
+      if (raster_task_runner) {
+        std::weak_ptr<impeller::PipelineLibrary> weak_library =
+            pipeline_library;
+        raster_task_runner->PostDelayedTask(
+            [weak_library]() {
+              if (auto library = weak_library.lock()) {
+                library->ReleaseLowPriorityCompiles();
+              }
+            },
+            fml::TimeDelta::FromMilliseconds(300));
+      } else {
+        pipeline_library->ReleaseLowPriorityCompiles();
+      }
+    }
   }
 }
 

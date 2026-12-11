@@ -8,7 +8,13 @@
 #include <sys/system_properties.h>
 #include <cstdlib>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 
+#include "flutter/fml/file.h"
+#include "flutter/fml/mapping.h"
+#include "flutter/fml/paths.h"
 #include "flutter/impeller/base/validation.h"
 #include "shell/platform/android/android_rendering_selector.h"
 
@@ -74,6 +80,57 @@ static bool IsKnownBadSOC(std::string_view hardware) {
     }
   }
   return false;
+}
+
+static constexpr const char* kBackendCacheFileName =
+    "flutter.impeller.backend.cache";
+
+static std::string BuildBackendCacheKey(
+    int api_level,
+    const AndroidContext::ContextSettings& settings) {
+  char build_fp[PROP_VALUE_MAX] = {};
+  char vendor_fp[PROP_VALUE_MAX] = {};
+  __system_property_get("ro.build.fingerprint", build_fp);
+  __system_property_get("ro.vendor.build.fingerprint", vendor_fp);
+  return std::string("v1|") + build_fp + "|" + vendor_fp + "|" +
+         std::to_string(api_level) + "|" +
+         (settings.impeller_flags.use_sdfs ? "1" : "0") + "|" +
+         (settings.enable_surface_control ? "1" : "0") + "|";
+}
+
+// Returns std::nullopt on cache miss/mismatch, true if Vulkan was cached,
+// false if OpenGLES fallback was cached.
+static std::optional<bool> ReadCachedBackendChoice(
+    const std::string& cache_key) {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (!cache_dir.is_valid()) {
+    return std::nullopt;
+  }
+  auto mapping =
+      fml::FileMapping::CreateReadOnly(cache_dir, kBackendCacheFileName);
+  if (!mapping || !mapping->IsValid()) {
+    return std::nullopt;
+  }
+  std::string_view content(reinterpret_cast<const char*>(mapping->GetMapping()),
+                           mapping->GetSize());
+  if (content == (cache_key + "GLES")) {
+    return false;
+  }
+  if (content == (cache_key + "VK")) {
+    return true;
+  }
+  return std::nullopt;
+}
+
+static void WriteBackendCacheChoice(const std::string& cache_key,
+                                    bool use_vulkan) {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (!cache_dir.is_valid()) {
+    return;
+  }
+  std::string payload = cache_key + (use_vulkan ? "VK" : "GLES");
+  fml::DataMapping mapping(payload);
+  fml::WriteAtomically(cache_dir, kBackendCacheFileName, mapping);
 }
 
 static std::shared_ptr<AndroidContextVKImpeller>
@@ -211,8 +268,16 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
 #ifdef FML_DCHECK_IS_ON
   setup_thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
 #endif
-  vk_context_ = GetActualRenderingAPIForImpeller(android_get_device_api_level(),
-                                                 settings_);
+  const int api_level = android_get_device_api_level();
+  const std::string cache_key = BuildBackendCacheKey(api_level, settings_);
+  const std::optional<bool> cached_vk = ReadCachedBackendChoice(cache_key);
+  if (!cached_vk.has_value() || *cached_vk) {
+    vk_context_ = GetActualRenderingAPIForImpeller(api_level, settings_);
+    const bool use_vulkan = vk_context_ != nullptr;
+    if (!cached_vk.has_value() || *cached_vk != use_vulkan) {
+      WriteBackendCacheChoice(cache_key, use_vulkan);
+    }
+  }
   if (!vk_context_) {
     gl_context_ = std::make_shared<AndroidContextGLImpeller>(
         std::make_unique<impeller::egl::Display>(),
@@ -228,6 +293,13 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
 #endif
   // Publish the backend selection to any thread blocked in |WaitForSetup|.
   setup_complete_.Signal();
+}
+
+void AndroidContextDynamicImpeller::StartWarmingDefaultPipelines(
+    const fml::RefPtr<fml::TaskRunner>& raster_task_runner) {
+  if (gl_context_) {
+    gl_context_->StartWarmingDefaultPipelines(raster_task_runner);
+  }
 }
 
 void AndroidContextDynamicImpeller::WaitForSetup() const {

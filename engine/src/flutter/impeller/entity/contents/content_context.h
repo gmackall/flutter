@@ -5,11 +5,13 @@
 #ifndef FLUTTER_IMPELLER_ENTITY_CONTENTS_CONTENT_CONTEXT_H_
 #define FLUTTER_IMPELLER_ENTITY_CONTENTS_CONTENT_CONTEXT_H_
 
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "flutter/display_list/image/dl_image.h"
 #include "flutter/fml/logging.h"
@@ -107,6 +109,8 @@ struct ContentContextOptions {
            static_cast<uint64_t>(sample_count) << 48;
   }
 
+  static std::optional<ContentContextOptions> FromKey(uint64_t key);
+
   void ApplyToPipelineDescriptor(PipelineDescriptor& desc) const;
 };
 
@@ -148,6 +152,12 @@ class ContentContext {
   /// @param[in]  context  The context whose pipeline library to warm.
   ///
   static void WarmDefaultPipelines(const Context& context);
+
+  /// @brief Eagerly pre-warms only the Wave-1 startup manifest (or Tier-0)
+  ///        pipelines on a thread-safe Vulkan pipeline library as soon as the
+  ///        Vulkan context finishes pre-warming, overlapping Wave-1 compilation
+  ///        with Activity and Dart startup without triggering Wave 2 yet.
+  static void WarmStartupManifestPipelines(const Context& context);
 
   bool IsValid() const;
 
@@ -328,6 +338,13 @@ class ContentContext {
   /// @brief Resets the transients buffers held onto by the content context.
   void ResetTransientsBuffers();
 
+  /// @brief Called once after the first frame is successfully presented.
+  ///
+  ///        Persists the observed first-frame pipeline manifest and the
+  ///        backend's compiled pipeline cache asynchronously so subsequent
+  ///        launches pre-warm only the exact pipelines needed for frame 1.
+  void OnFirstFramePresented() const;
+
   TextShadowCache& GetTextShadowCache() const { return *text_shadow_cache_; }
 
  protected:
@@ -390,17 +407,34 @@ class ContentContext {
   static std::unique_ptr<Pipelines> CreateDefaultPipelines(
       const Context& context);
 
+  static std::unique_ptr<Pipelines> CreatePipelines(
+      const Context& context,
+      bool eager_all,
+      const std::vector<std::pair<uint16_t, uint64_t>>& manifest,
+      bool enqueue_wave2 = true);
+
+  void RecordStartupPipeline(uint16_t id,
+                             const ContentContextOptions& opts) const;
+
   bool is_valid_ = false;
   std::shared_ptr<Tessellator> tessellator_;
   std::shared_ptr<RenderTargetAllocator> render_target_cache_;
   std::shared_ptr<HostBuffer> data_host_buffer_;
   std::shared_ptr<HostBuffer> indexes_host_buffer_;
-  std::shared_ptr<Texture> empty_texture_;
+  mutable std::shared_ptr<Texture> empty_texture_;
   std::unique_ptr<TextShadowCache> text_shadow_cache_;
+
+  mutable bool first_frame_presented_ = false;
+  uint64_t startup_caps_fingerprint_ = 0;
+  std::vector<std::pair<uint16_t, uint64_t>> loaded_manifest_pipelines_;
+  mutable std::vector<std::pair<uint16_t, uint64_t>> first_frame_pipelines_;
 
   bool is_texture_caching_enabled_ = false;
   mutable std::unordered_map<const flutter::DlImage*, std::shared_ptr<Texture>>
       texture_cache_;
+
+  friend struct Pipelines;
+  friend struct ContentContextStartupRecorder;
 
   ContentContext(const ContentContext&) = delete;
 

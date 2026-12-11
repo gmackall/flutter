@@ -5,6 +5,9 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_PIPELINE_CACHE_VK_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_PIPELINE_CACHE_VK_H_
 
+#include <cstdint>
+#include <vector>
+
 #include "flutter/fml/file.h"
 #include "impeller/base/thread.h"
 #include "impeller/renderer/backend/vulkan/capabilities_vk.h"
@@ -41,6 +44,10 @@ class PipelineCacheVK {
   ///        at the same time.
   void PersistCacheToDisk();
 
+  std::vector<uint8_t> LoadStartupManifest() const;
+
+  void PersistStartupManifest(const std::vector<uint8_t>& data);
+
  private:
   const std::shared_ptr<const Capabilities> caps_;
   std::weak_ptr<DeviceHolderVK> device_holder_;
@@ -48,6 +55,7 @@ class PipelineCacheVK {
   vk::UniquePipelineCache cache_;
   bool is_valid_ = false;
   Mutex persist_mutex_;
+  size_t persisted_cache_size_ IPLR_GUARDED_BY(persist_mutex_) = 0u;
 
   PipelineCacheVK(const PipelineCacheVK&) = delete;
 

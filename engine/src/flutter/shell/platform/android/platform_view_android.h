@@ -151,6 +151,7 @@ class PlatformViewAndroid final : public PlatformView {
   const std::shared_ptr<std::atomic<uint64_t>> surface_generation_ =
       std::make_shared<std::atomic<uint64_t>>(0);
   bool android_meets_hcpp_criteria_ = false;
+  mutable std::atomic<bool> impeller_resource_context_initialized_{false};
 
   // |PlatformView|
   void UpdateSemantics(

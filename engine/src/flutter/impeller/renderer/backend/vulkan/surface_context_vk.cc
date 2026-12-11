@@ -137,6 +137,10 @@ void SurfaceContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
   parent_->InitializeCommonlyUsedShadersIfNeeded();
 }
 
+void SurfaceContextVK::InitializeCommonlyUsedShadersAsync() const {
+  parent_->InitializeCommonlyUsedShadersAsync();
+}
+
 void SurfaceContextVK::ClearCachedTransients() {
   parent_->ClearCachedTransients();
 }

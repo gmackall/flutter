@@ -38,7 +38,8 @@ void AndroidExternalViewEmbedderWrapper::EnsureInitialized() {
         android_context_, jni_facade_, surface_factory_, task_runners_);
   } else {
     non_hcpp_view_embedder_ = std::make_unique<AndroidExternalViewEmbedder>(
-        android_context_, jni_facade_, surface_factory_, task_runners_);
+        android_context_, jni_facade_, surface_factory_, task_runners_,
+        detached_rendering_);
   }
 }
 

@@ -137,5 +137,140 @@ TEST_F(ContentContextTest, WarmDefaultPipelinesIgnoresInvalidContext) {
   ContentContext::WarmDefaultPipelines(*context_);
 }
 
+TEST(ContentContextOptionsTest, FromKeyRoundTripsAndRejectsInvalidKeys) {
+  ContentContextOptions opts;
+  opts.sample_count = SampleCount::kCount4;
+  opts.blend_mode = BlendMode::kSrcOver;
+  opts.depth_compare = CompareFunction::kGreaterEqual;
+  opts.stencil_mode = ContentContextOptions::StencilMode::kCoverCompareInverted;
+  opts.primitive_type = PrimitiveType::kTriangleStrip;
+  opts.color_attachment_pixel_format = PixelFormat::kR8G8B8A8UNormInt;
+  opts.has_depth_stencil_attachments = true;
+  opts.depth_write_enabled = true;
+  opts.is_for_rrect_blur_clear = true;
+
+  std::optional<ContentContextOptions> decoded =
+      ContentContextOptions::FromKey(opts.ToKey());
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->ToKey(), opts.ToKey());
+
+  // Invalid sample count (0) and unknown pixel format must be rejected.
+  EXPECT_FALSE(ContentContextOptions::FromKey(0ull).has_value());
+  uint64_t bad_blend = opts.ToKey() | (0xFFull << 40);
+  EXPECT_FALSE(ContentContextOptions::FromKey(bad_blend).has_value());
+}
+
+namespace {
+class ManifestRecordingPipelineLibrary : public NiceMock<MockPipelineLibrary> {
+ public:
+  void PersistCacheToDisk() override { persist_cache_calls++; }
+  std::vector<uint8_t> LoadStartupManifest() const override {
+    return stored_manifest;
+  }
+  void PersistStartupManifest(std::vector<uint8_t> data) override {
+    persist_manifest_calls++;
+    stored_manifest = std::move(data);
+  }
+  void SetAsyncCompileLowPriority(bool low_priority) override {
+    current_low_priority = low_priority;
+  }
+
+  std::vector<uint8_t> stored_manifest;
+  int persist_cache_calls = 0;
+  int persist_manifest_calls = 0;
+  bool current_low_priority = false;
+  std::vector<std::pair<PipelineDescriptor, bool>> requests_with_priority;
+};
+}  // namespace
+
+TEST_F(ContentContextTest,
+       VulkanStartupManifestPrioritizesFirstFrameAndEagerlyWarmsAllDefaults) {
+  auto allocator = std::make_shared<NiceMock<MockAllocator>>();
+  ON_CALL(*allocator, OnCreateBuffer(_))
+      .WillByDefault([](const DeviceBufferDescriptor& desc) {
+        return std::make_shared<NiceMock<MockDeviceBuffer>>(desc);
+      });
+  auto manifest_lib = std::make_shared<ManifestRecordingPipelineLibrary>();
+  ON_CALL(*context_, GetResourceAllocator()).WillByDefault(Return(allocator));
+  ON_CALL(*context_, GetPipelineLibrary()).WillByDefault(Return(manifest_lib));
+  auto* raw_manifest_lib = manifest_lib.get();
+  ON_CALL(*manifest_lib, GetPipeline(_, _, _))
+      .WillByDefault([this, raw_manifest_lib](const PipelineDescriptor& descriptor,
+                                              bool /*async*/,
+                                              bool /*threadsafe*/) {
+        requested_.push_back(descriptor);
+        raw_manifest_lib->requests_with_priority.emplace_back(
+            descriptor, raw_manifest_lib->current_low_priority);
+        return MakeRealizedPipelineFuture(descriptor);
+      });
+
+  // Launch #1 (cold manifest): Wave 1 (high priority) warms Tier-0 first-frame
+  // pipelines first, and Wave 2 (low priority) eagerly warms all remaining
+  // default pipelines right behind them (zero deferred defaults).
+  {
+    ContentContext ctx(context_, nullptr);
+    ASSERT_TRUE(ctx.IsValid());
+    size_t high_count = 0u;
+    size_t low_count = 0u;
+    bool seen_low = false;
+    for (const auto& [desc, is_low] : manifest_lib->requests_with_priority) {
+      if (is_low) {
+        seen_low = true;
+        low_count++;
+      } else {
+        EXPECT_FALSE(seen_low) << "All Wave-1 jobs must precede Wave-2 jobs";
+        high_count++;
+      }
+    }
+    EXPECT_GT(high_count, 0u);
+    EXPECT_LT(high_count, 15u);
+    EXPECT_GT(low_count, 20u);
+    EXPECT_FALSE(manifest_lib->current_low_priority);
+
+    // Frame 1 uses LinearGradientFill and a non-default SolidFill variant.
+    ContentContextOptions opts;
+    opts.sample_count = SampleCount::kCount1;
+    opts.blend_mode = BlendMode::kSrcOver;
+    opts.depth_compare = CompareFunction::kGreaterEqual;
+    opts.primitive_type = PrimitiveType::kTriangleStrip;
+    opts.color_attachment_pixel_format = PixelFormat::kR8G8B8A8UNormInt;
+    ctx.GetSolidFillPipeline(opts);
+    ctx.GetLinearGradientFillPipeline(opts);
+
+    ctx.OnFirstFramePresented();
+    EXPECT_EQ(manifest_lib->persist_cache_calls, 1);
+    EXPECT_EQ(manifest_lib->persist_manifest_calls, 1);
+    EXPECT_FALSE(manifest_lib->stored_manifest.empty());
+  }
+
+  // Launch #2 (warm manifest): Wave 1 prioritizes the exact 2 manifest
+  // pipelines at the head of the queue, while Wave 2 still eagerly compiles
+  // all remaining default pipelines right behind them.
+  requested_.clear();
+  manifest_lib->requests_with_priority.clear();
+  {
+    ContentContext ctx(context_, nullptr);
+    ASSERT_TRUE(ctx.IsValid());
+    std::vector<std::string> high_labels;
+    size_t low_count = 0u;
+    bool seen_low = false;
+    for (const auto& [desc, is_low] : manifest_lib->requests_with_priority) {
+      if (is_low) {
+        seen_low = true;
+        low_count++;
+      } else {
+        EXPECT_FALSE(seen_low);
+        high_labels.emplace_back(desc.GetLabel());
+      }
+    }
+    EXPECT_EQ(high_labels.size(), 2u);
+    EXPECT_THAT(high_labels,
+                Contains(::testing::StartsWith("SolidFill Pipeline")));
+    EXPECT_THAT(high_labels,
+                Contains(::testing::StartsWith("LinearGradientFill")));
+    EXPECT_GT(low_count, 20u);
+  }
+}
+
 }  // namespace testing
 }  // namespace impeller
