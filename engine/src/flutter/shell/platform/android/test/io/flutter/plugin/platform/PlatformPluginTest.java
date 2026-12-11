@@ -979,4 +979,28 @@ public class PlatformPluginTest {
     verify(fakeDecorView).performHapticFeedback(HapticFeedbackConstants.REJECT);
     clearInvocations(fakeDecorView);
   }
+
+  @Config(minSdk = API_LEVELS.API_28)
+  @Test
+  public void setApplicationSwitcherDescription_defersUntilFlushedWhenEnabled() {
+    Activity mockActivity = mock(Activity.class);
+    PlatformPlugin platformPlugin = new PlatformPlugin(mockActivity, mockPlatformChannel);
+    platformPlugin.setDeferTaskDescriptionUntilFirstFrame(true);
+
+    PlatformChannel.AppSwitcherDescription first =
+        new PlatformChannel.AppSwitcherDescription(0xFF112233, "Initial");
+    PlatformChannel.AppSwitcherDescription latest =
+        new PlatformChannel.AppSwitcherDescription(0xFF445566, "Latest");
+
+    platformPlugin.mPlatformMessageHandler.setApplicationSwitcherDescription(first);
+    platformPlugin.mPlatformMessageHandler.setApplicationSwitcherDescription(latest);
+    verify(mockActivity, never()).setTaskDescription(any());
+
+    platformPlugin.flushPendingTaskDescription();
+    verify(mockActivity, times(1)).setTaskDescription(any());
+
+    // Subsequent updates after flush apply immediately.
+    platformPlugin.mPlatformMessageHandler.setApplicationSwitcherDescription(first);
+    verify(mockActivity, times(2)).setTaskDescription(any());
+  }
 }
