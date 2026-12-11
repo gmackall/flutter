@@ -21,6 +21,7 @@
 #include "impeller/renderer/render_target.h"
 #include "impeller/renderer/surface.h"
 #include "impeller/typographer/backends/skia/typographer_context_skia.h"
+#include "impeller/typographer/lazy_glyph_atlas.h"
 
 namespace flutter {
 
@@ -42,6 +43,12 @@ GPUSurfaceVulkanImpeller::GPUSurfaceVulkanImpeller(
   impeller_context_ = std::move(context);
   aiks_context_ = std::move(aiks_context);
   is_valid_ = !!aiks_context_;
+  if (is_valid_) {
+    if (const auto& lazy_glyph_atlas =
+            aiks_context_->GetContentContext().GetLazyGlyphAtlas()) {
+      lazy_glyph_atlas->PreallocateInitialAlphaAtlas(*impeller_context_);
+    }
+  }
 }
 
 // |Surface|

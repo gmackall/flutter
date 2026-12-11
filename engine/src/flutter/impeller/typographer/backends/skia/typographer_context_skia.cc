@@ -767,7 +767,11 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
   descriptor.storage_mode = StorageMode::kDevicePrivate;
   descriptor.usage = TextureUsage::kShaderRead;
   std::shared_ptr<Texture> new_texture =
-      context.GetResourceAllocator()->CreateTexture(descriptor);
+      atlas_context->TakePreallocatedTexture(descriptor.size,
+                                             descriptor.format);
+  if (!new_texture) {
+    new_texture = context.GetResourceAllocator()->CreateTexture(descriptor);
+  }
   if (!new_texture) {
     // Keep rendering from the last atlas. Glyphs that couldn't be added are
     // skipped.
