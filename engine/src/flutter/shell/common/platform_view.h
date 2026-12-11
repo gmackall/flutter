@@ -104,6 +104,20 @@ class PlatformView {
     ///
     virtual void OnPlatformViewScheduleFrame() = 0;
 
+    //--------------------------------------------------------------------------
+    /// @brief      Asks the delegate whether a frame has been submitted for
+    ///             rasterization since the rendering surface was created. If
+    ///             none has, the delegate begins the scheduled frame without
+    ///             waiting for the vsync, before answering if the UI task
+    ///             runner is the platform task runner.
+    ///
+    /// @see        `PlatformView::EnsureFrameSubmitted`
+    ///
+    /// @return     Whether a frame has been submitted for rasterization since
+    ///             the rendering surface was created.
+    ///
+    virtual bool OnPlatformViewEnsureFrameSubmitted() { return false; }
+
     /// @brief  Allocate resources for a new non-implicit view and inform
     ///         Dart about the view, and on success, schedules a new frame.
     ///
@@ -626,6 +640,30 @@ class PlatformView {
   ///             call, the framework may need to start generating a new frame.
   ///
   void ScheduleFrame();
+
+  //----------------------------------------------------------------------------
+  /// @brief      Used by embedders that hold back their own presentation
+  ///             until the first frame for a new rendering surface is on its
+  ///             way to the screen (for example, to draw the surrounding
+  ///             window in parallel with that frame instead of after it).
+  ///
+  ///             Returns whether a frame has been submitted for
+  ///             rasterization since the rendering surface was created. A
+  ///             submitted frame is presented without further involvement of
+  ///             the platform or UI task runners.
+  ///
+  ///             If no frame has been submitted yet but one is scheduled, it
+  ///             is built right away instead of at the next vsync. The first
+  ///             frame for a surface has nothing on screen to stay in step
+  ///             with, so the vsync only delays it. When the UI task runner is
+  ///             the platform task runner, the frame is built before this
+  ///             method returns. Otherwise it is built concurrently, and a
+  ///             later call reports it.
+  ///
+  /// @return     Whether a frame has been submitted for rasterization since
+  ///             the rendering surface was created.
+  ///
+  bool EnsureFrameSubmitted();
 
   /// @brief  Used by embedders to notify the shell of a new non-implicit view.
   ///

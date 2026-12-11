@@ -28,6 +28,23 @@ class VsyncWaiter : public std::enable_shared_from_this<VsyncWaiter> {
 
   void AsyncWaitForVsync(const Callback& callback);
 
+  //----------------------------------------------------------------------------
+  /// @brief      Synchronously invokes the callback registered by the last
+  ///             call to `AsyncWaitForVsync`, instead of waiting for the
+  ///             platform to deliver the vsync signal it is armed for.
+  ///
+  ///             The frame is timed as if the vsync happened now. The platform
+  ///             signal that was armed for the callback still arrives later.
+  ///             It finds no callback to invoke and is ignored, or it services
+  ///             a callback registered after this call, which is just a vsync
+  ///             signal for that request.
+  ///
+  /// @attention  Must be called on the UI task runner.
+  ///
+  /// @return     Whether there was a callback to invoke.
+  ///
+  bool FireCallbackNow();
+
  protected:
   // On some backends, the |FireCallback| needs to be made from a static C
   // method.
