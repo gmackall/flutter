@@ -897,6 +897,9 @@ class ThemeData with Diagnosticable {
   static Map<Type, Adaptation<Object>> _createAdaptationMap(
     Iterable<Adaptation<Object>> adaptations,
   ) {
+    if (adaptations.isEmpty) {
+      return const <Type, Adaptation<Object>>{};
+    }
     final adaptationMap = <Type, Adaptation<Object>>{
       for (final Adaptation<Object> adaptation in adaptations) adaptation.type: adaptation,
     };
@@ -1757,9 +1760,12 @@ class ThemeData with Diagnosticable {
     return _localizedThemeDataCache.putIfAbsent(
       _IdentityThemeDataCacheKey(baseTheme, localTextGeometry),
       () {
+        final TextTheme mergedTextTheme = localTextGeometry.merge(baseTheme.textTheme);
         return baseTheme.copyWith(
-          primaryTextTheme: localTextGeometry.merge(baseTheme.primaryTextTheme),
-          textTheme: localTextGeometry.merge(baseTheme.textTheme),
+          primaryTextTheme: identical(baseTheme.primaryTextTheme, baseTheme.textTheme)
+              ? mergedTextTheme
+              : localTextGeometry.merge(baseTheme.primaryTextTheme),
+          textTheme: mergedTextTheme,
         );
       },
     );
@@ -1819,6 +1825,9 @@ class ThemeData with Diagnosticable {
   static Map<Object, ThemeExtension<dynamic>> _themeExtensionIterableToMap(
     Iterable<ThemeExtension<dynamic>> extensionsIterable,
   ) {
+    if (extensionsIterable.isEmpty) {
+      return const <Object, ThemeExtension<dynamic>>{};
+    }
     return Map<Object, ThemeExtension<dynamic>>.unmodifiable(<Object, ThemeExtension<dynamic>>{
       // Strangely, the cast is necessary for tests to run.
       for (final ThemeExtension<dynamic> extension in extensionsIterable)

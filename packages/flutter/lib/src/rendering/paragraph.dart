@@ -399,6 +399,9 @@ class RenderParagraph extends RenderBox
   TextPainter? _textIntrinsicsCache;
 
   TextPainter get _textIntrinsics {
+    if (!hasSize) {
+      return _textPainter;
+    }
     return (_textIntrinsicsCache ??= TextPainter())
       ..text = _textPainter.text
       ..textAlign = _textPainter.textAlign
