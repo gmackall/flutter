@@ -33,6 +33,8 @@ config("allow_posix_names") {
 
 source_set("txt") {
   sources = [
+    "src/skia/fast_sk_unicode.cc",
+    "src/skia/fast_sk_unicode.h",
     "src/skia/paragraph_builder_skia.cc",
     "src/skia/paragraph_builder_skia.h",
     "src/skia/paragraph_skia.cc",
@@ -152,6 +154,7 @@ if (enable_unittests) {
     testonly = true
 
     sources = [
+      "tests/fast_sk_unicode_unittests.cc",
       "tests/font_collection_tests.cc",
       "tests/paragraph_builder_skia_tests.cc",
       "tests/paragraph_unittests.cc",

@@ -40,12 +40,14 @@ struct GeometryResult {
   Mode mode = Mode::kNormal;
 };
 
-static const GeometryResult kEmptyResult = {
-    .vertex_buffer =
-        {
-            .index_type = IndexType::kNone,
-        },
-};
+inline GeometryResult EmptyGeometryResult() {
+  return GeometryResult{
+      .vertex_buffer =
+          {
+              .index_type = IndexType::kNone,
+          },
+  };
+}
 
 class Geometry {
  public:

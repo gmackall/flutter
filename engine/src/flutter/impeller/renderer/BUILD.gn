@@ -102,10 +102,6 @@ impeller_component("renderer") {
     "//third_party/abseil-cpp/absl/status",
   ]
 
-  if (impeller_enable_compute) {
-    public_deps += [ ":compute_shaders" ]
-  }
-
   deps = [
     "//flutter/fml",
     "//third_party/abseil-cpp/absl/strings",
@@ -153,6 +149,9 @@ template("renderer_unittests_component") {
       "//flutter/impeller/golden_tests:golden_playground_test",
       "//flutter/testing:testing_lib",
     ]
+    if (impeller_enable_compute) {
+      deps += [ ":compute_shaders" ]
+    }
     if (defined(invoker.public_configs)) {
       public_configs = invoker.public_configs
     }

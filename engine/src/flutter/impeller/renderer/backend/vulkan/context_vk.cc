@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "flutter/fml/cpu_affinity.h"
+#include "flutter/fml/hash_combine.h"
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/renderer/backend/vulkan/allocator_vk.h"
@@ -660,6 +661,10 @@ void ContextVK::Shutdown() {
   if (transients_cache_) {
     transients_cache_->Shutdown();
   }
+  {
+    Lock lock(render_pass_cache_mutex_);
+    render_pass_cache_.clear();
+  }
   fence_waiter_->Terminate();
   resource_manager_.reset();
 
@@ -752,47 +757,105 @@ bool ContextVK::FinishQueue() {
   return true;
 }
 
-// Creating a render pass is observed to take an additional 6ms on a Pixel 7
-// device as the driver will lazily bootstrap and compile shaders to do so.
-// The render pass does not need to be begun or executed.
-void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
-  RenderTargetAllocator rt_allocator(GetResourceAllocator());
-  RenderTarget render_target =
-      rt_allocator.CreateOffscreenMSAA(*this, {1, 1}, 1);
+namespace {
 
-  RenderPassBuilderVK builder;
+void HashAttachmentDescription(
+    size_t& seed,
+    const std::optional<vk::AttachmentDescription>& desc) {
+  if (!desc.has_value()) {
+    seed = fml::HashCombine(seed, 0u);
+    return;
+  }
+  seed = fml::HashCombine(
+      seed, 1u, static_cast<uint32_t>(desc->flags),
+      static_cast<uint32_t>(desc->format), static_cast<uint32_t>(desc->samples),
+      static_cast<uint32_t>(desc->loadOp), static_cast<uint32_t>(desc->storeOp),
+      static_cast<uint32_t>(desc->stencilLoadOp),
+      static_cast<uint32_t>(desc->stencilStoreOp),
+      static_cast<uint32_t>(desc->initialLayout),
+      static_cast<uint32_t>(desc->finalLayout));
+}
 
-  render_target.IterateAllColorAttachments(
-      [&builder](size_t index, const ColorAttachment& attachment) -> bool {
-        builder.SetColorAttachment(
-            index,                                                    //
-            attachment.texture->GetTextureDescriptor().format,        //
-            attachment.texture->GetTextureDescriptor().sample_count,  //
-            attachment.load_action,                                   //
-            attachment.store_action                                   //
-        );
-        return true;
-      });
+}  // namespace
 
-  if (const auto& depth = render_target.GetDepthAttachment();
-      depth.has_value()) {
-    builder.SetDepthStencilAttachment(
-        depth->texture->GetTextureDescriptor().format,        //
-        depth->texture->GetTextureDescriptor().sample_count,  //
-        depth->load_action,                                   //
-        depth->store_action                                   //
-    );
-  } else if (const auto& stencil = render_target.GetStencilAttachment();
-             stencil.has_value()) {
-    builder.SetStencilAttachment(
-        stencil->texture->GetTextureDescriptor().format,        //
-        stencil->texture->GetTextureDescriptor().sample_count,  //
-        stencil->load_action,                                   //
-        stencil->store_action                                   //
-    );
+size_t RenderPassKeyVK::Hash::operator()(const RenderPassKeyVK& key) const {
+  size_t seed = 0u;
+  HashAttachmentDescription(seed, key.color0);
+  HashAttachmentDescription(seed, key.color0_resolve);
+  HashAttachmentDescription(seed, key.depth_stencil);
+  return seed;
+}
+
+SharedHandleVK<vk::RenderPass> ContextVK::GetOrCreateRenderPass(
+    const RenderPassBuilderVK& builder,
+    std::string_view debug_label) const {
+  const bool cacheable = builder.GetColorAttachments().empty() &&
+                         builder.GetResolves().empty();
+  RenderPassKeyVK key;
+  if (cacheable) {
+    key.color0 = builder.GetColor0();
+    key.color0_resolve = builder.GetColor0Resolve();
+    key.depth_stencil = builder.GetDepthStencil();
+    Lock lock(render_pass_cache_mutex_);
+    auto it = render_pass_cache_.find(key);
+    if (it != render_pass_cache_.end()) {
+      return it->second;
+    }
   }
 
   auto pass = builder.Build(GetDevice());
+  if (!pass) {
+    return {};
+  }
+  if (!debug_label.empty()) {
+    SetDebugName(pass.get(), debug_label);
+  }
+  auto shared_pass = MakeSharedVK(std::move(pass), GetDeviceHolder());
+  if (cacheable) {
+    Lock lock(render_pass_cache_mutex_);
+    auto [it, inserted] = render_pass_cache_.emplace(key, shared_pass);
+    return it->second;
+  }
+  return shared_pass;
+}
+
+// Creating a render pass is observed to take an additional 6ms on a Pixel 7
+// device as the driver will lazily bootstrap and compile shaders to do so.
+// Pre-build and cache both the onscreen swapchain MSAA pass and the offscreen
+// MSAA pass without allocating dummy textures, so Frame 1 and subsequent
+// swapchain images hit the shared render pass cache directly.
+void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
+  const auto& caps = GetCapabilities();
+  const PixelFormat color_format = caps->GetDefaultColorFormat();
+  const PixelFormat depth_stencil_format = caps->GetDefaultDepthStencilFormat();
+  const PixelFormat stencil_format = caps->GetDefaultStencilFormat();
+  const auto& stencil_config = RenderTarget::kDefaultStencilAttachmentConfig;
+
+  auto warm_pass = [&](bool is_swapchain, std::string_view label) {
+    RenderPassBuilderVK builder;
+    builder.SetColorAttachment(
+        /*index=*/0u,
+        /*format=*/color_format,
+        /*sample_count=*/SampleCount::kCount4,
+        /*load_action=*/LoadAction::kClear,
+        /*store_action=*/StoreAction::kMultisampleResolve,
+        /*current_layout=*/vk::ImageLayout::eUndefined,
+        /*is_swapchain=*/is_swapchain);
+    if (depth_stencil_format != PixelFormat::kUnknown) {
+      builder.SetDepthStencilAttachment(depth_stencil_format,
+                                        SampleCount::kCount4,
+                                        stencil_config.load_action,
+                                        stencil_config.store_action);
+    } else if (stencil_format != PixelFormat::kUnknown) {
+      builder.SetStencilAttachment(stencil_format, SampleCount::kCount4,
+                                   stencil_config.load_action,
+                                   stencil_config.store_action);
+    }
+    (void)GetOrCreateRenderPass(builder, label);
+  };
+
+  warm_pass(/*is_swapchain=*/true, "PrewarmedOnscreenMSAARenderPass");
+  warm_pass(/*is_swapchain=*/false, "PrewarmedOffscreenMSAARenderPass");
 }
 
 void ContextVK::DisposeThreadLocalCachedResources() {
