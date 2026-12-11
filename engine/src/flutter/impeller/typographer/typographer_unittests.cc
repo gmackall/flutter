@@ -3,8 +3,11 @@
 // found in the LICENSE file.
 
 #include "flutter/display_list/testing/dl_test_snippets.h"
+#include "flutter/fml/concurrent_message_loop.h"
+#include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/testing/testing.h"
 #include "gtest/gtest.h"
+#include "impeller/core/device_buffer.h"
 #include "impeller/core/host_buffer.h"
 #include "impeller/playground/playground.h"
 #include "impeller/playground/playground_test.h"
@@ -820,6 +823,284 @@ TEST(TypographerTest, SubpixelGlyphHashIsConsistentWithEquality) {
   // An equal key is found rather than inserted again.
   EXPECT_FALSE(
       map.emplace(SubpixelGlyph(glyph_a, kSubpixel10, red_copy), 0u).second);
+}
+
+namespace {
+
+class ConcurrentWorkerContextWrapper final : public Context {
+ public:
+  ConcurrentWorkerContextWrapper(
+      Context& inner,
+      std::shared_ptr<fml::ConcurrentMessageLoop> loop)
+      : Context(inner.GetFlags()), inner_(inner), loop_(std::move(loop)) {}
+
+  BackendType GetBackendType() const override {
+    return inner_.GetBackendType();
+  }
+  std::string DescribeGpuModel() const override {
+    return inner_.DescribeGpuModel();
+  }
+  bool IsValid() const override { return inner_.IsValid(); }
+  const std::shared_ptr<const Capabilities>& GetCapabilities() const override {
+    return inner_.GetCapabilities();
+  }
+  std::shared_ptr<Allocator> GetResourceAllocator() const override {
+    return inner_.GetResourceAllocator();
+  }
+  std::shared_ptr<ShaderLibrary> GetShaderLibrary() const override {
+    return inner_.GetShaderLibrary();
+  }
+  std::shared_ptr<SamplerLibrary> GetSamplerLibrary() const override {
+    return inner_.GetSamplerLibrary();
+  }
+  std::shared_ptr<PipelineLibrary> GetPipelineLibrary() const override {
+    return inner_.GetPipelineLibrary();
+  }
+  std::shared_ptr<CommandBuffer> CreateCommandBuffer() const override {
+    return inner_.CreateCommandBuffer();
+  }
+  std::shared_ptr<CommandQueue> GetCommandQueue() const override {
+    return inner_.GetCommandQueue();
+  }
+  void Shutdown() override {}
+  RuntimeStageBackend GetRuntimeStageBackend() const override {
+    return inner_.GetRuntimeStageBackend();
+  }
+  std::shared_ptr<const IdleWaiter> GetIdleWaiter() const override {
+    return inner_.GetIdleWaiter();
+  }
+  bool EnqueueCommandBuffer(
+      std::shared_ptr<CommandBuffer> command_buffer) override {
+    return inner_.EnqueueCommandBuffer(std::move(command_buffer));
+  }
+  bool FlushCommandBuffers() override { return inner_.FlushCommandBuffers(); }
+  bool AddTrackingFence(
+      const std::shared_ptr<Texture>& texture) const override {
+    return inner_.AddTrackingFence(texture);
+  }
+  std::shared_ptr<fml::ConcurrentTaskRunner> GetConcurrentWorkerTaskRunner()
+      const override {
+    return loop_ ? loop_->GetTaskRunner() : nullptr;
+  }
+  size_t GetConcurrentWorkerCount() const override {
+    return loop_ ? loop_->GetWorkerCount() : 1u;
+  }
+
+ private:
+  bool FinishQueue() override { return false; }
+
+  Context& inner_;
+  std::shared_ptr<fml::ConcurrentMessageLoop> loop_;
+};
+
+}  // namespace
+
+TEST_P(TypographerTest, ParallelFreeTypeRasterizationMatchesSerial) {
+  auto worker_loop = fml::ConcurrentMessageLoop::Create(4);
+  ConcurrentWorkerContextWrapper serial_ctx(*GetContext(), nullptr);
+  ConcurrentWorkerContextWrapper parallel_ctx(*GetContext(), worker_loop);
+
+  // 1. Alpha bitmap atlas across multiple font sizes and >90 unique glyphs,
+  //    guaranteed to engage multi-shard ScopedWorkerFreeType rasterization.
+  {
+    const char* sample =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        "!@#$%^&*()-_=+[]{}|;:',.<>?/~`";
+    std::vector<std::shared_ptr<TextFrame>> frames;
+    std::vector<GlyphProperties> props;
+    for (SkScalar size : {11.0f, 14.0f, 18.0f}) {
+      SkFont sk_font = flutter::testing::CreateTestFontOfSize(size);
+      auto blob = SkTextBlob::MakeFromString(sample, sk_font);
+      ASSERT_TRUE(blob);
+      frames.push_back(MakeTextFrameFromTextBlobSkia(blob));
+      props.emplace_back();
+    }
+
+    auto serial_typo = TypographerContextSkia::Make();
+    auto parallel_typo = TypographerContextSkia::Make();
+    auto serial_atlas_ctx =
+        serial_typo->CreateGlyphAtlasContext(GlyphAtlas::Type::kAlphaBitmap);
+    auto parallel_atlas_ctx =
+        parallel_typo->CreateGlyphAtlasContext(GlyphAtlas::Type::kAlphaBitmap);
+    auto serial_hb = HostBuffer::Create(
+        GetContext()->GetResourceAllocator(), GetContext()->GetIdleWaiter(),
+        GetContext()->GetCapabilities()->GetMinimumUniformAlignment());
+    auto parallel_hb = HostBuffer::Create(
+        GetContext()->GetResourceAllocator(), GetContext()->GetIdleWaiter(),
+        GetContext()->GetCapabilities()->GetMinimumUniformAlignment());
+
+    auto serial_atlas = CreateGlyphAtlas(
+        serial_ctx, serial_typo.get(), *serial_hb,
+        GlyphAtlas::Type::kAlphaBitmap, Matrix(), serial_atlas_ctx, frames,
+        props);
+    auto parallel_atlas = CreateGlyphAtlas(
+        parallel_ctx, parallel_typo.get(), *parallel_hb,
+        GlyphAtlas::Type::kAlphaBitmap, Matrix(), parallel_atlas_ctx, frames,
+        props);
+
+    ASSERT_NE(serial_atlas, nullptr);
+    ASSERT_NE(parallel_atlas, nullptr);
+    EXPECT_GT(serial_atlas->GetGlyphCount(), 150u);
+    EXPECT_EQ(serial_atlas->GetGlyphCount(), parallel_atlas->GetGlyphCount());
+
+    serial_atlas->IterateGlyphs([&](const ScaledFont& sf,
+                                    const SubpixelGlyph& g,
+                                    const Rect& rect) -> bool {
+      auto found = parallel_atlas->FindFontGlyphBounds({sf, g});
+      EXPECT_TRUE(found.has_value());
+      if (found.has_value()) {
+        EXPECT_EQ(found->atlas_bounds, rect);
+      }
+      return true;
+    });
+
+    auto serial_end = serial_hb->Emplace(1u, 1u, [](uint8_t*) {});
+    auto parallel_end = parallel_hb->Emplace(1u, 1u, [](uint8_t*) {});
+    ASSERT_GT(serial_end.GetRange().offset, 0u);
+    ASSERT_EQ(serial_end.GetRange().offset, parallel_end.GetRange().offset);
+    const uint8_t* serial_bytes = serial_end.GetBuffer()->OnGetContents();
+    const uint8_t* parallel_bytes = parallel_end.GetBuffer()->OnGetContents();
+    ASSERT_NE(serial_bytes, nullptr);
+    ASSERT_NE(parallel_bytes, nullptr);
+    const size_t nbytes = serial_end.GetRange().offset;
+    EXPECT_EQ(std::memcmp(serial_bytes, parallel_bytes, nbytes), 0);
+    size_t nonzero = 0;
+    for (size_t i = 0; i < nbytes; ++i) {
+      nonzero += (parallel_bytes[i] != 0);
+    }
+    EXPECT_GT(nonzero, 1000u);
+  }
+
+  // 2. Color emoji bitmap atlas (direct RGBA32 BlitDirectGlyph + parallel
+  //    ScopedWorkerFreeType rasterization).
+  {
+#if FML_OS_MACOSX
+    auto mapping =
+        flutter::testing::OpenFixtureAsSkData("Apple Color Emoji.ttc");
+#else
+    auto mapping = flutter::testing::OpenFixtureAsSkData("NotoColorEmoji.ttf");
+#endif
+    ASSERT_TRUE(mapping);
+    sk_sp<SkFontMgr> font_mgr = txt::GetDefaultFontManager();
+    auto emoji_tf = font_mgr->makeFromData(mapping);
+    ASSERT_TRUE(emoji_tf);
+    SkFont emoji_font(emoji_tf, 24.0f);
+    auto blob = SkTextBlob::MakeFromString(
+        "😀😁😂😃😄😅😆😇😈😉😊😋😌😍😎😏", emoji_font);
+    ASSERT_TRUE(blob);
+    auto frame = MakeTextFrameFromTextBlobSkia(blob);
+    ASSERT_EQ(frame->GetAtlasType(), GlyphAtlas::Type::kColorBitmap);
+
+    auto serial_typo = TypographerContextSkia::Make();
+    auto parallel_typo = TypographerContextSkia::Make();
+    auto serial_atlas_ctx =
+        serial_typo->CreateGlyphAtlasContext(GlyphAtlas::Type::kColorBitmap);
+    auto parallel_atlas_ctx =
+        parallel_typo->CreateGlyphAtlasContext(GlyphAtlas::Type::kColorBitmap);
+    auto serial_hb = HostBuffer::Create(
+        GetContext()->GetResourceAllocator(), GetContext()->GetIdleWaiter(),
+        GetContext()->GetCapabilities()->GetMinimumUniformAlignment());
+    auto parallel_hb = HostBuffer::Create(
+        GetContext()->GetResourceAllocator(), GetContext()->GetIdleWaiter(),
+        GetContext()->GetCapabilities()->GetMinimumUniformAlignment());
+
+    auto serial_atlas = CreateGlyphAtlas(
+        serial_ctx, serial_typo.get(), *serial_hb,
+        GlyphAtlas::Type::kColorBitmap, Matrix(), serial_atlas_ctx, frame);
+    auto parallel_atlas = CreateGlyphAtlas(
+        parallel_ctx, parallel_typo.get(), *parallel_hb,
+        GlyphAtlas::Type::kColorBitmap, Matrix(), parallel_atlas_ctx, frame);
+
+    ASSERT_NE(serial_atlas, nullptr);
+    ASSERT_NE(parallel_atlas, nullptr);
+    EXPECT_GE(serial_atlas->GetGlyphCount(), 10u);
+    EXPECT_EQ(serial_atlas->GetGlyphCount(), parallel_atlas->GetGlyphCount());
+
+    auto serial_end = serial_hb->Emplace(1u, 1u, [](uint8_t*) {});
+    auto parallel_end = parallel_hb->Emplace(1u, 1u, [](uint8_t*) {});
+    ASSERT_GT(serial_end.GetRange().offset, 0u);
+    ASSERT_EQ(serial_end.GetRange().offset, parallel_end.GetRange().offset);
+    const uint8_t* serial_bytes = serial_end.GetBuffer()->OnGetContents();
+    const uint8_t* parallel_bytes = parallel_end.GetBuffer()->OnGetContents();
+    ASSERT_NE(serial_bytes, nullptr);
+    ASSERT_NE(parallel_bytes, nullptr);
+    const size_t nbytes = serial_end.GetRange().offset;
+    EXPECT_EQ(std::memcmp(serial_bytes, parallel_bytes, nbytes), 0);
+    size_t nonzero = 0;
+    for (size_t i = 0; i < nbytes; ++i) {
+      nonzero += (parallel_bytes[i] != 0);
+    }
+    EXPECT_GT(nonzero, 1000u);
+  }
+}
+
+TEST_P(TypographerTest, ParallelFreeTypeDoesNotBlockOnSaturatedWorkerPool) {
+  auto worker_loop = fml::ConcurrentMessageLoop::Create(/*worker_count=*/4);
+  ConcurrentWorkerContextWrapper parallel_ctx(*GetContext(), worker_loop);
+
+  // Saturate all 4 worker threads so every glyph helper task sits queued behind
+  // blocked pool work. The raster thread must drain all shards itself and
+  // return immediately without waiting for any parked worker; once released,
+  // queued helper tasks must observe the closed gate and exit safely.
+  std::atomic<size_t> parked{0};
+  fml::ManualResetWaitableEvent all_parked;
+  fml::ManualResetWaitableEvent release_workers;
+  auto runner = worker_loop->GetTaskRunner();
+  for (size_t i = 0; i < 4; ++i) {
+    runner->PostTask([&]() {
+      if (parked.fetch_add(1u, std::memory_order_acq_rel) + 1u == 4u) {
+        all_parked.Signal();
+      }
+      release_workers.Wait();
+    });
+  }
+  all_parked.Wait();
+
+  const char* sample =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+      "!@#$%^&*()-_=+[]{}|;:',.<>?/~`";
+  std::vector<std::shared_ptr<TextFrame>> frames;
+  std::vector<GlyphProperties> props;
+  for (SkScalar size : {11.0f, 14.0f, 18.0f}) {
+    SkFont sk_font = flutter::testing::CreateTestFontOfSize(size);
+    auto blob = SkTextBlob::MakeFromString(sample, sk_font);
+    ASSERT_TRUE(blob);
+    frames.push_back(MakeTextFrameFromTextBlobSkia(blob));
+    props.emplace_back();
+  }
+
+  auto typo = TypographerContextSkia::Make();
+  auto atlas_ctx =
+      typo->CreateGlyphAtlasContext(GlyphAtlas::Type::kAlphaBitmap);
+  auto hb = HostBuffer::Create(
+      GetContext()->GetResourceAllocator(), GetContext()->GetIdleWaiter(),
+      GetContext()->GetCapabilities()->GetMinimumUniformAlignment());
+
+  // Would deadlock forever if 1.raster waited for queued remote tasks.
+  auto atlas = CreateGlyphAtlas(parallel_ctx, typo.get(), *hb,
+                                GlyphAtlas::Type::kAlphaBitmap, Matrix(),
+                                atlas_ctx, frames, props);
+  ASSERT_NE(atlas, nullptr);
+  EXPECT_GT(atlas->GetGlyphCount(), 150u);
+
+  // Destroy atlas/host-buffer stack locals before unblocking the queued tasks
+  // to verify late-starting helpers never touch freed stack memory.
+  atlas.reset();
+  hb.reset();
+  frames.clear();
+
+  release_workers.Signal();
+  // Drain the pool cleanly before exiting test scope.
+  fml::ManualResetWaitableEvent pool_drained;
+  std::atomic<size_t> tail_done{0};
+  for (size_t i = 0; i < 4; ++i) {
+    runner->PostTask([&]() {
+      if (tail_done.fetch_add(1u, std::memory_order_acq_rel) + 1u == 4u) {
+        pool_drained.Signal();
+      }
+    });
+  }
+  pool_drained.Wait();
 }
 
 }  // namespace testing
