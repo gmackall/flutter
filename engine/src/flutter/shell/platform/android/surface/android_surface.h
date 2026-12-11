@@ -48,6 +48,8 @@ class AndroidSurface {
 
   virtual void SetupImpellerSurface();
 
+  virtual void PrewarmImpellerSurface() {}
+
  protected:
   AndroidSurface();
 };

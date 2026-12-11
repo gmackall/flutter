@@ -15,7 +15,11 @@ import io.flutter.embedding.engine.flags.FlutterEngineFlags;
 public final class ApplicationInfoLoader {
 
   @NonNull
-  private static ApplicationInfo getApplicationInfo(@NonNull Context applicationContext) {
+  static ApplicationInfo getApplicationInfo(@NonNull Context applicationContext) {
+    ApplicationInfo cached = FlutterStartupPrewarmer.getCachedApplicationInfo(applicationContext);
+    if (cached != null) {
+      return cached;
+    }
     try {
       return applicationContext
           .getPackageManager()
@@ -59,8 +63,11 @@ public final class ApplicationInfoLoader {
    */
   @NonNull
   public static FlutterApplicationInfo load(@NonNull Context applicationContext) {
-    ApplicationInfo appInfo = getApplicationInfo(applicationContext);
+    return load(getApplicationInfo(applicationContext));
+  }
 
+  @NonNull
+  static FlutterApplicationInfo load(@NonNull ApplicationInfo appInfo) {
     // TODO(camsim99): Remove support for DEPRECATED_AOT_SHARED_LIBRARY_NAME and
     // DEPRECATED_FLUTTER_ASSETS_DIR
     // when all usage of the deprecated names has been removed.

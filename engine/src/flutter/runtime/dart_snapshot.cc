@@ -4,9 +4,14 @@
 
 #include "flutter/runtime/dart_snapshot.h"
 
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 #include "flutter/fml/build_config.h"
+#if !defined(FML_OS_WIN)
+#include <sys/stat.h>
+#endif
 #include "flutter/fml/native_library.h"
 #include "flutter/fml/paths.h"
 #include "flutter/fml/trace_event.h"
@@ -50,6 +55,63 @@ static std::unique_ptr<const fml::Mapping> GetFileMapping(
 // embedder API, embedders could specify the mapping directly. Once everyone
 // moves to the embedder API, this method can effectively be reduced to just
 // invoking the embedder_mapping_callback directly.
+static fml::RefPtr<fml::NativeLibrary> OpenCachedNativeLibrary(
+    const std::string& path) {
+  struct CachedLib {
+    fml::RefPtr<fml::NativeLibrary> lib;
+#if !defined(FML_OS_WIN)
+    bool has_stat = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
+#endif
+  };
+  static std::mutex* cache_mutex = new std::mutex();
+  static auto* cache = new std::unordered_map<std::string, CachedLib>();
+
+#if !defined(FML_OS_WIN)
+  struct stat st;
+  const bool has_stat = (::stat(path.c_str(), &st) == 0);
+#endif
+
+  {
+    std::scoped_lock lock(*cache_mutex);
+    auto it = cache->find(path);
+    if (it != cache->end()) {
+#if !defined(FML_OS_WIN)
+      if (!has_stat ||
+          (it->second.has_stat && it->second.dev == st.st_dev &&
+           it->second.ino == st.st_ino)) {
+        return it->second.lib;
+      }
+#else
+      return it->second.lib;
+#endif
+    }
+  }
+
+  auto native_library = fml::NativeLibrary::Create(path.c_str());
+  if (!native_library) {
+    return nullptr;
+  }
+
+  {
+    std::scoped_lock lock(*cache_mutex);
+    if (cache->size() < 32) {
+      CachedLib entry;
+      entry.lib = native_library;
+#if !defined(FML_OS_WIN)
+      entry.has_stat = has_stat;
+      if (has_stat) {
+        entry.dev = st.st_dev;
+        entry.ino = st.st_ino;
+      }
+#endif
+      (*cache)[path] = std::move(entry);
+    }
+  }
+  return native_library;
+}
+
 static std::shared_ptr<const fml::Mapping> SearchMapping(
     const MappingCallback& embedder_mapping_callback,
     const std::string& file_path,
@@ -79,19 +141,17 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
     if (path.empty()) {
       continue;
     }
-    auto native_library = fml::NativeLibrary::Create(path.c_str());
+    auto native_library = OpenCachedNativeLibrary(path);
     if (!native_library) {
       auto directory = fml::paths::GetExecutableDirectoryPath();
       if (directory.first) {
         std::string path_relative_to_executable =
             fml::paths::JoinPaths({directory.second, path});
-        native_library =
-            fml::NativeLibrary::Create(path_relative_to_executable.c_str());
+        native_library = OpenCachedNativeLibrary(path_relative_to_executable);
         if (!native_library) {
           std::string path_relative_to_parent =
               fml::paths::JoinPaths({directory.second, "..", path});
-          native_library =
-              fml::NativeLibrary::Create(path_relative_to_parent.c_str());
+          native_library = OpenCachedNativeLibrary(path_relative_to_parent);
         }
       }
     }
@@ -239,6 +299,16 @@ fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
   if (!Dart_IsPrecompiledRuntime()) {
     return nullptr;
   }
+
+#if FLUTTER_RELEASE
+  // Release builds do not ship a VM service isolate snapshot; skip four
+  // doomed dlopen("libvmservice_snapshot.so") probes that contend on bionic's
+  // g_dl_mutex against parallel GPU driver loading.
+  if (settings.vmservice_snapshot_library_path.empty() &&
+      !settings.vmservice_snapshot_data && !settings.vmservice_snapshot_instr) {
+    return nullptr;
+  }
+#endif
 
   std::vector<std::string> library_paths =
       settings.vmservice_snapshot_library_path;

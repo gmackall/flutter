@@ -6,11 +6,14 @@
 #define FLUTTER_SHELL_PLATFORM_ANDROID_ANDROID_CONTEXT_DYNAMIC_IMPELLER_H_
 
 #include <atomic>
+#include <optional>
 #include <thread>
 
 #include "flutter/fml/macros.h"
 #include "flutter/fml/native_library.h"
 #include "flutter/fml/synchronization/waitable_event.h"
+#include "flutter/fml/task_runner.h"
+#include "flutter/impeller/core/runtime_types.h"
 #include "flutter/shell/platform/android/android_context_gl_impeller.h"
 #include "flutter/shell/platform/android/android_context_vk_impeller.h"
 #include "flutter/shell/platform/android/context/android_context.h"
@@ -69,6 +72,24 @@ class AndroidContextDynamicImpeller : public AndroidContext {
 
   // |AndroidContext|
   void SetupImpellerContext() override;
+
+  /// @brief Starts one-shot background pre-creation of the Impeller Vulkan
+  ///        or OpenGLES context before Shell::Create runs.
+  static void PrewarmImpellerContext(
+      int api_level,
+      const AndroidContext::ContextSettings& settings,
+      fml::RefPtr<fml::TaskRunner> prewarm_io_task_runner = nullptr);
+
+  /// @brief Returns the RuntimeStageBackend without blocking if it is already
+  ///        known from backend cache or completed selection, allowing
+  ///        FragmentProgram::initFromAsset to avoid stalling on GPU setup.
+  static std::optional<impeller::RuntimeStageBackend>
+  TryGetEarlyRuntimeStageBackend(
+      const AndroidContext::ContextSettings& settings);
+
+  /// @brief Invalidates any in-flight or completed prewarmed context (e.g., if
+  ///        FlutterMain::Init is re-invoked with non-default CLI flags).
+  static void DiscardPrewarmedImpellerContext();
 
   /// @brief Retrieve the Impeller context, or nullptr if setup has not run.
   ///

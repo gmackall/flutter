@@ -47,6 +47,8 @@ class FlutterMain {
                    jlong initTimeMillis,
                    jint api_level);
 
+  static void PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level);
+
   void SetupDartVMServiceUriCallback(JNIEnv* env);
 
   FML_DISALLOW_COPY_AND_ASSIGN(FlutterMain);

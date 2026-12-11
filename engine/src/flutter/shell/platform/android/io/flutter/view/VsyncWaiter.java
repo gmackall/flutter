@@ -60,6 +60,14 @@ public class VsyncWaiter {
   @NonNull
   public static VsyncWaiter getInstance(
       @NonNull DisplayManager displayManager, @NonNull FlutterJNI flutterJNI) {
+    return getInstance(displayManager, flutterJNI, -1.0f);
+  }
+
+  @NonNull
+  public static VsyncWaiter getInstance(
+      @NonNull DisplayManager displayManager,
+      @NonNull FlutterJNI flutterJNI,
+      float prewarmedFps) {
     if (instance == null) {
       instance = new VsyncWaiter(flutterJNI);
     }
@@ -68,8 +76,11 @@ public class VsyncWaiter {
       listener.register();
     }
     if (instance.refreshPeriodNanos == -1) {
-      final Display primaryDisplay = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
-      float fps = primaryDisplay.getRefreshRate();
+      float fps = prewarmedFps;
+      if (fps <= 0.0f) {
+        final Display primaryDisplay = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+        fps = primaryDisplay.getRefreshRate();
+      }
       instance.refreshPeriodNanos = (long) (1000000000.0 / fps);
       flutterJNI.setRefreshRateFPS(fps);
     }

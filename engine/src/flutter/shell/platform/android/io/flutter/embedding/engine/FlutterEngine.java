@@ -17,6 +17,7 @@ import io.flutter.embedding.engine.dart.DartExecutor;
 import io.flutter.embedding.engine.dart.DartExecutor.DartEntrypoint;
 import io.flutter.embedding.engine.deferredcomponents.DeferredComponentManager;
 import io.flutter.embedding.engine.loader.FlutterLoader;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.plugins.PluginRegistry;
 import io.flutter.embedding.engine.plugins.activity.ActivityControlSurface;
 import io.flutter.embedding.engine.plugins.broadcastreceiver.BroadcastReceiverControlSurface;
@@ -337,11 +338,13 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     this.engineId = nextEngineId++;
     idToEngine.put(engineId, this);
 
-    AssetManager assetManager;
-    try {
-      assetManager = context.createPackageContext(context.getPackageName(), 0).getAssets();
-    } catch (NameNotFoundException e) {
-      assetManager = context.getAssets();
+    AssetManager assetManager = FlutterStartupPrewarmer.consumePackageAssets(context);
+    if (assetManager == null) {
+      try {
+        assetManager = context.createPackageContext(context.getPackageName(), 0).getAssets();
+      } catch (NameNotFoundException e) {
+        assetManager = context.getAssets();
+      }
     }
 
     FlutterInjector injector = FlutterInjector.instance();

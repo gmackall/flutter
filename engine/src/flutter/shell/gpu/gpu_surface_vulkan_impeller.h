@@ -22,9 +22,11 @@ class GPUSurfaceVulkanImpeller final : public Surface {
   ///                            neither acquire nor present an image: the
   ///                            compositor presents the layers instead, and a
   ///                            root-surface present would overwrite them.
-  explicit GPUSurfaceVulkanImpeller(GPUSurfaceVulkanDelegate* delegate,
-                                    std::shared_ptr<impeller::Context> context,
-                                    bool render_to_surface = true);
+  explicit GPUSurfaceVulkanImpeller(
+      GPUSurfaceVulkanDelegate* delegate,
+      std::shared_ptr<impeller::Context> context,
+      bool render_to_surface = true,
+      std::shared_ptr<impeller::AiksContext> prewarmed_aiks_context = nullptr);
 
   // |Surface|
   ~GPUSurfaceVulkanImpeller() override;

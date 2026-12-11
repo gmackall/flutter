@@ -56,6 +56,7 @@ import androidx.window.layout.WindowInfoTracker;
 import androidx.window.layout.WindowLayoutInfo;
 import io.flutter.Log;
 import io.flutter.embedding.engine.FlutterEngine;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.renderer.FlutterRenderer.DisplayFeatureState;
 import io.flutter.embedding.engine.renderer.FlutterRenderer.DisplayFeatureType;
@@ -151,6 +152,7 @@ public class FlutterView extends FrameLayout
   @Nullable private AndroidTouchProcessor androidTouchProcessor;
   @Nullable private AccessibilityBridge accessibilityBridge;
   @Nullable private TextServicesManager textServicesManager;
+  private boolean systemSettingsObserverRegistered = false;
 
   // Provides access to foldable/hinge information
   @Nullable private WindowInfoRepositoryCallbackAdapterWrapper windowInfoRepo;
@@ -217,6 +219,7 @@ public class FlutterView extends FrameLayout
         @Override
         public void onFlutterUiDisplayed() {
           isFlutterUiDisplayed = true;
+          registerDeferredObservers();
 
           for (FlutterUiDisplayListener listener : flutterUiDisplayListeners) {
             listener.onFlutterUiDisplayed();
@@ -421,6 +424,12 @@ public class FlutterView extends FrameLayout
     }
 
     isContentSizingEnabled = ContentSizingFlag.isEnabled(getContext());
+
+    // This view registers for window layout information when it is attached to its window, which
+    // happens during the first layout pass of that window, and that same pass creates the surface
+    // that Flutter renders to. Getting the expensive, process-wide part of that out of the way on
+    // a background thread now keeps it from delaying Flutter's first frame then.
+    WindowInfoRepositoryCallbackAdapterWrapper.preload(getContext());
 
     // FlutterView needs to be focusable so that the InputMethodManager can interact with it.
     setFocusable(true);
@@ -1211,19 +1220,27 @@ public class FlutterView extends FrameLayout
             // delegator.
             this.flutterEngine.getPlatformViewsController2());
 
-    try {
-      textServicesManager =
-          (TextServicesManager)
-              getContext().getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
+    final FlutterStartupPrewarmer.SettingsSnapshot startupSettings =
+        FlutterStartupPrewarmer.consumeSettingsSnapshot(getContext());
+
+    if (startupSettings != null) {
+      textServicesManager = null;
       spellCheckPlugin =
-          new SpellCheckPlugin(textServicesManager, this.flutterEngine.getSpellCheckChannel());
-    } catch (Exception e) {
-      Log.e(TAG, "TextServicesManager not supported by device, spell check disabled.");
+          new SpellCheckPlugin(getContext(), this.flutterEngine.getSpellCheckChannel());
+    } else {
+      try {
+        textServicesManager =
+            (TextServicesManager)
+                getContext().getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
+        spellCheckPlugin =
+            new SpellCheckPlugin(textServicesManager, this.flutterEngine.getSpellCheckChannel());
+      } catch (Exception e) {
+        Log.e(TAG, "TextServicesManager not supported by device, spell check disabled.");
+      }
     }
 
     scribePlugin =
-        new ScribePlugin(
-            this, textInputPlugin.getInputMethodManager(), this.flutterEngine.getScribeChannel());
+        new ScribePlugin(this, textInputPlugin, this.flutterEngine.getScribeChannel());
 
     localizationPlugin = this.flutterEngine.getLocalizationPlugin();
 
@@ -1237,7 +1254,8 @@ public class FlutterView extends FrameLayout
             flutterEngine.getAccessibilityChannel(),
             (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE),
             getContext().getContentResolver(),
-            flutterEngine.getPlatformViewsControllerDelegator());
+            flutterEngine.getPlatformViewsControllerDelegator(),
+            startupSettings);
     accessibilityBridge.setOnAccessibilityChangeListener(onAccessibilityChangeListener);
     resetWillNotDraw(
         accessibilityBridge.isAccessibilityEnabled(),
@@ -1256,22 +1274,18 @@ public class FlutterView extends FrameLayout
         .attachToFlutterRenderer(this.flutterEngine.getRenderer());
 
     // Inform the Android framework that it should retrieve a new InputConnection
-    // now that an engine is attached.
-    // TODO(mattcarroll): once this is proven to work, move this line ot TextInputPlugin
-    textInputPlugin.getInputMethodManager().restartInput(this);
+    // now that an engine is attached. When this view is not yet attached to a window
+    // (cold start), skip the redundant InputMethodManager lookup and restartInput IPC;
+    // Android initiates input connection setup when the view gains window focus.
+    if (isAttachedToWindow() || startupSettings == null) {
+      textInputPlugin.getInputMethodManager().restartInput(this);
+    }
 
     // Push View and Context related information from Android to Flutter.
-    sendUserSettingsToFlutter();
-    getContext()
-        .getContentResolver()
-        .registerContentObserver(
-            Settings.System.getUriFor(Settings.System.TEXT_SHOW_PASSWORD),
-            false,
-            systemSettingsObserver);
-    getContext()
-        .getContentResolver()
-        .registerContentObserver(
-            Settings.System.getUriFor(Settings.System.TIME_12_24), false, systemSettingsObserver);
+    sendUserSettingsToFlutter(startupSettings);
+    if (startupSettings == null || isFlutterUiDisplayed) {
+      registerSystemSettingsObservers();
+    }
 
     sendViewportMetricsToFlutter();
 
@@ -1314,7 +1328,10 @@ public class FlutterView extends FrameLayout
       listener.onFlutterEngineDetachedFromFlutterView();
     }
 
-    getContext().getContentResolver().unregisterContentObserver(systemSettingsObserver);
+    if (systemSettingsObserverRegistered) {
+      getContext().getContentResolver().unregisterContentObserver(systemSettingsObserver);
+      systemSettingsObserverRegistered = false;
+    }
 
     flutterEngine.getPlatformViewsController().detachFromView();
     flutterEngine.getPlatformViewsController2().detachFromView();
@@ -1331,7 +1348,9 @@ public class FlutterView extends FrameLayout
     // now that the engine is detached. The new InputConnection will be null, which
     // signifies that this View does not process input (until a new engine is attached).
     // TODO(mattcarroll): once this is proven to work, move this line ot TextInputPlugin
-    textInputPlugin.getInputMethodManager().restartInput(this);
+    if (textInputPlugin.isInputMethodManagerInitialized() || isAttachedToWindow()) {
+      textInputPlugin.getInputMethodManager().restartInput(this);
+    }
     textInputPlugin.destroy();
     keyboardManager.destroy();
     if (spellCheckPlugin != null) {
@@ -1515,6 +1534,33 @@ public class FlutterView extends FrameLayout
     flutterEngineAttachmentListeners.remove(listener);
   }
 
+  private void registerSystemSettingsObservers() {
+    if (systemSettingsObserverRegistered) {
+      return;
+    }
+    systemSettingsObserverRegistered = true;
+    getContext()
+        .getContentResolver()
+        .registerContentObserver(
+            Settings.System.getUriFor(Settings.System.TEXT_SHOW_PASSWORD),
+            false,
+            systemSettingsObserver);
+    getContext()
+        .getContentResolver()
+        .registerContentObserver(
+            Settings.System.getUriFor(Settings.System.TIME_12_24), false, systemSettingsObserver);
+  }
+
+  private void registerDeferredObservers() {
+    if (!isAttachedToFlutterEngine()) {
+      return;
+    }
+    registerSystemSettingsObservers();
+    if (accessibilityBridge != null) {
+      accessibilityBridge.registerDeferredObservers();
+    }
+  }
+
   /**
    * Send various user preferences of this Android device to Flutter.
    *
@@ -1525,6 +1571,11 @@ public class FlutterView extends FrameLayout
    */
   @VisibleForTesting
   /* package */ void sendUserSettingsToFlutter() {
+    sendUserSettingsToFlutter(null);
+  }
+
+  private void sendUserSettingsToFlutter(
+      @Nullable FlutterStartupPrewarmer.SettingsSnapshot startupSettings) {
     // Lookup the current brightness of the Android OS.
     boolean isNightModeOn =
         (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
@@ -1535,27 +1586,49 @@ public class FlutterView extends FrameLayout
             : SettingsChannel.PlatformBrightness.light;
 
     boolean isNativeSpellCheckServiceDefined = false;
+    boolean brieflyShowPassword;
+    boolean use24HourFormat;
 
-    if (textServicesManager != null) {
-      if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
-        List<SpellCheckerInfo> enabledSpellCheckerInfos =
-            textServicesManager.getEnabledSpellCheckerInfos();
-        boolean gboardSpellCheckerEnabled = false;
-
-        for (SpellCheckerInfo spellCheckerInfo : enabledSpellCheckerInfos) {
-          if (spellCheckerInfo.getPackageName().equals(GBOARD_PACKAGE_NAME)) {
-            gboardSpellCheckerEnabled = true;
-            break;
-          }
+    if (startupSettings != null) {
+      isNativeSpellCheckServiceDefined = startupSettings.nativeSpellCheckServiceDefined;
+      brieflyShowPassword = startupSettings.brieflyShowPassword;
+      use24HourFormat = startupSettings.use24HourFormat;
+    } else {
+      if (textServicesManager == null) {
+        try {
+          textServicesManager =
+              (TextServicesManager)
+                  getContext().getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
+        } catch (Exception ignored) {
+          textServicesManager = null;
         }
-
-        // Checks if enabled spell checker is the one that is suppported by Gboard, which is
-        // the one Flutter supports by default.
-        isNativeSpellCheckServiceDefined =
-            textServicesManager.isSpellCheckerEnabled() && gboardSpellCheckerEnabled;
-      } else {
-        isNativeSpellCheckServiceDefined = true;
       }
+      if (textServicesManager != null) {
+        if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
+          List<SpellCheckerInfo> enabledSpellCheckerInfos =
+              textServicesManager.getEnabledSpellCheckerInfos();
+          boolean gboardSpellCheckerEnabled = false;
+
+          for (SpellCheckerInfo spellCheckerInfo : enabledSpellCheckerInfos) {
+            if (spellCheckerInfo.getPackageName().equals(GBOARD_PACKAGE_NAME)) {
+              gboardSpellCheckerEnabled = true;
+              break;
+            }
+          }
+
+          // Checks if enabled spell checker is the one that is suppported by Gboard, which is
+          // the one Flutter supports by default.
+          isNativeSpellCheckServiceDefined =
+              textServicesManager.isSpellCheckerEnabled() && gboardSpellCheckerEnabled;
+        } else {
+          isNativeSpellCheckServiceDefined = true;
+        }
+      }
+      brieflyShowPassword =
+          Settings.System.getInt(
+                  getContext().getContentResolver(), Settings.System.TEXT_SHOW_PASSWORD, 1)
+              == 1;
+      use24HourFormat = DateFormat.is24HourFormat(getContext());
     }
 
     flutterEngine
@@ -1564,11 +1637,8 @@ public class FlutterView extends FrameLayout
         .setTextScaleFactor(getResources().getConfiguration().fontScale)
         .setDisplayMetrics(getResources().getDisplayMetrics())
         .setNativeSpellCheckServiceDefined(isNativeSpellCheckServiceDefined)
-        .setBrieflyShowPassword(
-            Settings.System.getInt(
-                    getContext().getContentResolver(), Settings.System.TEXT_SHOW_PASSWORD, 1)
-                == 1)
-        .setUse24HourFormat(DateFormat.is24HourFormat(getContext()))
+        .setBrieflyShowPassword(brieflyShowPassword)
+        .setUse24HourFormat(use24HourFormat)
         .setPlatformBrightness(brightness)
         .send();
   }

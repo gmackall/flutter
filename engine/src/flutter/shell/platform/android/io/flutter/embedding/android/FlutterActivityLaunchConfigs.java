@@ -11,6 +11,7 @@ import android.os.Bundle;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import io.flutter.embedding.engine.loader.FlutterLoader;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import java.util.List;
 
 /** Collection of Flutter launch configuration options. */
@@ -78,10 +79,13 @@ public class FlutterActivityLaunchConfigs {
   @Nullable
   public static String getInitialRouteFromManifest(@NonNull Context context) {
     try {
-      ApplicationInfo appInfo =
-          context
-              .getPackageManager()
-              .getApplicationInfo(context.getPackageName(), PackageManager.GET_META_DATA);
+      ApplicationInfo appInfo = FlutterStartupPrewarmer.getCachedApplicationInfo(context);
+      if (appInfo == null) {
+        appInfo =
+            context
+                .getPackageManager()
+                .getApplicationInfo(context.getPackageName(), PackageManager.GET_META_DATA);
+      }
       List<String> shellArgs = FlutterLoader.getManifestEngineShellArgs(appInfo.metaData);
       if (shellArgs != null) {
         final String routeFlag = "--route=";

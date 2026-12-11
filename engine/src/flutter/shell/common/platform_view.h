@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "flutter/common/graphics/texture.h"
 #include "flutter/common/task_runners.h"
@@ -30,6 +31,7 @@
 namespace impeller {
 
 class Context;
+enum class RuntimeStageBackend;
 
 }  // namespace impeller
 
@@ -708,6 +710,13 @@ class PlatformView {
 
   virtual std::shared_ptr<impeller::Context> GetImpellerContext() const;
 
+  // Returns the expected RuntimeStageBackend without blocking if already known
+  // (e.g., from a completed backend probe or OS-build-keyed cache), allowing
+  // FragmentProgram::initFromAsset to proceed without stalling on full GPU
+  // context creation.
+  virtual std::optional<impeller::RuntimeStageBackend>
+  GetExpectedRuntimeStageBackend() const;
+
   //----------------------------------------------------------------------------
   /// @brief      Used by the shell to notify the embedder that the resource
   ///             context previously obtained via a call to
@@ -1049,6 +1058,14 @@ class PlatformView {
   ///             This is intended to be called from the raster thread so that
   ///             Impeller context creation can be moved off the startup path.
   virtual void SetupImpellerContext() {}
+
+  //--------------------------------------------------------------------------
+  /// @brief      Prewarms surface-independent Impeller rendering state
+  ///             (e.g. AiksContext/ContentContext pipelines and GPU driver
+  ///             command-buffer compilation) on the raster thread after
+  ///             SetupImpellerContext() so it overlaps Activity/Dart startup
+  ///             instead of stalling OnPlatformViewCreated / Frame 1.
+  virtual void PrewarmImpellerSurface() {}
 
  protected:
   //----------------------------------------------------------------------------
