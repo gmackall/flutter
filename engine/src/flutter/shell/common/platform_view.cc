@@ -88,12 +88,28 @@ void PlatformView::NotifyCreatedDeferred(SurfaceFactory surface_factory) {
   delegate_.OnPlatformViewCreatedDeferred(std::move(surface_factory));
 }
 
+void PlatformView::NotifyPrewarmSurface(PrewarmedSurface surface) {
+  delegate_.OnPlatformViewPrewarmSurface(std::move(surface));
+}
+
+void PlatformView::NotifyCreatedWithPrewarmedSurface(
+    PrewarmedSurfaceAttacher attacher,
+    SurfaceFactory surface_factory,
+    bool prewarmed_size_matches) {
+  delegate_.OnPlatformViewCreatedWithPrewarmedSurface(
+      std::move(attacher), std::move(surface_factory), prewarmed_size_matches);
+}
+
 void PlatformView::NotifyDestroyed() {
   delegate_.OnPlatformViewDestroyed();
 }
 
 void PlatformView::ScheduleFrame() {
   delegate_.OnPlatformViewScheduleFrame();
+}
+
+bool PlatformView::EnsureFrameSubmitted() {
+  return delegate_.OnPlatformViewEnsureFrameSubmitted();
 }
 
 void PlatformView::AddView(int64_t view_id,

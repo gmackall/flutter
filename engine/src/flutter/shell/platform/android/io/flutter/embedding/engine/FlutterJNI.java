@@ -641,6 +641,27 @@ public class FlutterJNI {
   private native void nativeSurfaceCreated(long nativeShellHolderId, @NonNull Surface surface);
 
   /**
+   * Call this method when the size of the {@link Surface} that Flutter is about to be given can be
+   * predicted before the {@link Surface} exists.
+   *
+   * <p>This lets the engine set up its rendering resources, and render its first frames, while
+   * Android is still creating the {@link Surface}. A frame rendered ahead of time is only shown if
+   * {@link #onSurfaceCreated(Surface)} is then called with a {@link Surface} of the predicted size,
+   * and the viewport metrics did not change after it was rendered.
+   *
+   * <p>This has no effect once {@link #onSurfaceCreated(Surface)} has been called, or if the
+   * engine's rendering backend cannot render without a {@link Surface}.
+   */
+  @UiThread
+  public void prewarmSurface(int width, int height) {
+    ensureRunningOnMainThread();
+    ensureAttachedToNative();
+    nativePrewarmSurface(nativeShellHolderId, width, height);
+  }
+
+  private native void nativePrewarmSurface(long nativeShellHolderId, int width, int height);
+
+  /**
    * In hybrid composition, call this method when the {@link Surface} has changed.
    *
    * <p>In hybrid composition, the root surfaces changes from {@link
@@ -1046,6 +1067,25 @@ public class FlutterJNI {
   }
 
   private native void nativeScheduleFrame(long nativeShellHolderId);
+
+  /**
+   * Returns whether the engine has submitted a frame for rasterization since the surface it
+   * currently renders to was created.
+   *
+   * <p>A submitted frame reaches the surface without further work on this thread. If no frame has
+   * been submitted yet but one is scheduled, and Dart runs on this thread, the engine builds that
+   * frame before returning instead of waiting for the next vsync.
+   */
+  @UiThread
+  public boolean ensureFrameSubmitted() {
+    ensureRunningOnMainThread();
+    if (!isAttached()) {
+      return false;
+    }
+    return nativeEnsureFrameSubmitted(nativeShellHolderId);
+  }
+
+  private native boolean nativeEnsureFrameSubmitted(long nativeShellHolderId);
 
   /**
    * Unregisters a texture that was registered with {@link #registerTexture(long,

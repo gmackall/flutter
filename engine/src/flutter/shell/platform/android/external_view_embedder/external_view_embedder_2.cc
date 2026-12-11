@@ -39,14 +39,16 @@ AndroidExternalViewEmbedder2::AndroidExternalViewEmbedder2(
     const AndroidContext& android_context,
     std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
     std::shared_ptr<AndroidSurfaceFactory> surface_factory,
-    const TaskRunners& task_runners)
+    const TaskRunners& task_runners,
+    std::shared_ptr<DetachedRenderingState> detached_rendering)
     : ExternalViewEmbedder(),
       android_context_(android_context),
       jni_facade_(std::move(jni_facade)),
       surface_factory_(std::move(surface_factory)),
       surface_pool_(
           std::make_unique<SurfacePool>(/*use_new_surface_methods=*/true)),
-      task_runners_(task_runners) {}
+      task_runners_(task_runners),
+      detached_rendering_(std::move(detached_rendering)) {}
 
 // |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder2::PrerollCompositeEmbeddedView(
@@ -92,6 +94,16 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
     const std::shared_ptr<impeller::AiksContext>& aiks_context,
     std::unique_ptr<SurfaceFrame> frame) {
   TRACE_EVENT0("flutter", "AndroidExternalViewEmbedder2::SubmitFlutterView");
+
+  if (detached_rendering_ && detached_rendering_->detached.load() &&
+      FrameHasPlatformLayers()) {
+    // This frame is rendered before the native window exists. The platform
+    // views and the overlay surface are positioned relative to that window,
+    // so the frame cannot be composited yet. Drop it. The frame that was
+    // rendered before it must not be shown in its place.
+    detached_rendering_->dropped_frame.store(true);
+    return;
+  }
 
   if (!FrameHasPlatformLayers()) {
     frame->Submit();

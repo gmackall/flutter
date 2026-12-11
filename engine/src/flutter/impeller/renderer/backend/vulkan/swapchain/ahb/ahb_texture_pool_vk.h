@@ -96,6 +96,14 @@ class AHBTexturePoolVK {
   void Push(std::shared_ptr<AHBTextureSourceVK> texture,
             fml::UniqueFD render_ready_fence);
 
+  //----------------------------------------------------------------------------
+  /// @brief      Creates textures ahead of their first use until the pool
+  ///             holds the given number of them.
+  ///
+  /// @param[in]  count  The number of textures the pool should hold.
+  ///
+  void Reserve(size_t count);
+
  private:
   const std::weak_ptr<Context> context_;
   const android::HardwareBufferDescriptor desc_;

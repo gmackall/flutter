@@ -57,6 +57,21 @@ class Animator final {
   void RequestFrame(bool regenerate_layer_trees = true);
 
   //--------------------------------------------------------------------------
+  /// @brief    Begins the frame requested by `RequestFrame` now, on the
+  ///           calling thread, instead of at the next vsync.
+  ///
+  ///           This is for frames that have nothing on screen to stay in
+  ///           step with, such as the first frame rendered into a new
+  ///           surface. Waiting for the vsync only delays them.
+  ///
+  ///           Must be called on the UI task runner, and not from within a
+  ///           frame.
+  ///
+  /// @return   Whether a requested frame was pending and has been serviced.
+  ///
+  bool BeginScheduledFrameNow();
+
+  //--------------------------------------------------------------------------
   /// @brief    Tells the Animator that all views that should render for this
   ///           frame have been rendered.
   ///

@@ -97,6 +97,7 @@ public class FlutterRenderer implements TextureRegistry {
   @NonNull private final AtomicLong nextTextureId = new AtomicLong(0L);
   @Nullable private Surface surface;
   private boolean isDisplayingFlutterUi = false;
+  @Nullable private ViewportMetrics lastSentViewportMetrics;
   private final Handler handler = new Handler();
 
   @NonNull
@@ -147,6 +148,21 @@ public class FlutterRenderer implements TextureRegistry {
    */
   public boolean isDisplayingFlutterUi() {
     return isDisplayingFlutterUi;
+  }
+
+  /**
+   * Returns true if a Flutter frame is on its way to the surface this {@code FlutterRenderer}
+   * renders to: the frame has been built and handed to the raster thread, which presents it
+   * without further work on the main thread.
+   *
+   * <p>If no frame has been built since the surface was connected, but one is scheduled, this
+   * builds it before returning instead of leaving it to the next vsync. The first frame for a
+   * surface has nothing on screen to stay in step with, so the vsync would only delay it.
+   *
+   * <p>{@link #isDisplayingFlutterUi()} becomes true once that frame has been presented.
+   */
+  public boolean ensureFrameSubmitted() {
+    return surface != null && flutterJNI.ensureFrameSubmitted();
   }
 
   /**
@@ -1147,6 +1163,19 @@ public class FlutterRenderer implements TextureRegistry {
   // ------ END TextureRegistry IMPLEMENTATION ----
 
   /**
+   * Notifies Flutter of the size of the {@link Surface} that it is predicted to be given in {@link
+   * #startRenderingToSurface(Surface, boolean)}, before that {@link Surface} exists.
+   *
+   * <p>See {@link FlutterJNI#prewarmSurface(int, int)}.
+   */
+  public void prewarmSurface(int width, int height) {
+    if (surface != null || width <= 0 || height <= 0) {
+      return;
+    }
+    flutterJNI.prewarmSurface(width, height);
+  }
+
+  /**
    * Notifies Flutter that the given {@code surface} was created and is available for Flutter
    * rendering.
    *
@@ -1238,6 +1267,11 @@ public class FlutterRenderer implements TextureRegistry {
     displayFeatureBounds[offset + 3] = bounds.bottom;
   }
 
+  /** Whether Flutter has been sent viewport metrics by {@link #setViewportMetrics}. */
+  public boolean hasViewportMetrics() {
+    return lastSentViewportMetrics != null;
+  }
+
   /**
    * Notifies Flutter that the viewport metrics, e.g. window height and width, have changed.
    *
@@ -1252,6 +1286,16 @@ public class FlutterRenderer implements TextureRegistry {
     if (!viewportMetrics.validate()) {
       return;
     }
+    // Flutter lays out and renders a frame for every set of viewport metrics that it is sent, so
+    // it is not sent metrics that it already has. This also keeps a frame that was rendered for
+    // predicted metrics valid when the metrics turn out to be as predicted. See prewarmSurface.
+    if (viewportMetrics.sameAs(lastSentViewportMetrics)) {
+      return;
+    }
+    if (lastSentViewportMetrics == null) {
+      lastSentViewportMetrics = new ViewportMetrics();
+    }
+    lastSentViewportMetrics.copyFrom(viewportMetrics);
     Log.v(
         TAG,
         "Setting viewport metrics\n"
@@ -1475,6 +1519,84 @@ public class FlutterRenderer implements TextureRegistry {
 
     // Specifically display cutouts.
     private final List<DisplayFeature> displayCutouts = new ArrayList<>();
+
+    /** Makes these metrics a copy of the given ones. */
+    public void copyFrom(@NonNull ViewportMetrics other) {
+      if (other == this) {
+        return;
+      }
+      devicePixelRatio = other.devicePixelRatio;
+      width = other.width;
+      height = other.height;
+      minWidth = other.minWidth;
+      maxWidth = other.maxWidth;
+      minHeight = other.minHeight;
+      maxHeight = other.maxHeight;
+      viewPaddingTop = other.viewPaddingTop;
+      viewPaddingRight = other.viewPaddingRight;
+      viewPaddingBottom = other.viewPaddingBottom;
+      viewPaddingLeft = other.viewPaddingLeft;
+      viewInsetTop = other.viewInsetTop;
+      viewInsetRight = other.viewInsetRight;
+      viewInsetBottom = other.viewInsetBottom;
+      viewInsetLeft = other.viewInsetLeft;
+      systemGestureInsetTop = other.systemGestureInsetTop;
+      systemGestureInsetRight = other.systemGestureInsetRight;
+      systemGestureInsetBottom = other.systemGestureInsetBottom;
+      systemGestureInsetLeft = other.systemGestureInsetLeft;
+      physicalTouchSlop = other.physicalTouchSlop;
+      displayCornerRadiusTopLeft = other.displayCornerRadiusTopLeft;
+      displayCornerRadiusTopRight = other.displayCornerRadiusTopRight;
+      displayCornerRadiusBottomRight = other.displayCornerRadiusBottomRight;
+      displayCornerRadiusBottomLeft = other.displayCornerRadiusBottomLeft;
+      setDisplayFeatures(other.displayFeatures);
+      setDisplayCutouts(other.displayCutouts);
+    }
+
+    /** Whether Flutter would be sent the same values for these metrics as for the given ones. */
+    public boolean sameAs(@Nullable ViewportMetrics other) {
+      return other != null
+          && devicePixelRatio == other.devicePixelRatio
+          && width == other.width
+          && height == other.height
+          && minWidth == other.minWidth
+          && maxWidth == other.maxWidth
+          && minHeight == other.minHeight
+          && maxHeight == other.maxHeight
+          && viewPaddingTop == other.viewPaddingTop
+          && viewPaddingRight == other.viewPaddingRight
+          && viewPaddingBottom == other.viewPaddingBottom
+          && viewPaddingLeft == other.viewPaddingLeft
+          && viewInsetTop == other.viewInsetTop
+          && viewInsetRight == other.viewInsetRight
+          && viewInsetBottom == other.viewInsetBottom
+          && viewInsetLeft == other.viewInsetLeft
+          && systemGestureInsetTop == other.systemGestureInsetTop
+          && systemGestureInsetRight == other.systemGestureInsetRight
+          && systemGestureInsetBottom == other.systemGestureInsetBottom
+          && systemGestureInsetLeft == other.systemGestureInsetLeft
+          && physicalTouchSlop == other.physicalTouchSlop
+          && displayCornerRadiusTopLeft == other.displayCornerRadiusTopLeft
+          && displayCornerRadiusTopRight == other.displayCornerRadiusTopRight
+          && displayCornerRadiusBottomRight == other.displayCornerRadiusBottomRight
+          && displayCornerRadiusBottomLeft == other.displayCornerRadiusBottomLeft
+          && sameFeatures(displayFeatures, other.displayFeatures)
+          && sameFeatures(displayCutouts, other.displayCutouts);
+    }
+
+    private static boolean sameFeatures(List<DisplayFeature> a, List<DisplayFeature> b) {
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (int i = 0; i < a.size(); i++) {
+        final DisplayFeature x = a.get(i);
+        final DisplayFeature y = b.get(i);
+        if (!x.bounds.equals(y.bounds) || x.type != y.type || x.state != y.state) {
+          return false;
+        }
+      }
+      return true;
+    }
 
     public List<DisplayFeature> getDisplayFeatures() {
       return displayFeatures;

@@ -902,6 +902,16 @@ class Engine final : public RuntimeDelegate {
   /// tree.
   void ScheduleFrame() { ScheduleFrame(true); }
 
+  //----------------------------------------------------------------------------
+  /// @brief      Begins the frame scheduled via `Engine::ScheduleFrame` now,
+  ///             on the calling thread, instead of at the next vsync.
+  ///
+  /// @see        `Animator::BeginScheduledFrameNow`
+  ///
+  /// @return     Whether a scheduled frame was pending and has been serviced.
+  ///
+  bool BeginScheduledFrameNow();
+
   // |RuntimeDelegate|
   void OnAllViewsRendered() override;
 

@@ -102,6 +102,31 @@ bool AndroidSurfaceDynamicImpeller::SetNativeWindow(
   return true;
 }
 
+bool AndroidSurfaceDynamicImpeller::PrepareDetachedRendering(
+    const DlISize& size,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  // Only the Vulkan backend can render before there is a native window.
+  return vulkan_surface_ &&
+         vulkan_surface_->PrepareDetachedRendering(size, jni_facade);
+}
+
+void AndroidSurfaceDynamicImpeller::DiscardDetachedFrame() {
+  if (vulkan_surface_) {
+    vulkan_surface_->DiscardDetachedFrame();
+  }
+}
+
+AndroidSurface::AttachResult AndroidSurfaceDynamicImpeller::AttachNativeWindow(
+    fml::RefPtr<AndroidNativeWindow> window,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+    bool present_detached_frame) {
+  if (!vulkan_surface_) {
+    return AttachResult::kFailed;
+  }
+  return vulkan_surface_->AttachNativeWindow(std::move(window), jni_facade,
+                                             present_detached_frame);
+}
+
 std::unique_ptr<Surface>
 AndroidSurfaceDynamicImpeller::CreateSnapshotSurface() {
   if (vulkan_surface_) {

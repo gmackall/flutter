@@ -21,4 +21,19 @@ std::shared_ptr<impeller::Context> AndroidSurface::GetImpellerContext() {
 
 void AndroidSurface::SetupImpellerSurface() {}
 
+bool AndroidSurface::PrepareDetachedRendering(
+    const DlISize& size,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  return false;
+}
+
+void AndroidSurface::DiscardDetachedFrame() {}
+
+AndroidSurface::AttachResult AndroidSurface::AttachNativeWindow(
+    fml::RefPtr<AndroidNativeWindow> window,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+    bool present_detached_frame) {
+  return AttachResult::kFailed;
+}
+
 }  // namespace flutter
