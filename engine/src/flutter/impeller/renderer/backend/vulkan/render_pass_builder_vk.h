@@ -47,6 +47,10 @@ class RenderPassBuilderVK {
                                             LoadAction load_action,
                                             StoreAction store_action);
 
+  RenderPassBuilderVK& SetEnableInputAttachments(bool enable);
+
+  bool GetEnableInputAttachments() const;
+
   vk::UniqueRenderPass Build(const vk::Device& device) const;
 
   // Visible for testing.
@@ -73,6 +77,7 @@ class RenderPassBuilderVK {
   // Color attachment 0 is stored in the field above and not in these maps.
   std::map<size_t, vk::AttachmentDescription> colors_;
   std::map<size_t, vk::AttachmentDescription> resolves_;
+  bool enable_input_attachments_ = true;
 };
 
 //------------------------------------------------------------------------------

@@ -4,11 +4,17 @@
 
 #include "impeller/entity/contents/content_context.h"
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "flutter/display_list/image/dl_image.h"
+#include "flutter/fml/closure.h"
+#include "flutter/fml/message_loop.h"
+#include "flutter/fml/message_loop_task_queues.h"
 #include "fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/core/formats.h"
@@ -33,9 +39,193 @@ namespace impeller {
 
 namespace {
 
+enum class StartupPipelineId : uint16_t {
+  kGlyphAtlas = 0,
+  kSolidFill,
+  kTexture,
+  kFastGradient,
+  kCircle,
+  kUberSDFSSBO,
+  kUberSDF,
+  kComplexRSE,
+  kLinearGradientSSBOFill,
+  kRadialGradientSSBOFill,
+  kConicalGradientSSBOFill,
+  kConicalGradientSSBOFillRadial,
+  kConicalGradientSSBOFillStrip,
+  kConicalGradientSSBOFillStripAndRadial,
+  kSweepGradientSSBOFill,
+  kLinearGradientUniformFill,
+  kRadialGradientUniformFill,
+  kConicalGradientUniformFill,
+  kConicalGradientUniformFillRadial,
+  kConicalGradientUniformFillStrip,
+  kConicalGradientUniformFillStripAndRadial,
+  kSweepGradientUniformFill,
+  kLinearGradientFill,
+  kRadialGradientFill,
+  kConicalGradientFill,
+  kConicalGradientFillRadial,
+  kConicalGradientFillStrip,
+  kConicalGradientFillStripAndRadial,
+  kSweepGradientFill,
+  kClip,
+  kTextureDownsample,
+  kTextureDownsampleBounded,
+  kRRectBlur,
+  kRSuperellipseBlur,
+  kTextureStrictSrc,
+  kTiledTexture,
+  kGaussianBlur,
+  kColorMatrixColorFilter,
+  kShadowVertices,
+  kVerticesUber1,
+  kVerticesUber2,
+  kPorterDuffBlend,
+  kFramebufferBlendColor,
+  kFramebufferBlendColorBurn,
+  kFramebufferBlendColorDodge,
+  kFramebufferBlendDarken,
+  kFramebufferBlendDifference,
+  kFramebufferBlendExclusion,
+  kFramebufferBlendHardLight,
+  kFramebufferBlendHue,
+  kFramebufferBlendLighten,
+  kFramebufferBlendLuminosity,
+  kFramebufferBlendMultiply,
+  kFramebufferBlendOverlay,
+  kFramebufferBlendSaturation,
+  kFramebufferBlendScreen,
+  kFramebufferBlendSoftLight,
+  kBlendColor,
+  kBlendColorBurn,
+  kBlendColorDodge,
+  kBlendDarken,
+  kBlendDifference,
+  kBlendExclusion,
+  kBlendHardLight,
+  kBlendHue,
+  kBlendLighten,
+  kBlendLuminosity,
+  kBlendMultiply,
+  kBlendOverlay,
+  kBlendSaturation,
+  kBlendScreen,
+  kBlendSoftLight,
+  kMorphologyFilter,
+  kLinearToSrgbFilter,
+  kSrgbToLinearFilter,
+  kYUVToRGBFilter,
+  kTiledTextureExternal,
+  kTiledTextureUvExternal,
+  kTextureDownsampleGles,
+  kCount,
+};
+
+constexpr size_t kStartupPipelineCount =
+    static_cast<size_t>(StartupPipelineId::kCount);
+constexpr uint32_t kStartupManifestMagic = 0x4631504Du;  // 'F1PM'
+constexpr uint32_t kStartupManifestVersion = 1u;
+constexpr size_t kMaxStartupManifestEntries = 64u;
+
+struct StartupManifestHeader {
+  uint32_t magic = kStartupManifestMagic;
+  uint32_t version = kStartupManifestVersion;
+  uint64_t caps_fingerprint = 0u;
+  uint32_t entry_count = 0u;
+  uint32_t reserved = 0u;
+};
+
+struct StartupManifestEntry {
+  uint16_t pipeline_id = 0u;
+  uint16_t reserved = 0u;
+  uint32_t padding = 0u;
+  uint64_t options_key = 0u;
+};
+
+uint64_t ComputeStartupCapsFingerprint(const Context& context) {
+  const Capabilities& caps = *context.GetCapabilities();
+  uint64_t fp = static_cast<uint64_t>(kStartupPipelineCount);
+  fp = (fp << 8) | static_cast<uint64_t>(caps.GetDefaultColorFormat());
+  fp = (fp << 8) | static_cast<uint64_t>(caps.GetDefaultGlyphAtlasFormat());
+  fp = (fp << 1) | (caps.SupportsOffscreenMSAA() ? 1ull : 0ull);
+  fp = (fp << 1) | (caps.SupportsSSBO() ? 1ull : 0ull);
+  fp = (fp << 1) | (caps.SupportsFramebufferFetch() ? 1ull : 0ull);
+  fp = (fp << 1) | (caps.SupportsDecalSamplerAddressMode() ? 1ull : 0ull);
+  fp = (fp << 1) | (context.GetFlags().use_sdfs ? 1ull : 0ull);
+  return fp;
+}
+
+std::vector<std::pair<uint16_t, uint64_t>> ParseStartupManifest(
+    const std::vector<uint8_t>& raw,
+    uint64_t expected_fingerprint) {
+  if (raw.size() < sizeof(StartupManifestHeader)) {
+    return {};
+  }
+  StartupManifestHeader header;
+  std::memcpy(&header, raw.data(), sizeof(header));
+  if (header.magic != kStartupManifestMagic ||
+      header.version != kStartupManifestVersion ||
+      header.caps_fingerprint != expected_fingerprint ||
+      header.entry_count == 0u ||
+      header.entry_count > kMaxStartupManifestEntries) {
+    return {};
+  }
+  const size_t expected_size =
+      sizeof(StartupManifestHeader) +
+      static_cast<size_t>(header.entry_count) * sizeof(StartupManifestEntry);
+  if (raw.size() != expected_size) {
+    return {};
+  }
+  std::vector<std::pair<uint16_t, uint64_t>> entries;
+  entries.reserve(header.entry_count);
+  const uint8_t* ptr = raw.data() + sizeof(StartupManifestHeader);
+  for (uint32_t i = 0; i < header.entry_count; ++i) {
+    StartupManifestEntry entry;
+    std::memcpy(&entry, ptr + i * sizeof(StartupManifestEntry), sizeof(entry));
+    if (entry.pipeline_id < kStartupPipelineCount) {
+      entries.emplace_back(entry.pipeline_id, entry.options_key);
+    }
+  }
+  return entries;
+}
+
+std::vector<uint8_t> SerializeStartupManifest(
+    uint64_t caps_fingerprint,
+    const std::vector<std::pair<uint16_t, uint64_t>>& entries) {
+  const uint32_t count = static_cast<uint32_t>(
+      std::min(entries.size(), kMaxStartupManifestEntries));
+  if (count == 0u) {
+    return {};
+  }
+  StartupManifestHeader header;
+  header.caps_fingerprint = caps_fingerprint;
+  header.entry_count = count;
+
+  std::vector<uint8_t> out(sizeof(StartupManifestHeader) +
+                           static_cast<size_t>(count) *
+                               sizeof(StartupManifestEntry));
+  std::memcpy(out.data(), &header, sizeof(header));
+  uint8_t* ptr = out.data() + sizeof(StartupManifestHeader);
+  for (uint32_t i = 0; i < count; ++i) {
+    StartupManifestEntry entry;
+    entry.pipeline_id = entries[i].first;
+    entry.options_key = entries[i].second;
+    std::memcpy(ptr + i * sizeof(StartupManifestEntry), &entry, sizeof(entry));
+  }
+  return out;
+}
+
 /// A generic version of `Variants` which mostly exists to reduce code size.
 class GenericVariants {
  public:
+  virtual ~GenericVariants() = default;
+
+  virtual bool WarmDefaultAsync(const Context& context) = 0;
+
+  virtual bool WarmVariantAsync(const Context& context,
+                                const ContentContextOptions& opts) = 0;
+
   void Set(const ContentContextOptions& options,
            std::unique_ptr<GenericRenderPipelineHandle> pipeline) {
     uint64_t p_key = options.ToKey();
@@ -78,12 +268,17 @@ class GenericVariants {
 
   size_t GetPipelineCount() const { return pipelines_.size(); }
 
-  bool IsDefault(const ContentContextOptions& opts) {
+  bool IsDefault(const ContentContextOptions& opts) const {
     return default_options_.has_value() &&
            opts.ToKey() == default_options_.value().ToKey();
   }
 
+  uint16_t GetStartupId() const { return startup_id_; }
+
  protected:
+  uint16_t startup_id_ = 0u;
+  bool disable_color_writes_ = false;
+  std::vector<Scalar> constants_;
   std::optional<PipelineDescriptor> desc_;
   std::optional<ContentContextOptions> default_options_;
   std::vector<std::pair<uint64_t, std::unique_ptr<GenericRenderPipelineHandle>>>
@@ -115,6 +310,16 @@ class Variants : public GenericVariants {
  public:
   Variants() = default;
 
+  void Configure(uint16_t startup_id,
+                 const ContentContextOptions& options,
+                 std::vector<Scalar> constants = {},
+                 bool disable_color_writes = false) {
+    startup_id_ = startup_id;
+    default_options_ = options;
+    constants_ = std::move(constants);
+    disable_color_writes_ = disable_color_writes;
+  }
+
   void Set(const ContentContextOptions& options,
            std::unique_ptr<PipelineHandleT> pipeline) {
     GenericVariants::Set(options, std::move(pipeline));
@@ -126,42 +331,99 @@ class Variants : public GenericVariants {
     GenericVariants::SetDefault(pipeline_library, options, std::move(pipeline));
   }
 
-  void CreateDefault(const Context& context,
-                     const ContentContextOptions& options,
-                     const std::vector<Scalar>& constants = {}) {
-    std::optional<PipelineDescriptor> desc =
-        PipelineHandleT::Builder::MakeDefaultPipelineDescriptor(context,
-                                                                constants);
-    if (!desc.has_value()) {
-      VALIDATION_LOG << "Failed to create default pipeline.";
-      return;
+  bool WarmDefaultAsync(const Context& context) override {
+    if (!default_options_.has_value()) {
+      return false;
     }
-    options.ApplyToPipelineDescriptor(*desc);
-    desc_ = desc;
-    SetDefault(*context.GetPipelineLibrary(), options,
-               std::make_unique<PipelineHandleT>(context, desc_,
+    if (Get(*default_options_) != nullptr) {
+      return true;
+    }
+    if (!EnsureBaseDescriptor(context)) {
+      return false;
+    }
+    PipelineDescriptor desc =
+        BuildDescriptor(*default_options_, /*is_variant=*/false);
+    SetDefault(*context.GetPipelineLibrary(), *default_options_,
+               std::make_unique<PipelineHandleT>(context, desc,
                                                  /*async=*/true));
+    return true;
+  }
+
+  bool WarmVariantAsync(const Context& context,
+                        const ContentContextOptions& opts) override {
+    if (!default_options_.has_value()) {
+      return false;
+    }
+    if (Get(opts) != nullptr) {
+      return true;
+    }
+    if (IsDefault(opts)) {
+      return WarmDefaultAsync(context);
+    }
+    if (!EnsureBaseDescriptor(context)) {
+      return false;
+    }
+    PipelineDescriptor desc = BuildDescriptor(opts, /*is_variant=*/true);
+    Set(opts, std::make_unique<PipelineHandleT>(context, desc, /*async=*/true));
+    return true;
   }
 
   PipelineHandleT* Get(const ContentContextOptions& options) const {
     return static_cast<PipelineHandleT*>(GenericVariants::Get(options));
   }
 
-  PipelineHandleT* GetDefault(const Context& context) {
+  PipelineHandleT* GetOrCreateSync(const Context& context,
+                                   const ContentContextOptions& opts) {
+    if (PipelineHandleT* found = Get(opts)) {
+      return found;
+    }
     if (!default_options_.has_value()) {
       return nullptr;
     }
-    PipelineHandleT* result = Get(default_options_.value());
-    if (result != nullptr) {
-      return result;
+    if (!EnsureBaseDescriptor(context)) {
+      return nullptr;
     }
-    Set(default_options_.value(),
-        std::make_unique<PipelineHandleT>(context, desc_, /*async=*/false));
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return Get(default_options_.value());
+    const bool is_variant = !IsDefault(opts);
+    PipelineDescriptor desc = BuildDescriptor(opts, is_variant);
+    Set(opts,
+        std::make_unique<PipelineHandleT>(context, desc, /*async=*/false));
+    return Get(opts);
   }
 
  private:
+  bool EnsureBaseDescriptor(const Context& context) {
+    if (desc_.has_value()) {
+      return true;
+    }
+    std::optional<PipelineDescriptor> desc =
+        PipelineHandleT::Builder::MakeDefaultPipelineDescriptor(context,
+                                                                constants_);
+    if (!desc.has_value()) {
+      VALIDATION_LOG << "Failed to create default pipeline.";
+      return false;
+    }
+    desc_ = std::move(desc);
+    return true;
+  }
+
+  PipelineDescriptor BuildDescriptor(const ContentContextOptions& opts,
+                                     bool is_variant) const {
+    FML_DCHECK(desc_.has_value());
+    PipelineDescriptor desc = *desc_;
+    opts.ApplyToPipelineDescriptor(desc);
+    if (disable_color_writes_) {
+      auto color_attachments = desc.GetColorAttachmentDescriptors();
+      for (auto& color_attachment : color_attachments) {
+        color_attachment.second.write_mask = ColorWriteMaskBits::kNone;
+      }
+      desc.SetColorAttachmentDescriptors(std::move(color_attachments));
+    }
+    if (is_variant) {
+      desc.SetLabel(absl::StrCat(desc.GetLabel(), " V#", GetPipelineCount()));
+    }
+    return desc;
+  }
+
   Variants(const Variants&) = delete;
 
   Variants& operator=(const Variants&) = delete;
@@ -182,47 +444,21 @@ RenderPipelineHandleT* CreateIfNeeded(
 
   IMPELLER_PIPELINE_VARIANT_LAZY_SCOPE(context);
 
-  RenderPipelineHandleT* default_handle =
-      container.GetDefault(*context->GetContext());
-  if (container.IsDefault(opts)) {
-    return default_handle;
-  }
-
-  // The default must always be initialized in the constructor.
-  FML_CHECK(default_handle != nullptr);
-
-  const std::shared_ptr<Pipeline<PipelineDescriptor>>& pipeline =
-      default_handle->WaitAndGet();
-  if (!pipeline) {
-    return nullptr;
-  }
-
-  auto variant_future = pipeline->CreateVariant(
-      /*async=*/false, [&opts, variants_count = container.GetPipelineCount()](
-                           PipelineDescriptor& desc) {
-        opts.ApplyToPipelineDescriptor(desc);
-        desc.SetLabel(absl::StrCat(desc.GetLabel(), " V#", variants_count));
-      });
-  std::unique_ptr<RenderPipelineHandleT> variant =
-      std::make_unique<RenderPipelineHandleT>(std::move(variant_future));
-  container.Set(opts, std::move(variant));
-  return container.Get(opts);
-}
-
-template <class TypedPipeline>
-PipelineRef GetPipeline(const ContentContext* context,
-                        Variants<TypedPipeline>& container,
-                        ContentContextOptions opts) {
-  TypedPipeline* pipeline = CreateIfNeeded(context, container, opts);
-  if (!pipeline) {
-    return raw_ptr<Pipeline<PipelineDescriptor>>();
-  }
-  return raw_ptr(pipeline->WaitAndGet());
+  return container.GetOrCreateSync(*context->GetContext(), opts);
 }
 
 }  // namespace
 
+struct ContentContextStartupRecorder {
+  static void RecordUsage(const ContentContext* context,
+                          uint16_t startup_id,
+                          const ContentContextOptions& opts) {
+    context->RecordStartupPipeline(startup_id, opts);
+  }
+};
+
 struct ContentContext::Pipelines {
+  std::array<GenericVariants*, kStartupPipelineCount> by_id{};
   // clang-format off
   Variants<BlendColorBurnPipeline> blend_colorburn;
   Variants<BlendColorDodgePipeline> blend_colordodge;
@@ -312,6 +548,64 @@ struct ContentContext::Pipelines {
 #endif  // IMPELLER_ENABLE_OPENGLES
   // clang-format on
 };
+
+namespace {
+template <class TypedPipeline>
+PipelineRef GetPipeline(const ContentContext* context,
+                        Variants<TypedPipeline>& container,
+                        ContentContextOptions opts) {
+  ContentContextStartupRecorder::RecordUsage(context, container.GetStartupId(),
+                                             opts);
+  TypedPipeline* pipeline = CreateIfNeeded(context, container, opts);
+  if (!pipeline) {
+    return raw_ptr<Pipeline<PipelineDescriptor>>();
+  }
+  return raw_ptr(pipeline->WaitAndGet());
+}
+}  // namespace
+
+std::optional<ContentContextOptions> ContentContextOptions::FromKey(
+    uint64_t key) {
+  ContentContextOptions opts;
+  opts.is_for_rrect_blur_clear = ((key >> 0) & 1ull) != 0;
+  opts.has_depth_stencil_attachments = ((key >> 2) & 1ull) != 0;
+  opts.depth_write_enabled = ((key >> 3) & 1ull) != 0;
+  const uint8_t color_fmt = static_cast<uint8_t>((key >> 8) & 0xFFu);
+  const uint8_t prim_type = static_cast<uint8_t>((key >> 16) & 0xFFu);
+  const uint8_t stencil = static_cast<uint8_t>((key >> 24) & 0xFFu);
+  const uint8_t depth_cmp = static_cast<uint8_t>((key >> 32) & 0xFFu);
+  const uint8_t blend = static_cast<uint8_t>((key >> 40) & 0xFFu);
+  const uint8_t samples = static_cast<uint8_t>((key >> 48) & 0xFFu);
+
+  if (samples != static_cast<uint8_t>(SampleCount::kCount1) &&
+      samples != static_cast<uint8_t>(SampleCount::kCount4)) {
+    return std::nullopt;
+  }
+  if (blend > static_cast<uint8_t>(Entity::kLastPipelineBlendMode)) {
+    return std::nullopt;
+  }
+  if (depth_cmp > static_cast<uint8_t>(CompareFunction::kGreaterEqual)) {
+    return std::nullopt;
+  }
+  if (stencil > static_cast<uint8_t>(StencilMode::kCoverCompareInverted)) {
+    return std::nullopt;
+  }
+  if (prim_type > static_cast<uint8_t>(PrimitiveType::kPoint)) {
+    return std::nullopt;
+  }
+  if (color_fmt == static_cast<uint8_t>(PixelFormat::kUnknown) ||
+      color_fmt > static_cast<uint8_t>(PixelFormat::kASTC4x4LDRSRGB)) {
+    return std::nullopt;
+  }
+
+  opts.color_attachment_pixel_format = static_cast<PixelFormat>(color_fmt);
+  opts.primitive_type = static_cast<PrimitiveType>(prim_type);
+  opts.stencil_mode = static_cast<StencilMode>(stencil);
+  opts.depth_compare = static_cast<CompareFunction>(depth_cmp);
+  opts.blend_mode = static_cast<BlendMode>(blend);
+  opts.sample_count = static_cast<SampleCount>(samples);
+  return opts;
+}
 
 void ContentContextOptions::ApplyToPipelineDescriptor(
     PipelineDescriptor& desc) const {
@@ -529,7 +823,28 @@ static std::unique_ptr<PipelineT> CreateDefaultPipeline(
 
 std::unique_ptr<ContentContext::Pipelines>
 ContentContext::CreateDefaultPipelines(const Context& context) {
+  return CreatePipelines(context, /*eager_all=*/true, /*manifest=*/{});
+}
+
+std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
+    const Context& context,
+    bool eager_all,
+    const std::vector<std::pair<uint16_t, uint64_t>>& manifest,
+    bool enqueue_wave2) {
   auto pipelines = std::make_unique<Pipelines>();
+  std::vector<StartupPipelineId> registered_order;
+  registered_order.reserve(kStartupPipelineCount);
+
+  auto register_pipeline = [&](StartupPipelineId id, auto& variants,
+                               const ContentContextOptions& options,
+                               std::vector<Scalar> constants = {},
+                               bool disable_color_writes = false) {
+    const uint16_t raw_id = static_cast<uint16_t>(id);
+    variants.Configure(raw_id, options, std::move(constants),
+                       disable_color_writes);
+    pipelines->by_id[raw_id] = &variants;
+    registered_order.push_back(id);
+  };
 
   // A warmed variant is only used if its options match, field for field, the
   // options that the contents using it draw with. Those always start from
@@ -591,250 +906,404 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
   const auto supports_decal = static_cast<Scalar>(
       context.GetCapabilities()->SupportsDecalSamplerAddressMode());
 
-  // Futures for the following pipelines may block in case the first frame is
-  // rendered without the pipelines being ready. Put pipelines that are more
-  // likely to be used first.
-  {
-    pipelines->glyph_atlas.CreateDefault(
-        context, options_triangle,
-        {static_cast<Scalar>(
-            context.GetCapabilities()->GetDefaultGlyphAtlasFormat() ==
-            PixelFormat::kA8UNormInt)});
-    // Opaque solid fills far outnumber translucent ones, both in draws and in
-    // how many scenes use them.
-    pipelines->solid_fill.CreateDefault(context, options_opaque_trianglestrip);
-    pipelines->texture.CreateDefault(context, options_trianglestrip);
-    pipelines->fast_gradient.CreateDefault(context, options_triangle);
-    pipelines->circle.CreateDefault(context, options_trianglestrip);
-    if (context.GetFlags().use_sdfs) {
-      if (context.GetCapabilities()->SupportsSSBO()) {
-        pipelines->uber_sdf_ssbo.CreateDefault(context, options_trianglestrip);
-      } else {
-        pipelines->uber_sdf.CreateDefault(context, options_trianglestrip);
-      }
-      pipelines->complex_rse.CreateDefault(context, options_trianglestrip);
-    }
+  // Clips blend with `kDst` so that they never change the color, see
+  // `ClipContents::Render`. Every intersect clip that uses the stencil
+  // buffer, such as one to a rounded rectangle or a path, ends with this
+  // draw, which writes depth outside the clip shape.
+  const auto clip_options = ContentContextOptions{
+      .sample_count = pass_sample_count,
+      .blend_mode = BlendMode::kDst,
+      .depth_compare = CompareFunction::kGreaterEqual,
+      .stencil_mode = ContentContextOptions::StencilMode::kCoverCompareInverted,
+      .primitive_type = PrimitiveType::kTriangleStrip,
+      .color_attachment_pixel_format = default_color_format,
+      .depth_write_enabled = true};
 
+  // Register metadata for all pipelines in priority order. No shaders or
+  // descriptors are compiled during registration.
+  register_pipeline(
+      StartupPipelineId::kGlyphAtlas, pipelines->glyph_atlas, options_triangle,
+      {static_cast<Scalar>(
+          context.GetCapabilities()->GetDefaultGlyphAtlasFormat() ==
+          PixelFormat::kA8UNormInt)});
+  register_pipeline(StartupPipelineId::kSolidFill, pipelines->solid_fill,
+                    options_opaque_trianglestrip);
+  register_pipeline(StartupPipelineId::kTexture, pipelines->texture,
+                    options_trianglestrip);
+  register_pipeline(StartupPipelineId::kFastGradient, pipelines->fast_gradient,
+                    options_triangle);
+  register_pipeline(StartupPipelineId::kCircle, pipelines->circle,
+                    options_trianglestrip);
+  if (context.GetFlags().use_sdfs) {
     if (context.GetCapabilities()->SupportsSSBO()) {
-      pipelines->linear_gradient_ssbo_fill.CreateDefault(context,
-                                                         options_trianglestrip);
-      pipelines->radial_gradient_ssbo_fill.CreateDefault(context,
-                                                         options_trianglestrip);
-      pipelines->conical_gradient_ssbo_fill.CreateDefault(
-          context, options_trianglestrip, {3.0});
-      pipelines->conical_gradient_ssbo_fill_radial.CreateDefault(
-          context, options_trianglestrip, {1.0});
-      pipelines->conical_gradient_ssbo_fill_strip.CreateDefault(
-          context, options_trianglestrip, {2.0});
-      pipelines->conical_gradient_ssbo_fill_strip_and_radial.CreateDefault(
-          context, options_trianglestrip, {0.0});
-      pipelines->sweep_gradient_ssbo_fill.CreateDefault(context,
-                                                        options_trianglestrip);
+      register_pipeline(StartupPipelineId::kUberSDFSSBO,
+                        pipelines->uber_sdf_ssbo, options_trianglestrip);
     } else {
-      pipelines->linear_gradient_uniform_fill.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->radial_gradient_uniform_fill.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->conical_gradient_uniform_fill.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->conical_gradient_uniform_fill_radial.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->conical_gradient_uniform_fill_strip.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->conical_gradient_uniform_fill_strip_and_radial.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->sweep_gradient_uniform_fill.CreateDefault(
-          context, options_trianglestrip);
-
-      pipelines->linear_gradient_fill.CreateDefault(context,
-                                                    options_trianglestrip);
-      pipelines->radial_gradient_fill.CreateDefault(context,
-                                                    options_trianglestrip);
-      pipelines->conical_gradient_fill.CreateDefault(context,
-                                                     options_trianglestrip);
-      pipelines->conical_gradient_fill_radial.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->conical_gradient_fill_strip.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->conical_gradient_fill_strip_and_radial.CreateDefault(
-          context, options_trianglestrip);
-      pipelines->sweep_gradient_fill.CreateDefault(context,
-                                                   options_trianglestrip);
+      register_pipeline(StartupPipelineId::kUberSDF, pipelines->uber_sdf,
+                        options_trianglestrip);
     }
-
-    /// Setup default clip pipeline.
-    auto clip_pipeline_descriptor =
-        ClipPipeline::Builder::MakeDefaultPipelineDescriptor(context);
-    if (!clip_pipeline_descriptor.has_value()) {
-      return nullptr;
-    }
-    // Clips blend with `kDst` so that they never change the color, see
-    // `ClipContents::Render`. Every intersect clip that uses the stencil
-    // buffer, such as one to a rounded rectangle or a path, ends with this
-    // draw, which writes depth outside the clip shape.
-    const auto clip_options = ContentContextOptions{
-        .sample_count = pass_sample_count,
-        .blend_mode = BlendMode::kDst,
-        .depth_compare = CompareFunction::kGreaterEqual,
-        .stencil_mode =
-            ContentContextOptions::StencilMode::kCoverCompareInverted,
-        .primitive_type = PrimitiveType::kTriangleStrip,
-        .color_attachment_pixel_format = default_color_format,
-        .depth_write_enabled = true};
-    clip_options.ApplyToPipelineDescriptor(*clip_pipeline_descriptor);
-    // Disable write to all color attachments.
-    auto clip_color_attachments =
-        clip_pipeline_descriptor->GetColorAttachmentDescriptors();
-    for (auto& color_attachment : clip_color_attachments) {
-      color_attachment.second.write_mask = ColorWriteMaskBits::kNone;
-    }
-    clip_pipeline_descriptor->SetColorAttachmentDescriptors(
-        std::move(clip_color_attachments));
-    pipelines->clip.SetDefault(
-        *context.GetPipelineLibrary(), clip_options,
-        std::make_unique<ClipPipeline>(context, clip_pipeline_descriptor));
-    pipelines->texture_downsample.CreateDefault(
-        context, options_no_msaa_no_depth_stencil);
-    pipelines->texture_downsample_bounded.CreateDefault(
-        context, options_no_msaa_no_depth_stencil);
-    pipelines->rrect_blur.CreateDefault(context, options_trianglestrip);
-    pipelines->rsuperellipse_blur.CreateDefault(context, options_trianglestrip);
-    pipelines->texture_strict_src.CreateDefault(context, options_trianglestrip);
-    pipelines->tiled_texture.CreateDefault(context, options_trianglestrip,
-                                           {supports_decal});
-    pipelines->gaussian_blur.CreateDefault(
-        context, options_no_msaa_no_depth_stencil, {supports_decal});
-    pipelines->color_matrix_color_filter.CreateDefault(context,
-                                                       options_trianglestrip);
-    pipelines->shadow_vertices_.CreateDefault(context, options_triangle);
-    pipelines->vertices_uber_1_.CreateDefault(context, options_triangle,
-                                              {supports_decal});
-    pipelines->vertices_uber_2_.CreateDefault(context, options_triangle,
-                                              {supports_decal});
-    // Every porter-duff blend mode draws with this one pipeline. The blend
-    // mode is selected with uniforms, see `SetPorterDuffCoefficients`.
-    pipelines->porter_duff_blend.CreateDefault(context, options_trianglestrip,
-                                               {supports_decal});
+    register_pipeline(StartupPipelineId::kComplexRSE, pipelines->complex_rse,
+                      options_trianglestrip);
   }
 
+  if (context.GetCapabilities()->SupportsSSBO()) {
+    register_pipeline(StartupPipelineId::kLinearGradientSSBOFill,
+                      pipelines->linear_gradient_ssbo_fill,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kRadialGradientSSBOFill,
+                      pipelines->radial_gradient_ssbo_fill,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientSSBOFill,
+                      pipelines->conical_gradient_ssbo_fill,
+                      options_trianglestrip, {3.0});
+    register_pipeline(StartupPipelineId::kConicalGradientSSBOFillRadial,
+                      pipelines->conical_gradient_ssbo_fill_radial,
+                      options_trianglestrip, {1.0});
+    register_pipeline(StartupPipelineId::kConicalGradientSSBOFillStrip,
+                      pipelines->conical_gradient_ssbo_fill_strip,
+                      options_trianglestrip, {2.0});
+    register_pipeline(StartupPipelineId::kConicalGradientSSBOFillStripAndRadial,
+                      pipelines->conical_gradient_ssbo_fill_strip_and_radial,
+                      options_trianglestrip, {0.0});
+    register_pipeline(StartupPipelineId::kSweepGradientSSBOFill,
+                      pipelines->sweep_gradient_ssbo_fill,
+                      options_trianglestrip);
+  } else {
+    register_pipeline(StartupPipelineId::kLinearGradientUniformFill,
+                      pipelines->linear_gradient_uniform_fill,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kRadialGradientUniformFill,
+                      pipelines->radial_gradient_uniform_fill,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientUniformFill,
+                      pipelines->conical_gradient_uniform_fill,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientUniformFillRadial,
+                      pipelines->conical_gradient_uniform_fill_radial,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientUniformFillStrip,
+                      pipelines->conical_gradient_uniform_fill_strip,
+                      options_trianglestrip);
+    register_pipeline(
+        StartupPipelineId::kConicalGradientUniformFillStripAndRadial,
+        pipelines->conical_gradient_uniform_fill_strip_and_radial,
+        options_trianglestrip);
+    register_pipeline(StartupPipelineId::kSweepGradientUniformFill,
+                      pipelines->sweep_gradient_uniform_fill,
+                      options_trianglestrip);
+
+    register_pipeline(StartupPipelineId::kLinearGradientFill,
+                      pipelines->linear_gradient_fill, options_trianglestrip);
+    register_pipeline(StartupPipelineId::kRadialGradientFill,
+                      pipelines->radial_gradient_fill, options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientFill,
+                      pipelines->conical_gradient_fill, options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientFillRadial,
+                      pipelines->conical_gradient_fill_radial,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientFillStrip,
+                      pipelines->conical_gradient_fill_strip,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kConicalGradientFillStripAndRadial,
+                      pipelines->conical_gradient_fill_strip_and_radial,
+                      options_trianglestrip);
+    register_pipeline(StartupPipelineId::kSweepGradientFill,
+                      pipelines->sweep_gradient_fill, options_trianglestrip);
+  }
+
+  register_pipeline(StartupPipelineId::kClip, pipelines->clip, clip_options,
+                    /*constants=*/{}, /*disable_color_writes=*/true);
+  register_pipeline(StartupPipelineId::kTextureDownsample,
+                    pipelines->texture_downsample,
+                    options_no_msaa_no_depth_stencil);
+  register_pipeline(StartupPipelineId::kTextureDownsampleBounded,
+                    pipelines->texture_downsample_bounded,
+                    options_no_msaa_no_depth_stencil);
+  register_pipeline(StartupPipelineId::kRRectBlur, pipelines->rrect_blur,
+                    options_trianglestrip);
+  register_pipeline(StartupPipelineId::kRSuperellipseBlur,
+                    pipelines->rsuperellipse_blur, options_trianglestrip);
+  register_pipeline(StartupPipelineId::kTextureStrictSrc,
+                    pipelines->texture_strict_src, options_trianglestrip);
+  register_pipeline(StartupPipelineId::kTiledTexture, pipelines->tiled_texture,
+                    options_trianglestrip, {supports_decal});
+  register_pipeline(StartupPipelineId::kGaussianBlur, pipelines->gaussian_blur,
+                    options_no_msaa_no_depth_stencil, {supports_decal});
+  register_pipeline(StartupPipelineId::kColorMatrixColorFilter,
+                    pipelines->color_matrix_color_filter,
+                    options_trianglestrip);
+  register_pipeline(StartupPipelineId::kShadowVertices,
+                    pipelines->shadow_vertices_, options_triangle);
+  register_pipeline(StartupPipelineId::kVerticesUber1,
+                    pipelines->vertices_uber_1_, options_triangle,
+                    {supports_decal});
+  register_pipeline(StartupPipelineId::kVerticesUber2,
+                    pipelines->vertices_uber_2_, options_triangle,
+                    {supports_decal});
+  register_pipeline(StartupPipelineId::kPorterDuffBlend,
+                    pipelines->porter_duff_blend, options_trianglestrip,
+                    {supports_decal});
+
   if (context.GetCapabilities()->SupportsFramebufferFetch()) {
-    pipelines->framebuffer_blend_color.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendColor,
+        pipelines->framebuffer_blend_color, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kColor), supports_decal});
-    pipelines->framebuffer_blend_colorburn.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendColorBurn,
+        pipelines->framebuffer_blend_colorburn, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kColorBurn), supports_decal});
-    pipelines->framebuffer_blend_colordodge.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendColorDodge,
+        pipelines->framebuffer_blend_colordodge, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kColorDodge), supports_decal});
-    pipelines->framebuffer_blend_darken.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendDarken,
+        pipelines->framebuffer_blend_darken, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kDarken), supports_decal});
-    pipelines->framebuffer_blend_difference.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendDifference,
+        pipelines->framebuffer_blend_difference, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kDifference), supports_decal});
-    pipelines->framebuffer_blend_exclusion.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendExclusion,
+        pipelines->framebuffer_blend_exclusion, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kExclusion), supports_decal});
-    pipelines->framebuffer_blend_hardlight.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendHardLight,
+        pipelines->framebuffer_blend_hardlight, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kHardLight), supports_decal});
-    pipelines->framebuffer_blend_hue.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendHue,
+        pipelines->framebuffer_blend_hue, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kHue), supports_decal});
-    pipelines->framebuffer_blend_lighten.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendLighten,
+        pipelines->framebuffer_blend_lighten, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kLighten), supports_decal});
-    pipelines->framebuffer_blend_luminosity.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendLuminosity,
+        pipelines->framebuffer_blend_luminosity, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kLuminosity), supports_decal});
-    pipelines->framebuffer_blend_multiply.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendMultiply,
+        pipelines->framebuffer_blend_multiply, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kMultiply), supports_decal});
-    pipelines->framebuffer_blend_overlay.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendOverlay,
+        pipelines->framebuffer_blend_overlay, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kOverlay), supports_decal});
-    pipelines->framebuffer_blend_saturation.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendSaturation,
+        pipelines->framebuffer_blend_saturation, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kSaturation), supports_decal});
-    pipelines->framebuffer_blend_screen.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendScreen,
+        pipelines->framebuffer_blend_screen, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kScreen), supports_decal});
-    pipelines->framebuffer_blend_softlight.CreateDefault(
-        context, options_framebuffer_blend,
+    register_pipeline(
+        StartupPipelineId::kFramebufferBlendSoftLight,
+        pipelines->framebuffer_blend_softlight, options_framebuffer_blend,
         {static_cast<Scalar>(BlendSelectValues::kSoftLight), supports_decal});
   } else {
-    pipelines->blend_color.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendColor, pipelines->blend_color,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kColor), supports_decal});
-    pipelines->blend_colorburn.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendColorBurn, pipelines->blend_colorburn,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kColorBurn), supports_decal});
-    pipelines->blend_colordodge.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendColorDodge, pipelines->blend_colordodge,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kColorDodge), supports_decal});
-    pipelines->blend_darken.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendDarken, pipelines->blend_darken,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kDarken), supports_decal});
-    pipelines->blend_difference.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendDifference, pipelines->blend_difference,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kDifference), supports_decal});
-    pipelines->blend_exclusion.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendExclusion, pipelines->blend_exclusion,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kExclusion), supports_decal});
-    pipelines->blend_hardlight.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendHardLight, pipelines->blend_hardlight,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kHardLight), supports_decal});
-    pipelines->blend_hue.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendHue, pipelines->blend_hue,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kHue), supports_decal});
-    pipelines->blend_lighten.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendLighten, pipelines->blend_lighten,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kLighten), supports_decal});
-    pipelines->blend_luminosity.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendLuminosity, pipelines->blend_luminosity,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kLuminosity), supports_decal});
-    pipelines->blend_multiply.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendMultiply, pipelines->blend_multiply,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kMultiply), supports_decal});
-    pipelines->blend_overlay.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendOverlay, pipelines->blend_overlay,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kOverlay), supports_decal});
-    pipelines->blend_saturation.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendSaturation, pipelines->blend_saturation,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kSaturation), supports_decal});
-    pipelines->blend_screen.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendScreen, pipelines->blend_screen,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kScreen), supports_decal});
-    pipelines->blend_softlight.CreateDefault(
-        context, options_trianglestrip,
+    register_pipeline(
+        StartupPipelineId::kBlendSoftLight, pipelines->blend_softlight,
+        options_trianglestrip,
         {static_cast<Scalar>(BlendSelectValues::kSoftLight), supports_decal});
   }
 
   // Morphology filters only draw into a subpass without MSAA or depth/stencil.
-  pipelines->morphology_filter.CreateDefault(
-      context, options_no_msaa_no_depth_stencil_src, {supports_decal});
-  pipelines->linear_to_srgb_filter.CreateDefault(context,
-                                                 options_trianglestrip);
-  pipelines->srgb_to_linear_filter.CreateDefault(context,
-                                                 options_trianglestrip);
-  pipelines->yuv_to_rgb_filter.CreateDefault(context, options_trianglestrip);
+  register_pipeline(StartupPipelineId::kMorphologyFilter,
+                    pipelines->morphology_filter,
+                    options_no_msaa_no_depth_stencil_src, {supports_decal});
+  register_pipeline(StartupPipelineId::kLinearToSrgbFilter,
+                    pipelines->linear_to_srgb_filter, options_trianglestrip);
+  register_pipeline(StartupPipelineId::kSrgbToLinearFilter,
+                    pipelines->srgb_to_linear_filter, options_trianglestrip);
+  register_pipeline(StartupPipelineId::kYUVToRGBFilter,
+                    pipelines->yuv_to_rgb_filter, options_trianglestrip);
 
   if (context.GetBackendType() == Context::BackendType::kOpenGLES) {
 #if defined(IMPELLER_ENABLE_OPENGLES) && !defined(FML_OS_MACOSX) && \
     !defined(FML_OS_EMSCRIPTEN)
-    // GLES only shader that is unsupported on macOS and web.
-    pipelines->tiled_texture_external.CreateDefault(context,
-                                                    options_trianglestrip);
-    pipelines->tiled_texture_uv_external.CreateDefault(context,
-                                                       options_trianglestrip);
+    register_pipeline(StartupPipelineId::kTiledTextureExternal,
+                      pipelines->tiled_texture_external, options_trianglestrip);
+    register_pipeline(StartupPipelineId::kTiledTextureUvExternal,
+                      pipelines->tiled_texture_uv_external,
+                      options_trianglestrip);
 #endif  // !defined(FML_OS_MACOSX)
 
 #if defined(IMPELLER_ENABLE_OPENGLES)
-    // Only used by the Gaussian blur downsample, like `texture_downsample`.
-    pipelines->texture_downsample_gles.CreateDefault(
-        context, options_no_msaa_no_depth_stencil);
+    register_pipeline(StartupPipelineId::kTextureDownsampleGles,
+                      pipelines->texture_downsample_gles,
+                      options_no_msaa_no_depth_stencil);
 #endif  // IMPELLER_ENABLE_OPENGLES
+  }
+
+  if (eager_all) {
+    for (StartupPipelineId id : registered_order) {
+      GenericVariants* v = pipelines->by_id[static_cast<size_t>(id)];
+      if (v && !v->WarmDefaultAsync(context) &&
+          id == StartupPipelineId::kClip) {
+        return nullptr;
+      }
+    }
+    return pipelines;
+  }
+
+  // Priority-ordered eager startup mode (Vulkan):
+  // Wave 1 (high priority): enqueue the persisted first-frame pipeline
+  // manifest (or the universal Tier-0 first-frame set on cold manifest) at the
+  // head of the compile queue so Frame 1 never waits behind unrelated shaders.
+  // Wave 2 (normal background priority): immediately enqueue EVERY remaining
+  // default pipeline eagerly right behind Wave 1 (never deferred to first use),
+  // using bounded background concurrency so all default shaders finish shortly
+  // after startup with zero later-frame compile jank.
+  auto pipeline_library = context.GetPipelineLibrary();
+  size_t warmed = 0u;
+  if (!manifest.empty()) {
+    for (const auto& [raw_id, opts_key] : manifest) {
+      if (raw_id >= kStartupPipelineCount) {
+        continue;
+      }
+      GenericVariants* v = pipelines->by_id[raw_id];
+      if (!v) {
+        continue;
+      }
+      std::optional<ContentContextOptions> opts =
+          ContentContextOptions::FromKey(opts_key);
+      if (!opts.has_value()) {
+        continue;
+      }
+      if (v->WarmVariantAsync(context, *opts)) {
+        warmed++;
+      }
+    }
+  }
+
+  if (warmed == 0u) {
+    static constexpr StartupPipelineId kTier0Pipelines[] = {
+        StartupPipelineId::kGlyphAtlas, StartupPipelineId::kSolidFill,
+        StartupPipelineId::kRRectBlur,  StartupPipelineId::kClip,
+        StartupPipelineId::kCircle,     StartupPipelineId::kTexture,
+    };
+    for (StartupPipelineId id : kTier0Pipelines) {
+      GenericVariants* v = pipelines->by_id[static_cast<size_t>(id)];
+      if (v && !v->WarmDefaultAsync(context) &&
+          id == StartupPipelineId::kClip) {
+        return nullptr;
+      }
+    }
+    if (context.GetFlags().use_sdfs) {
+      const StartupPipelineId sdf_id =
+          context.GetCapabilities()->SupportsSSBO()
+              ? StartupPipelineId::kUberSDFSSBO
+              : StartupPipelineId::kUberSDF;
+      if (GenericVariants* v = pipelines->by_id[static_cast<size_t>(sdf_id)]) {
+        v->WarmDefaultAsync(context);
+      }
+      if (GenericVariants* v =
+              pipelines->by_id[static_cast<size_t>(StartupPipelineId::kComplexRSE)]) {
+        v->WarmDefaultAsync(context);
+      }
+    }
+  }
+
+  if (!enqueue_wave2) {
+    return pipelines;
+  }
+
+  // Wave 2: eagerly warm all remaining default pipelines at low background
+  // priority right behind Wave 1 so no default PSO is ever deferred until
+  // first user interaction. On Vulkan, Wave 2 is gated until Frame 1 is
+  // presented (with a 300ms fallback for headless contexts) so cold-cache
+  // Wave-2 compiles never contend on the driver's VkPipelineCache lock with
+  // Frame 1 rasterization.
+  if (pipeline_library) {
+    pipeline_library->SetAsyncCompileLowPriority(true);
+  }
+  fml::ScopedCleanupClosure reset_priority([&pipeline_library]() {
+    if (pipeline_library) {
+      pipeline_library->SetAsyncCompileLowPriority(false);
+    }
+  });
+  for (StartupPipelineId id : registered_order) {
+    GenericVariants* v = pipelines->by_id[static_cast<size_t>(id)];
+    if (v && !v->WarmDefaultAsync(context) && id == StartupPipelineId::kClip) {
+      return nullptr;
+    }
+  }
+
+  if (pipeline_library) {
+    if (fml::MessageLoop::IsInitializedForCurrentThread()) {
+      std::weak_ptr<PipelineLibrary> weak_library = pipeline_library;
+      fml::MessageLoopTaskQueues::GetInstance()->RegisterTask(
+          fml::MessageLoop::GetCurrentTaskQueueId(),
+          [weak_library]() {
+            if (auto lib = weak_library.lock()) {
+              lib->ReleaseLowPriorityCompiles();
+            }
+          },
+          fml::TimePoint::Now() + fml::TimeDelta::FromMilliseconds(300));
+    } else {
+      pipeline_library->ReleaseLowPriorityCompiles();
+    }
   }
 
   return pipelines;
@@ -849,6 +1318,23 @@ void ContentContext::WarmDefaultPipelines(const Context& context) {
   // requested stay in the context's pipeline library, compiled or in flight,
   // where the ContentContexts created later on find them.
   CreateDefaultPipelines(context);
+}
+
+void ContentContext::WarmStartupManifestPipelines(const Context& context) {
+  if (!context.IsValid() ||
+      context.GetBackendType() != Context::BackendType::kVulkan) {
+    return;
+  }
+  auto pipeline_library = context.GetPipelineLibrary();
+  if (!pipeline_library) {
+    return;
+  }
+  TRACE_EVENT0("impeller", "ContentContext::WarmStartupManifestPipelines");
+  const uint64_t fingerprint = ComputeStartupCapsFingerprint(context);
+  const auto manifest =
+      ParseStartupManifest(pipeline_library->LoadStartupManifest(), fingerprint);
+  (void)CreatePipelines(context, /*eager_all=*/false, manifest,
+                        /*enqueue_wave2=*/false);
 }
 
 ContentContext::ContentContext(
@@ -874,6 +1360,7 @@ ContentContext::ContentContext(
   if (!context_ || !context_->IsValid()) {
     return;
   }
+  TRACE_EVENT0("impeller", "ContentContext::ContentContext");
 
   IMPELLER_PIPELINE_VARIANT_WARMING_SCOPE(this);
 
@@ -888,37 +1375,31 @@ ContentContext::ContentContext(
                 context_->GetCapabilities()->GetMinimumUniformAlignment(),
                 context_->GetSubmissionTracker())
           : data_host_buffer_;
-  {
-    TextureDescriptor desc;
-    desc.storage_mode = StorageMode::kDevicePrivate;
-    desc.format = PixelFormat::kR8G8B8A8UNormInt;
-    desc.size = ISize{1, 1};
-    empty_texture_ = GetContext()->GetResourceAllocator()->CreateTexture(desc);
 
-    std::array<uint8_t, 4> data = Color::BlackTransparent().ToR8G8B8A8();
-    std::shared_ptr<CommandBuffer> cmd_buffer =
-        GetContext()->CreateCommandBuffer();
-    std::shared_ptr<BlitPass> blit_pass = cmd_buffer->CreateBlitPass();
-    HostBuffer& data_host_buffer = GetTransientsDataBuffer();
-    BufferView buffer_view = data_host_buffer.Emplace(data);
-    blit_pass->AddCopy(buffer_view, empty_texture_);
-
-    if (!blit_pass->EncodeCommands() || !GetContext()
-                                             ->GetCommandQueue()
-                                             ->Submit({std::move(cmd_buffer)})
-                                             .ok()) {
-      VALIDATION_LOG << "Failed to create empty texture.";
+  const bool is_vulkan =
+      context_->GetBackendType() == Context::BackendType::kVulkan;
+  if (is_vulkan) {
+    startup_caps_fingerprint_ = ComputeStartupCapsFingerprint(*context_);
+    if (auto pipeline_library = context_->GetPipelineLibrary()) {
+      loaded_manifest_pipelines_ = ParseStartupManifest(
+          pipeline_library->LoadStartupManifest(), startup_caps_fingerprint_);
     }
   }
 
-  std::unique_ptr<Pipelines> pipelines = CreateDefaultPipelines(*context_);
+  // Kick off async RenderPass + Android Gralloc HAL warmup BEFORE queuing PSO
+  // compiles so Gralloc Binder/dlopen runs immediately on an idle io.worker
+  // thread instead of waiting behind pipeline compilation.
+  context_->InitializeCommonlyUsedShadersAsync();
+
+  std::unique_ptr<Pipelines> pipelines =
+      CreatePipelines(*context_, /*eager_all=*/!is_vulkan,
+                      loaded_manifest_pipelines_);
   if (!pipelines) {
     return;
   }
   pipelines_ = std::move(pipelines);
 
   is_valid_ = true;
-  InitializeCommonlyUsedShadersIfNeeded();
 }
 
 ContentContext::~ContentContext() {
@@ -930,7 +1411,92 @@ bool ContentContext::IsValid() const {
 }
 
 std::shared_ptr<Texture> ContentContext::GetEmptyTexture() const {
+  if (empty_texture_) {
+    return empty_texture_;
+  }
+  TextureDescriptor desc;
+  desc.storage_mode = StorageMode::kDevicePrivate;
+  desc.format = PixelFormat::kR8G8B8A8UNormInt;
+  desc.size = ISize{1, 1};
+  empty_texture_ = GetContext()->GetResourceAllocator()->CreateTexture(desc);
+  if (!empty_texture_) {
+    return nullptr;
+  }
+
+  std::array<uint8_t, 4> data = Color::BlackTransparent().ToR8G8B8A8();
+  std::shared_ptr<CommandBuffer> cmd_buffer =
+      GetContext()->CreateCommandBuffer();
+  std::shared_ptr<BlitPass> blit_pass = cmd_buffer->CreateBlitPass();
+  HostBuffer& data_host_buffer = GetTransientsDataBuffer();
+  BufferView buffer_view = data_host_buffer.Emplace(data);
+  blit_pass->AddCopy(buffer_view, empty_texture_);
+
+  if (!blit_pass->EncodeCommands() || !GetContext()
+                                           ->GetCommandQueue()
+                                           ->Submit({std::move(cmd_buffer)})
+                                           .ok()) {
+    VALIDATION_LOG << "Failed to create empty texture.";
+  }
   return empty_texture_;
+}
+
+void ContentContext::RecordStartupPipeline(
+    uint16_t id,
+    const ContentContextOptions& opts) const {
+  if (first_frame_presented_ ||
+      first_frame_pipelines_.size() >= kMaxStartupManifestEntries) {
+    return;
+  }
+  const uint64_t key = opts.ToKey();
+  for (const auto& entry : first_frame_pipelines_) {
+    if (entry.first == id && entry.second == key) {
+      return;
+    }
+  }
+  first_frame_pipelines_.emplace_back(id, key);
+}
+
+void ContentContext::OnFirstFramePresented() const {
+  if (first_frame_presented_) {
+    return;
+  }
+  first_frame_presented_ = true;
+  if (!context_ ||
+      context_->GetBackendType() != Context::BackendType::kVulkan) {
+    return;
+  }
+  auto pipeline_library = context_->GetPipelineLibrary();
+  if (!pipeline_library) {
+    return;
+  }
+  if (!first_frame_pipelines_.empty() &&
+      first_frame_pipelines_ != loaded_manifest_pipelines_) {
+    std::vector<uint8_t> encoded = SerializeStartupManifest(
+        startup_caps_fingerprint_, first_frame_pipelines_);
+    if (!encoded.empty()) {
+      pipeline_library->PersistStartupManifest(std::move(encoded));
+    }
+  }
+  if (fml::MessageLoop::IsInitializedForCurrentThread()) {
+    // Under surface-independent first frame (SIFF), OnFirstFramePresented()
+    // runs when Frame 1 GPU encoding finishes, ~2-12 ms before HWUI's
+    // RenderThread DrawFrames + reportDrawFinished completes. Defer releasing
+    // Wave-2 background pipeline compiles by 15 ms so io.worker threads never
+    // contend with Frame 1 display.
+    auto queue_id = fml::MessageLoop::GetCurrentTaskQueueId();
+    fml::MessageLoopTaskQueues::GetInstance()->RegisterTask(
+        queue_id,
+        [weak_lib = std::weak_ptr<PipelineLibrary>(pipeline_library)]() {
+          if (auto lib = weak_lib.lock()) {
+            lib->ReleaseLowPriorityCompiles();
+            lib->PersistCacheToDisk();
+          }
+        },
+        fml::TimePoint::Now() + fml::TimeDelta::FromMilliseconds(15));
+  } else {
+    pipeline_library->ReleaseLowPriorityCompiles();
+    pipeline_library->PersistCacheToDisk();
+  }
 }
 
 absl::StatusOr<RenderTarget> ContentContext::MakeSubpass(

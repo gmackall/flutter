@@ -6,6 +6,7 @@
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_CONTEXT_VK_H_
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -287,6 +288,9 @@ class ContextVK final : public Context,
   void InitializeCommonlyUsedShadersIfNeeded() const override;
 
   // |Context|
+  void InitializeCommonlyUsedShadersAsync() const override;
+
+  // |Context|
   void DisposeThreadLocalCachedResources() override;
 
   //----------------------------------------------------------------------------
@@ -356,6 +360,8 @@ class ContextVK final : public Context,
   };
 
   std::shared_ptr<DeviceHolderImpl> device_holder_;
+  std::shared_ptr<std::once_flag> init_commonly_used_shaders_flag_ =
+      std::make_shared<std::once_flag>();
   std::unique_ptr<DriverInfoVK> driver_info_;
   std::unique_ptr<DebugReportVK> debug_report_;
   std::shared_ptr<Allocator> allocator_;

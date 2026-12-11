@@ -119,6 +119,16 @@ RenderPassBuilderVK& RenderPassBuilderVK::SetStencilAttachment(
   return *this;
 }
 
+RenderPassBuilderVK& RenderPassBuilderVK::SetEnableInputAttachments(
+    bool enable) {
+  enable_input_attachments_ = enable;
+  return *this;
+}
+
+bool RenderPassBuilderVK::GetEnableInputAttachments() const {
+  return enable_input_attachments_;
+}
+
 vk::UniqueRenderPass RenderPassBuilderVK::Build(
     const vk::Device& device) const {
   // This must be less than `VkPhysicalDeviceLimits::maxColorAttachments` but we
@@ -181,8 +191,10 @@ vk::UniqueRenderPass RenderPassBuilderVK::Build(
 
   vk::SubpassDescription subpass0;
   subpass0.pipelineBindPoint = vk::PipelineBindPoint::eGraphics;
-  subpass0.setPInputAttachments(color_refs.data());
-  subpass0.setInputAttachmentCount(color_index);
+  if (enable_input_attachments_) {
+    subpass0.setPInputAttachments(color_refs.data());
+    subpass0.setInputAttachmentCount(color_index);
+  }
   subpass0.setPColorAttachments(color_refs.data());
   subpass0.setColorAttachmentCount(color_index);
   subpass0.setPResolveAttachments(resolve_refs.data());
@@ -190,22 +202,24 @@ vk::UniqueRenderPass RenderPassBuilderVK::Build(
   subpass0.setPDepthStencilAttachment(&depth_stencil_ref);
 
   vk::SubpassDependency deps[3];
+  size_t dep_count = 0u;
   // Incoming dependency. If the attachments were previously used
   // as attachments for a render pass, or sampled from/transfered to,
   // then these operations must complete before we resolve anything
   // to the onscreen.
-  deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-  deps[0].dstSubpass = 0u;
-  deps[0].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput |
-                         vk::PipelineStageFlagBits::eFragmentShader;
-  deps[0].srcAccessMask = vk::AccessFlagBits::eShaderRead |
-                          vk::AccessFlagBits::eColorAttachmentWrite;
-  deps[0].dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+  vk::SubpassDependency& incoming = deps[dep_count++];
+  incoming.srcSubpass = VK_SUBPASS_EXTERNAL;
+  incoming.dstSubpass = 0u;
+  incoming.srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput |
+                          vk::PipelineStageFlagBits::eFragmentShader;
+  incoming.srcAccessMask = vk::AccessFlagBits::eShaderRead |
+                           vk::AccessFlagBits::eColorAttachmentWrite;
+  incoming.dstStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
   // A color attachment with a LOAD loadOp is read at the color attachment
   // output stage, so the read must be in the destination scope for the layout
   // transition and earlier writes to be made visible to it.
-  deps[0].dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead |
-                          vk::AccessFlagBits::eColorAttachmentWrite;
+  incoming.dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead |
+                           vk::AccessFlagBits::eColorAttachmentWrite;
   if (depth_stencil_.has_value()) {
     // A depth/stencil attachment (for example a cached stencil buffer shared
     // between passes) may have been written by an earlier render pass. That
@@ -216,42 +230,46 @@ vk::UniqueRenderPass RenderPassBuilderVK::Build(
     constexpr vk::PipelineStageFlags kFragmentTestStages =
         vk::PipelineStageFlagBits::eEarlyFragmentTests |
         vk::PipelineStageFlagBits::eLateFragmentTests;
-    deps[0].srcStageMask |= kFragmentTestStages;
-    deps[0].srcAccessMask |= vk::AccessFlagBits::eDepthStencilAttachmentWrite;
-    deps[0].dstStageMask |= kFragmentTestStages;
-    deps[0].dstAccessMask |= vk::AccessFlagBits::eDepthStencilAttachmentRead |
-                             vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+    incoming.srcStageMask |= kFragmentTestStages;
+    incoming.srcAccessMask |= vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+    incoming.dstStageMask |= kFragmentTestStages;
+    incoming.dstAccessMask |= vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                              vk::AccessFlagBits::eDepthStencilAttachmentWrite;
   }
-  deps[0].dependencyFlags = kSelfDependencyFlags;
+  incoming.dependencyFlags = kSelfDependencyFlags;
 
-  // Self dependency for reading back the framebuffer, necessary for
-  // programmable blend support / framebuffer fetch.
-  deps[1].srcSubpass = 0u;  // first subpass
-  deps[1].dstSubpass = 0u;  // to itself
-  deps[1].srcStageMask = kSelfDependencySrcStageMask;
-  deps[1].srcAccessMask = kSelfDependencySrcAccessMask;
-  deps[1].dstStageMask = kSelfDependencyDstStageMask;
-  deps[1].dstAccessMask = kSelfDependencyDstAccessMask;
-  deps[1].dependencyFlags = kSelfDependencyFlags;
+  if (enable_input_attachments_) {
+    // Self dependency for reading back the framebuffer, necessary for
+    // programmable blend support / framebuffer fetch.
+    vk::SubpassDependency& self_dep = deps[dep_count++];
+    self_dep.srcSubpass = 0u;  // first subpass
+    self_dep.dstSubpass = 0u;  // to itself
+    self_dep.srcStageMask = kSelfDependencySrcStageMask;
+    self_dep.srcAccessMask = kSelfDependencySrcAccessMask;
+    self_dep.dstStageMask = kSelfDependencyDstStageMask;
+    self_dep.dstAccessMask = kSelfDependencyDstAccessMask;
+    self_dep.dependencyFlags = kSelfDependencyFlags;
+  }
 
   // Outgoing dependency. The resolve step or color attachment must complete
   // before we can sample from the image. This dependency is ignored for the
   // onscreen as we will already insert a barrier before presenting the
   // swapchain.
-  deps[2].srcSubpass = 0u;  // first subpass
-  deps[2].dstSubpass = VK_SUBPASS_EXTERNAL;
-  deps[2].srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
-  deps[2].srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
-  deps[2].dstStageMask = vk::PipelineStageFlagBits::eFragmentShader;
-  deps[2].dstAccessMask = vk::AccessFlagBits::eShaderRead;
-  deps[2].dependencyFlags = kSelfDependencyFlags;
+  vk::SubpassDependency& outgoing = deps[dep_count++];
+  outgoing.srcSubpass = 0u;  // first subpass
+  outgoing.dstSubpass = VK_SUBPASS_EXTERNAL;
+  outgoing.srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+  outgoing.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+  outgoing.dstStageMask = vk::PipelineStageFlagBits::eFragmentShader;
+  outgoing.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+  outgoing.dependencyFlags = kSelfDependencyFlags;
 
   vk::RenderPassCreateInfo render_pass_desc;
   render_pass_desc.setPAttachments(attachments.data());
   render_pass_desc.setAttachmentCount(attachments_index);
   render_pass_desc.setSubpasses(subpass0);
   render_pass_desc.setPDependencies(deps);
-  render_pass_desc.setDependencyCount(3);
+  render_pass_desc.setDependencyCount(dep_count);
 
   auto [result, pass] = device.createRenderPassUnique(render_pass_desc);
   if (result != vk::Result::eSuccess) {

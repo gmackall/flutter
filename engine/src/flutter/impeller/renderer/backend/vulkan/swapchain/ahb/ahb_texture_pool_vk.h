@@ -6,7 +6,9 @@
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SWAPCHAIN_AHB_AHB_TEXTURE_POOL_VK_H_
 
 #include <deque>
+#include <memory>
 
+#include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/fml/unique_fd.h"
 #include "impeller/base/thread.h"
 #include "impeller/renderer/backend/vulkan/android/ahb_texture_source_vk.h"
@@ -26,7 +28,8 @@ namespace impeller {
 ///
 ///             Pools are thread-safe.
 ///
-class AHBTexturePoolVK {
+class AHBTexturePoolVK
+    : public std::enable_shared_from_this<AHBTexturePoolVK> {
  public:
   struct PoolEntry {
     std::shared_ptr<AHBTextureSourceVK> texture;
@@ -96,12 +99,23 @@ class AHBTexturePoolVK {
   void Push(std::shared_ptr<AHBTextureSourceVK> texture,
             fml::UniqueFD render_ready_fence);
 
+  /// @brief Asynchronously pre-allocates one swapchain texture on the context's
+  ///        concurrent worker runner so the first `Pop()` avoids blocking the
+  ///        raster thread on Gralloc Binder IPC + Vulkan external import.
+  void PrewarmAsync();
+
  private:
+  struct PrewarmSlot {
+    fml::ManualResetWaitableEvent ready;
+    std::shared_ptr<AHBTextureSourceVK> texture;
+  };
+
   const std::weak_ptr<Context> context_;
   const android::HardwareBufferDescriptor desc_;
   bool is_valid_ = false;
   Mutex pool_mutex_;
   std::deque<PoolEntry> pool_ IPLR_GUARDED_BY(pool_mutex_);
+  std::shared_ptr<PrewarmSlot> in_flight_prewarm_ IPLR_GUARDED_BY(pool_mutex_);
 
   std::shared_ptr<AHBTextureSourceVK> CreateTexture() const;
 };

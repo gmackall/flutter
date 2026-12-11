@@ -228,6 +228,12 @@ class Context {
   /// shader variants, as well as forcing driver initialization.
   virtual void InitializeCommonlyUsedShadersIfNeeded() const {}
 
+  /// Asynchronously runs `InitializeCommonlyUsedShadersIfNeeded` off the
+  /// calling thread when supported by the backend.
+  virtual void InitializeCommonlyUsedShadersAsync() const {
+    InitializeCommonlyUsedShadersIfNeeded();
+  }
+
   /// Dispose resources that are cached on behalf of the current thread.
   ///
   /// Some backends such as Vulkan may cache resources that can be reused while

@@ -19,6 +19,10 @@ std::shared_ptr<impeller::Context> AndroidSurface::GetImpellerContext() {
   return nullptr;
 }
 
+std::shared_ptr<impeller::AiksContext> AndroidSurface::GetAiksContext() const {
+  return nullptr;
+}
+
 void AndroidSurface::SetupImpellerSurface() {}
 
 }  // namespace flutter

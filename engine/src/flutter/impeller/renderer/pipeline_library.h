@@ -5,8 +5,10 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_PIPELINE_LIBRARY_H_
 #define FLUTTER_IMPELLER_RENDERER_PIPELINE_LIBRARY_H_
 
+#include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "compute_pipeline_descriptor.h"
 #include "impeller/base/thread.h"
@@ -127,6 +129,28 @@ class PipelineLibrary : public std::enable_shared_from_this<PipelineLibrary> {
   /// @param[in]  descriptor  The descriptor of the pipeline.
   ///
   virtual void PerformEagerly(const PipelineDescriptor& descriptor);
+
+  /// @brief Asynchronously persists any cached compiled pipelines to disk if
+  ///        supported by the backend.
+  virtual void PersistCacheToDisk() {}
+
+  /// @brief Loads an opaque startup pipeline manifest previously persisted via
+  ///        `PersistStartupManifest`, or returns empty if none exists.
+  virtual std::vector<uint8_t> LoadStartupManifest() const { return {}; }
+
+  /// @brief Asynchronously persists an opaque startup pipeline manifest to the
+  ///        backend's cache directory if supported.
+  virtual void PersistStartupManifest(std::vector<uint8_t> data) {}
+
+  /// @brief Hints whether subsequently posted async pipeline compile jobs
+  ///        should run at background (Wave 2) priority behind high-priority
+  ///        (Wave 1) startup jobs, while still compiling eagerly.
+  virtual void SetAsyncCompileLowPriority(bool low_priority) {}
+
+  /// @brief Releases gated background (Wave 2) pipeline compile jobs to run
+  ///        concurrently on idle worker cores once the first frame has been
+  ///        presented (or after a startup safety timeout).
+  virtual void ReleaseLowPriorityCompiles() {}
 
  protected:
   PipelineLibrary();

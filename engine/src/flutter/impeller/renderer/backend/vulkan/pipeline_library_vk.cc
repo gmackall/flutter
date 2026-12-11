@@ -27,7 +27,18 @@ PipelineLibraryVK::PipelineLibraryVK(
                                                    device_holder,
                                                    std::move(cache_directory))),
       worker_task_runner_(std::move(worker_task_runner)),
-      compile_queue_(PipelineCompileQueueVulkan::Create(worker_task_runner_)) {
+      compile_queue_(PipelineCompileQueueVulkan::Create(
+          worker_task_runner_,
+          [weak_cache = std::weak_ptr<PipelineCacheVK>(pso_cache_),
+           cache_dirty = cache_dirty_]() {
+            if (!cache_dirty->exchange(false)) {
+              return;
+            }
+            if (auto cache = weak_cache.lock()) {
+              cache->PersistCacheToDisk();
+            }
+          },
+          /*gate_normal_priority_until_released=*/true)) {
   FML_DCHECK(worker_task_runner_);
   if (!pso_cache_->IsValid() || !worker_task_runner_) {
     return;
@@ -187,14 +198,15 @@ PipelineFuture<PipelineDescriptor> PipelineLibraryVK::GetPipeline(
     if (pipeline) {
       // Only mark the cache dirty once the pipeline has been created, as that
       // is when it is added to the Vulkan pipeline cache.
-      PipelineLibraryVK::Cast(*thiz).cache_dirty_ = true;
+      PipelineLibraryVK::Cast(*thiz).cache_dirty_->store(true);
     }
     promise->set_value(std::move(pipeline));
   };
 
   if (async) {
-    compile_queue_->PostJobForDescriptor(descriptor,
-                                         std::move(generation_task));
+    compile_queue_->PostJobForDescriptor(
+        descriptor, std::move(generation_task),
+        async_low_priority_.load(std::memory_order_relaxed));
   } else {
     generation_task();
   }
@@ -247,7 +259,7 @@ PipelineFuture<ComputePipelineDescriptor> PipelineLibraryVK::GetPipeline(
 
     // Only mark the cache dirty once the pipeline has been created, as that is
     // when it is added to the Vulkan pipeline cache.
-    PipelineLibraryVK::Cast(*self).cache_dirty_ = true;
+    PipelineLibraryVK::Cast(*self).cache_dirty_->store(true);
     promise->set_value(std::move(pipeline));
   };
 
@@ -294,7 +306,7 @@ void PipelineLibraryVK::DidAcquireSurfaceFrame() {
 }
 
 void PipelineLibraryVK::PersistPipelineCacheToDisk() {
-  if (!cache_dirty_.exchange(false)) {
+  if (!cache_dirty_->exchange(false)) {
     return;
   }
   worker_task_runner_->PostTask(
@@ -319,6 +331,47 @@ PipelineLibraryVK::GetWorkerTaskRunner() const {
 // |PipelineLibrary|
 void PipelineLibraryVK::PerformEagerly(const PipelineDescriptor& descriptor) {
   compile_queue_->PerformJobEagerly(descriptor);
+}
+
+// |PipelineLibrary|
+void PipelineLibraryVK::PersistCacheToDisk() {
+  PersistPipelineCacheToDisk();
+}
+
+// |PipelineLibrary|
+std::vector<uint8_t> PipelineLibraryVK::LoadStartupManifest() const {
+  if (!pso_cache_) {
+    return {};
+  }
+  return pso_cache_->LoadStartupManifest();
+}
+
+// |PipelineLibrary|
+void PipelineLibraryVK::PersistStartupManifest(std::vector<uint8_t> data) {
+  if (!pso_cache_ || !worker_task_runner_ || data.empty()) {
+    return;
+  }
+  worker_task_runner_->PostTask(
+      [weak_cache = decltype(pso_cache_)::weak_type(pso_cache_),
+       data = std::move(data)]() {
+        auto cache = weak_cache.lock();
+        if (!cache) {
+          return;
+        }
+        cache->PersistStartupManifest(data);
+      });
+}
+
+// |PipelineLibrary|
+void PipelineLibraryVK::SetAsyncCompileLowPriority(bool low_priority) {
+  async_low_priority_.store(low_priority, std::memory_order_relaxed);
+}
+
+// |PipelineLibrary|
+void PipelineLibraryVK::ReleaseLowPriorityCompiles() {
+  if (compile_queue_) {
+    compile_queue_->ReleaseNormalPriorityJobs();
+  }
 }
 
 }  // namespace impeller
