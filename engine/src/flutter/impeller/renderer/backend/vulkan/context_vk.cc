@@ -45,6 +45,12 @@
 #include "impeller/renderer/backend/vulkan/yuv_conversion_library_vk.h"
 #include "impeller/renderer/capabilities.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <utility>
+
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
 namespace impeller {
@@ -55,12 +61,216 @@ bool HasValidationLayers() {
   return gHasValidationLayers;
 }
 
-static std::optional<vk::PhysicalDevice> PickPhysicalDevice(
-    const CapabilitiesVK& caps,
-    const vk::Instance& instance) {
+static void InitImpellerVulkanDispatcher(
+    vk::detail::DispatchLoaderDynamic& dispatcher,
+    vk::Instance instance_cpp,
+    bool enable_validations) {
+  const VkInstance instance = static_cast<VkInstance>(instance_cpp);
+  const PFN_vkGetInstanceProcAddr get_proc = dispatcher.vkGetInstanceProcAddr;
+
+  auto resolve = [get_proc, instance](auto& slot, const char* name) {
+    slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(
+        get_proc(instance, name));
+  };
+  auto resolve_promoted = [get_proc, instance](auto& core_slot, auto& khr_slot,
+                                               const char* core_name,
+                                               const char* khr_name) {
+    PFN_vkVoidFunction fn = get_proc(instance, core_name);
+    if (!fn) {
+      fn = get_proc(instance, khr_name);
+    }
+    core_slot =
+        reinterpret_cast<std::remove_reference_t<decltype(core_slot)>>(fn);
+    khr_slot =
+        reinterpret_cast<std::remove_reference_t<decltype(khr_slot)>>(fn);
+  };
+
+#define IMPELLER_VK_PROC(name) resolve(dispatcher.name, #name)
+#define IMPELLER_VK_PROMOTED_PROC(name) \
+  resolve_promoted(dispatcher.name, dispatcher.name##KHR, #name, #name "KHR")
+
+  // Only resolve the Vulkan entry points actually used by Impeller, VMA, and
+  // the Flutter shell rather than calling vulkan.hpp's generated
+  // DispatchLoaderDynamic::init(vk::Instance) (~829 vkGetInstanceProcAddr
+  // lookups across 188 extensions and ~50 KB of .text/.rodata).
+  // Vulkan 1.0 Instance / PhysicalDevice / Device / Queue
+  IMPELLER_VK_PROC(vkDestroyInstance);
+  IMPELLER_VK_PROC(vkEnumeratePhysicalDevices);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceFeatures);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceFormatProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceImageFormatProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceQueueFamilyProperties);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceMemoryProperties);
+  IMPELLER_VK_PROC(vkGetDeviceProcAddr);
+  IMPELLER_VK_PROC(vkCreateDevice);
+  IMPELLER_VK_PROC(vkDestroyDevice);
+  IMPELLER_VK_PROC(vkEnumerateDeviceExtensionProperties);
+  IMPELLER_VK_PROC(vkGetDeviceQueue);
+  IMPELLER_VK_PROC(vkQueueSubmit);
+  IMPELLER_VK_PROC(vkQueueWaitIdle);
+  IMPELLER_VK_PROC(vkDeviceWaitIdle);
+  // Memory & Resources (Impeller + VMA)
+  IMPELLER_VK_PROC(vkAllocateMemory);
+  IMPELLER_VK_PROC(vkFreeMemory);
+  IMPELLER_VK_PROC(vkMapMemory);
+  IMPELLER_VK_PROC(vkUnmapMemory);
+  IMPELLER_VK_PROC(vkFlushMappedMemoryRanges);
+  IMPELLER_VK_PROC(vkInvalidateMappedMemoryRanges);
+  IMPELLER_VK_PROC(vkBindBufferMemory);
+  IMPELLER_VK_PROC(vkBindImageMemory);
+  IMPELLER_VK_PROC(vkGetBufferMemoryRequirements);
+  IMPELLER_VK_PROC(vkGetImageMemoryRequirements);
+  IMPELLER_VK_PROC(vkCreateFence);
+  IMPELLER_VK_PROC(vkDestroyFence);
+  IMPELLER_VK_PROC(vkResetFences);
+  IMPELLER_VK_PROC(vkGetFenceStatus);
+  IMPELLER_VK_PROC(vkWaitForFences);
+  IMPELLER_VK_PROC(vkCreateSemaphore);
+  IMPELLER_VK_PROC(vkDestroySemaphore);
+  IMPELLER_VK_PROC(vkCreateEvent);
+  IMPELLER_VK_PROC(vkDestroyEvent);
+  IMPELLER_VK_PROC(vkCreateQueryPool);
+  IMPELLER_VK_PROC(vkDestroyQueryPool);
+  IMPELLER_VK_PROC(vkGetQueryPoolResults);
+  IMPELLER_VK_PROC(vkCreateBuffer);
+  IMPELLER_VK_PROC(vkDestroyBuffer);
+  IMPELLER_VK_PROC(vkCreateImage);
+  IMPELLER_VK_PROC(vkDestroyImage);
+  IMPELLER_VK_PROC(vkCreateImageView);
+  IMPELLER_VK_PROC(vkDestroyImageView);
+  IMPELLER_VK_PROC(vkCreateShaderModule);
+  IMPELLER_VK_PROC(vkDestroyShaderModule);
+  IMPELLER_VK_PROC(vkCreatePipelineCache);
+  IMPELLER_VK_PROC(vkDestroyPipelineCache);
+  IMPELLER_VK_PROC(vkGetPipelineCacheData);
+  IMPELLER_VK_PROC(vkCreateGraphicsPipelines);
+  IMPELLER_VK_PROC(vkCreateComputePipelines);
+  IMPELLER_VK_PROC(vkDestroyPipeline);
+  IMPELLER_VK_PROC(vkCreatePipelineLayout);
+  IMPELLER_VK_PROC(vkDestroyPipelineLayout);
+  IMPELLER_VK_PROC(vkCreateSampler);
+  IMPELLER_VK_PROC(vkDestroySampler);
+  IMPELLER_VK_PROC(vkCreateDescriptorSetLayout);
+  IMPELLER_VK_PROC(vkDestroyDescriptorSetLayout);
+  IMPELLER_VK_PROC(vkCreateDescriptorPool);
+  IMPELLER_VK_PROC(vkDestroyDescriptorPool);
+  IMPELLER_VK_PROC(vkResetDescriptorPool);
+  IMPELLER_VK_PROC(vkAllocateDescriptorSets);
+  IMPELLER_VK_PROC(vkFreeDescriptorSets);
+  IMPELLER_VK_PROC(vkUpdateDescriptorSets);
+  IMPELLER_VK_PROC(vkCreateFramebuffer);
+  IMPELLER_VK_PROC(vkDestroyFramebuffer);
+  IMPELLER_VK_PROC(vkCreateRenderPass);
+  IMPELLER_VK_PROC(vkDestroyRenderPass);
+  // Command Pool & Command Buffer Recording
+  IMPELLER_VK_PROC(vkCreateCommandPool);
+  IMPELLER_VK_PROC(vkDestroyCommandPool);
+  IMPELLER_VK_PROC(vkResetCommandPool);
+  IMPELLER_VK_PROC(vkAllocateCommandBuffers);
+  IMPELLER_VK_PROC(vkFreeCommandBuffers);
+  IMPELLER_VK_PROC(vkBeginCommandBuffer);
+  IMPELLER_VK_PROC(vkEndCommandBuffer);
+  IMPELLER_VK_PROC(vkResetCommandBuffer);
+  IMPELLER_VK_PROC(vkCmdBindPipeline);
+  IMPELLER_VK_PROC(vkCmdSetViewport);
+  IMPELLER_VK_PROC(vkCmdSetScissor);
+  IMPELLER_VK_PROC(vkCmdSetLineWidth);
+  IMPELLER_VK_PROC(vkCmdSetStencilReference);
+  IMPELLER_VK_PROC(vkCmdBindDescriptorSets);
+  IMPELLER_VK_PROC(vkCmdBindIndexBuffer);
+  IMPELLER_VK_PROC(vkCmdBindVertexBuffers);
+  IMPELLER_VK_PROC(vkCmdDraw);
+  IMPELLER_VK_PROC(vkCmdDrawIndexed);
+  IMPELLER_VK_PROC(vkCmdDispatch);
+  IMPELLER_VK_PROC(vkCmdCopyBuffer);
+  IMPELLER_VK_PROC(vkCmdCopyImage);
+  IMPELLER_VK_PROC(vkCmdBlitImage);
+  IMPELLER_VK_PROC(vkCmdCopyBufferToImage);
+  IMPELLER_VK_PROC(vkCmdCopyImageToBuffer);
+  IMPELLER_VK_PROC(vkCmdPipelineBarrier);
+  IMPELLER_VK_PROC(vkCmdResetQueryPool);
+  IMPELLER_VK_PROC(vkCmdWriteTimestamp);
+  IMPELLER_VK_PROC(vkCmdBeginRenderPass);
+  IMPELLER_VK_PROC(vkCmdEndRenderPass);
+  // WSI / Swapchain / External Sync
+  IMPELLER_VK_PROC(vkDestroySurfaceKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceSupportKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfaceFormatsKHR);
+  IMPELLER_VK_PROC(vkGetPhysicalDeviceSurfacePresentModesKHR);
+  IMPELLER_VK_PROC(vkCreateSwapchainKHR);
+  IMPELLER_VK_PROC(vkDestroySwapchainKHR);
+  IMPELLER_VK_PROC(vkGetSwapchainImagesKHR);
+  IMPELLER_VK_PROC(vkAcquireNextImageKHR);
+  IMPELLER_VK_PROC(vkQueuePresentKHR);
+  IMPELLER_VK_PROC(vkImportSemaphoreFdKHR);
+  IMPELLER_VK_PROC(vkGetSemaphoreFdKHR);
+  IMPELLER_VK_PROC(vkImportFenceFdKHR);
+  IMPELLER_VK_PROC(vkGetFenceFdKHR);
+  // Platform-specific WSI & Android HardwareBuffer
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+  IMPELLER_VK_PROC(vkCreateAndroidSurfaceKHR);
+  IMPELLER_VK_PROC(vkGetAndroidHardwareBufferPropertiesANDROID);
+  IMPELLER_VK_PROC(vkGetMemoryAndroidHardwareBufferANDROID);
+#endif
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+  IMPELLER_VK_PROC(vkCreateMetalSurfaceEXT);
+#endif
+#if defined(VK_USE_PLATFORM_MACOS_MVK)
+  IMPELLER_VK_PROC(vkCreateMacOSSurfaceMVK);
+#endif
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+  IMPELLER_VK_PROC(vkCreateWin32SurfaceKHR);
+#endif
+#if defined(VK_USE_PLATFORM_XCB_KHR)
+  IMPELLER_VK_PROC(vkCreateXcbSurfaceKHR);
+#endif
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+  IMPELLER_VK_PROC(vkCreateXlibSurfaceKHR);
+#endif
+#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
+  IMPELLER_VK_PROC(vkCreateWaylandSurfaceKHR);
+#endif
+#if !defined(FML_OS_ANDROID)
+  IMPELLER_VK_PROC(vkCreateHeadlessSurfaceEXT);
+#endif
+
+  IMPELLER_VK_PROMOTED_PROC(vkBindBufferMemory2);
+  IMPELLER_VK_PROMOTED_PROC(vkBindImageMemory2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetImageMemoryRequirements2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetBufferMemoryRequirements2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceFeatures2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceProperties2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceImageFormatProperties2);
+  IMPELLER_VK_PROMOTED_PROC(vkGetPhysicalDeviceMemoryProperties2);
+  IMPELLER_VK_PROMOTED_PROC(vkTrimCommandPool);
+  IMPELLER_VK_PROMOTED_PROC(vkCreateSamplerYcbcrConversion);
+  IMPELLER_VK_PROMOTED_PROC(vkDestroySamplerYcbcrConversion);
+
+  if (enable_validations) {
+    IMPELLER_VK_PROC(vkSetDebugUtilsObjectNameEXT);
+    IMPELLER_VK_PROC(vkQueueBeginDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkQueueEndDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkQueueInsertDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCmdBeginDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCmdEndDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCmdInsertDebugUtilsLabelEXT);
+    IMPELLER_VK_PROC(vkCreateDebugUtilsMessengerEXT);
+    IMPELLER_VK_PROC(vkDestroyDebugUtilsMessengerEXT);
+  }
+
+#undef IMPELLER_VK_PROC
+#undef IMPELLER_VK_PROMOTED_PROC
+}
+
+static std::optional<
+    std::pair<vk::PhysicalDevice, CapabilitiesVK::PhysicalDeviceFeatures>>
+PickPhysicalDevice(const CapabilitiesVK& caps, const vk::Instance& instance) {
   for (const auto& device : instance.enumeratePhysicalDevices().value) {
-    if (caps.GetEnabledDeviceFeatures(device).has_value()) {
-      return device;
+    auto enabled_features = caps.GetEnabledDeviceFeatures(device);
+    if (enabled_features.has_value()) {
+      return std::make_pair(device, std::move(*enabled_features));
     }
   }
   return std::nullopt;
@@ -89,11 +299,11 @@ static std::vector<vk::DeviceQueueCreateInfo> GetQueueCreateInfos(
   return infos;
 }
 
-static std::optional<QueueIndexVK> PickQueue(const vk::PhysicalDevice& device,
-                                             vk::QueueFlagBits flags) {
+static std::optional<QueueIndexVK> PickQueue(
+    const std::vector<vk::QueueFamilyProperties>& families,
+    vk::QueueFlagBits flags) {
   // This can be modified to ensure that dedicated queues are returned for each
   // queue type depending on support.
-  const auto families = device.getQueueFamilyProperties();
   for (size_t i = 0u; i < families.size(); i++) {
     if (!(families[i].queueFlags & flags)) {
       continue;
@@ -273,7 +483,8 @@ absl::StatusOr<ContextVK::DeviceSelection> ContextVK::SelectDevice(
     device_holder->instance.reset(settings.embedder_data->instance);
     device_holder->owned = false;
   }
-  dispatcher.init(device_holder->instance.get());
+  InitImpellerVulkanDispatcher(dispatcher, device_holder->instance.get(),
+                               caps->AreValidationsEnabled());
 
   //----------------------------------------------------------------------------
   /// Setup the debug report.
@@ -292,6 +503,7 @@ absl::StatusOr<ContextVK::DeviceSelection> ContextVK::SelectDevice(
   //----------------------------------------------------------------------------
   /// Pick the physical device.
   ///
+  std::optional<CapabilitiesVK::PhysicalDeviceFeatures> enabled_features;
   if (!settings.embedder_data.has_value()) {
     auto physical_device =
         PickPhysicalDevice(*caps, device_holder->instance.get());
@@ -299,7 +511,8 @@ absl::StatusOr<ContextVK::DeviceSelection> ContextVK::SelectDevice(
       VALIDATION_LOG << "No valid Vulkan device found.";
       return absl::NotFoundError("No valid Vulkan device found.");
     }
-    device_holder->physical_device = physical_device.value();
+    device_holder->physical_device = physical_device->first;
+    enabled_features = std::move(physical_device->second);
   } else {
     device_holder->physical_device = settings.embedder_data->physical_device;
   }
@@ -313,6 +526,7 @@ absl::StatusOr<ContextVK::DeviceSelection> ContextVK::SelectDevice(
       .device_holder = std::move(device_holder),
       .debug_report = std::move(debug_report),
       .driver_info = std::move(driver_info),
+      .enabled_features = std::move(enabled_features),
   };
 }
 
@@ -328,12 +542,14 @@ void ContextVK::Setup(DeviceSelection selection) {
   //----------------------------------------------------------------------------
   /// Pick device queues.
   ///
+  const auto queue_families =
+      device_holder->physical_device.getQueueFamilyProperties();
   auto graphics_queue =
-      PickQueue(device_holder->physical_device, vk::QueueFlagBits::eGraphics);
+      PickQueue(queue_families, vk::QueueFlagBits::eGraphics);
   auto transfer_queue =
-      PickQueue(device_holder->physical_device, vk::QueueFlagBits::eTransfer);
+      PickQueue(queue_families, vk::QueueFlagBits::eTransfer);
   auto compute_queue =
-      PickQueue(device_holder->physical_device, vk::QueueFlagBits::eCompute);
+      PickQueue(queue_families, vk::QueueFlagBits::eCompute);
 
   if (!graphics_queue.has_value()) {
     VALIDATION_LOG << "Could not pick graphics queue.";
@@ -367,7 +583,9 @@ void ContextVK::Setup(DeviceSelection selection) {
       {graphics_queue.value(), compute_queue.value(), transfer_queue.value()});
 
   const auto enabled_features =
-      caps->GetEnabledDeviceFeatures(device_holder->physical_device);
+      selection.enabled_features.has_value()
+          ? std::move(selection.enabled_features)
+          : caps->GetEnabledDeviceFeatures(device_holder->physical_device);
   if (!enabled_features.has_value()) {
     // This shouldn't happen since the device can't be picked if this was not
     // true. But doesn't hurt to check.

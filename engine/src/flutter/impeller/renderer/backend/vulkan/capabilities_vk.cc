@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 
 #include "impeller/base/validation.h"
 #include "impeller/core/formats.h"
@@ -30,10 +31,7 @@ CapabilitiesVK::CapabilitiesVK(bool enable_validations,
       embedder_device_extensions_(std::move(device_extensions)) {
   if (!use_embedder_extensions_) {
     auto extensions = vk::enumerateInstanceExtensionProperties();
-    auto layers = vk::enumerateInstanceLayerProperties();
-
-    if (extensions.result != vk::Result::eSuccess ||
-        layers.result != vk::Result::eSuccess) {
+    if (extensions.result != vk::Result::eSuccess) {
       return;
     }
 
@@ -41,14 +39,24 @@ CapabilitiesVK::CapabilitiesVK(bool enable_validations,
       exts_[kInstanceLayer].insert(ext.extensionName);
     }
 
-    for (const auto& layer : layers.value) {
-      const std::string layer_name = layer.layerName;
-      auto layer_exts = vk::enumerateInstanceExtensionProperties(layer_name);
-      if (layer_exts.result != vk::Result::eSuccess) {
+    // Only enumerate instance layers and per-layer extensions when validations
+    // are requested. When validations are disabled, GetEnabledLayers() is
+    // always empty, so layer-provided extensions cannot be enabled anyway.
+    if (enable_validations) {
+      auto layers = vk::enumerateInstanceLayerProperties();
+      if (layers.result != vk::Result::eSuccess) {
         return;
       }
-      for (const auto& layer_ext : layer_exts.value) {
-        exts_[layer_name].insert(layer_ext.extensionName);
+
+      for (const auto& layer : layers.value) {
+        const std::string layer_name = layer.layerName;
+        auto layer_exts = vk::enumerateInstanceExtensionProperties(layer_name);
+        if (layer_exts.result != vk::Result::eSuccess) {
+          return;
+        }
+        for (const auto& layer_ext : layer_exts.value) {
+          exts_[layer_name].insert(layer_ext.extensionName);
+        }
       }
     }
   } else {
@@ -247,38 +255,74 @@ static bool IterateExtensions(const std::function<bool(T)>& it) {
   return true;
 }
 
-static std::optional<std::set<std::string>> GetSupportedDeviceExtensions(
-    const vk::PhysicalDevice& physical_device) {
+static bool IsKnownDeviceExtension(std::string_view name) {
+  static constexpr std::array<std::string_view, 14> kKnownExtensions = {
+      VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+      "VK_ANDROID_external_memory_android_hardware_buffer",
+      VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+      VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+      VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+      VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
+      "VK_KHR_portability_subset",
+      VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME,
+      VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME,
+  };
+  for (const auto& known : kKnownExtensions) {
+    if (name == known) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const std::set<std::string>* CapabilitiesVK::GetSupportedDeviceExtensions(
+    const vk::PhysicalDevice& physical_device) const {
+  if (cached_device_exts_.has_value() &&
+      cached_device_exts_physical_device_ == physical_device) {
+    return &cached_device_exts_.value();
+  }
+
   auto device_extensions = physical_device.enumerateDeviceExtensionProperties();
   if (device_extensions.result != vk::Result::eSuccess) {
-    return std::nullopt;
+    return nullptr;
   }
 
   std::set<std::string> exts;
   for (const auto& device_extension : device_extensions.value) {
-    exts.insert(device_extension.extensionName);
-  };
+    const std::string_view ext_name(device_extension.extensionName.data());
+    if (IsKnownDeviceExtension(ext_name)) {
+      exts.emplace(ext_name);
+    }
+  }
 
-  return exts;
+  cached_device_exts_physical_device_ = physical_device;
+  cached_device_exts_ = std::move(exts);
+  return &cached_device_exts_.value();
 }
 
 std::optional<std::vector<std::string>>
 CapabilitiesVK::GetEnabledDeviceExtensions(
     const vk::PhysicalDevice& physical_device) const {
-  std::set<std::string> exts;
+  std::set<std::string> embedder_exts;
+  const std::set<std::string>* exts_ptr = nullptr;
 
   if (!use_embedder_extensions_) {
-    auto maybe_exts = GetSupportedDeviceExtensions(physical_device);
-
-    if (!maybe_exts.has_value()) {
+    exts_ptr = GetSupportedDeviceExtensions(physical_device);
+    if (!exts_ptr) {
       return std::nullopt;
     }
-    exts = maybe_exts.value();
   } else {
     for (const auto& ext : embedder_device_extensions_) {
-      exts.insert(ext);
+      embedder_exts.insert(ext);
     }
+    exts_ptr = &embedder_exts;
   }
+  const auto& exts = *exts_ptr;
 
   std::vector<std::string> enabled;
 
@@ -592,11 +636,12 @@ bool CapabilitiesVK::SetPhysicalDevice(
   }
 
   physical_device_ = device;
-  device_properties_ = device.getProperties();
 
   auto physical_properties_2 =
       device.getProperties2<vk::PhysicalDeviceProperties2,
                             vk::PhysicalDeviceSubgroupProperties>();
+  device_properties_ =
+      physical_properties_2.get<vk::PhysicalDeviceProperties2>().properties;
 
   // Currently shaders only want access to arithmetic subgroup features.
   // If that changes this needs to get updated, and so does Metal (which right
@@ -628,18 +673,20 @@ bool CapabilitiesVK::SetPhysicalDevice(
     optional_device_extensions_.clear();
     optional_android_device_extensions_.clear();
 
-    std::set<std::string> exts;
+    std::set<std::string> embedder_exts;
+    const std::set<std::string>* exts_ptr = nullptr;
     if (!use_embedder_extensions_) {
-      auto maybe_exts = GetSupportedDeviceExtensions(device);
-      if (!maybe_exts.has_value()) {
+      exts_ptr = GetSupportedDeviceExtensions(device);
+      if (!exts_ptr) {
         return false;
       }
-      exts = maybe_exts.value();
     } else {
       for (const auto& ext : embedder_device_extensions_) {
-        exts.insert(ext);
+        embedder_exts.insert(ext);
       }
+      exts_ptr = &embedder_exts;
     }
+    const auto& exts = *exts_ptr;
 
     IterateExtensions<RequiredCommonDeviceExtensionVK>([&](auto ext) -> bool {
       auto ext_name = GetExtensionName(ext);
