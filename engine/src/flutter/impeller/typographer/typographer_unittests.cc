@@ -822,6 +822,41 @@ TEST(TypographerTest, SubpixelGlyphHashIsConsistentWithEquality) {
       map.emplace(SubpixelGlyph(glyph_a, kSubpixel10, red_copy), 0u).second);
 }
 
+TEST_P(TypographerTest, ColorGlyphAtlasStartsCompactAndGrowsVertically) {
+  auto context = TypographerContextSkia::Make();
+  auto atlas_context =
+      context->CreateGlyphAtlasContext(GlyphAtlas::Type::kColorBitmap);
+  auto data_host_buffer = HostBuffer::Create(
+      GetContext()->GetResourceAllocator(), GetContext()->GetIdleWaiter(),
+      GetContext()->GetCapabilities()->GetMinimumUniformAlignment());
+  ASSERT_TRUE(context && context->IsValid());
+  SkFont sk_font = flutter::testing::CreateTestFontOfSize(24);
+  auto blob = SkTextBlob::MakeFromString("A", sk_font);
+  ASSERT_TRUE(blob);
+  auto atlas =
+      CreateGlyphAtlas(*GetContext(), context.get(), *data_host_buffer,
+                       GlyphAtlas::Type::kColorBitmap, Matrix(), atlas_context,
+                       MakeTextFrameFromTextBlobSkia(blob));
+  ASSERT_NE(atlas, nullptr);
+  ASSERT_NE(atlas->GetTexture(), nullptr);
+  EXPECT_EQ(atlas->GetTexture()->GetSize().width, 4096u);
+  EXPECT_EQ(atlas->GetTexture()->GetSize().height, 128u);
+
+  // Adding glyphs taller than 128px grows vertically to 4096x256+ while
+  // preserving the full 4096 width.
+  SkFont large_font = flutter::testing::CreateTestFontOfSize(200);
+  auto large_blob = SkTextBlob::MakeFromString("BCDEFGH", large_font);
+  ASSERT_TRUE(large_blob);
+  auto grown_atlas = CreateGlyphAtlas(
+      *GetContext(), context.get(), *data_host_buffer,
+      GlyphAtlas::Type::kColorBitmap, Matrix(), atlas_context,
+      MakeTextFrameFromTextBlobSkia(large_blob));
+  ASSERT_NE(grown_atlas, nullptr);
+  ASSERT_NE(grown_atlas->GetTexture(), nullptr);
+  EXPECT_EQ(grown_atlas->GetTexture()->GetSize().width, 4096u);
+  EXPECT_GE(grown_atlas->GetTexture()->GetSize().height, 256u);
+}
+
 }  // namespace testing
 }  // namespace impeller
 
