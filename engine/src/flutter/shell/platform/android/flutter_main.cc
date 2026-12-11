@@ -5,21 +5,26 @@
 #define FML_USED_ON_EMBEDDER
 
 #include <android/log.h>
+#include <pthread.h>
 #include <sys/system_properties.h>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/settings.h"
 #include "flutter/fml/command_line.h"
+#include "flutter/fml/cpu_affinity.h"
 #include "flutter/fml/file.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/message_loop.h"
 #include "flutter/fml/platform/android/jni_util.h"
 #include "flutter/fml/platform/android/paths_android.h"
 #include "flutter/lib/ui/plugins/callback_cache.h"
+#include "flutter/runtime/dart_isolate.h"
 #include "flutter/runtime/dart_vm.h"
+#include "flutter/runtime/dart_vm_lifecycle.h"
 #include "flutter/shell/common/switches.h"
 #include "flutter/shell/platform/android/android_context_vk_impeller.h"
 #include "flutter/shell/platform/android/android_rendering_selector.h"
@@ -203,7 +208,23 @@ void FlutterMain::Init(JNIEnv* env,
   // Not thread safe. Will be removed when FlutterMain is refactored to no
   // longer be a singleton.
   g_flutter_main.reset(new FlutterMain(settings, android_rendering_api));
+#if !FLUTTER_RELEASE
   g_flutter_main->SetupDartVMServiceUriCallback(env);
+#else
+  // Overlap Dart VM initialization and AOT root-isolate snapshot
+  // deserialization with FlutterActivity/FlutterEngine Java setup on an idle
+  // non-efficiency core. Zero Dart code runs until adopted on the UI thread.
+  if (settings.leak_vm && flutter::DartVM::IsRunningPrecompiledCode()) {
+    std::thread([settings]() {
+      pthread_setname_np(pthread_self(), "flutter.prewarm");
+      fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+      DartVMRef vm_ref = DartVMRef::Create(settings);
+      if (vm_ref) {
+        DartIsolate::PrewarmRootIsolate(std::move(vm_ref));
+      }
+    }).detach();
+  }
+#endif
 }
 
 void FlutterMain::SetupDartVMServiceUriCallback(JNIEnv* env) {

@@ -234,10 +234,20 @@ class GlyphAtlasContext {
 
   void UpdateRectPacker(std::shared_ptr<RectanglePacker> rect_packer);
 
+  /// Stores a freshly allocated empty atlas texture during prewarm so the
+  /// first CreateGlyphAtlas() call can adopt it without synchronous allocation.
+  void SetPreallocatedTexture(std::shared_ptr<Texture> texture);
+
+  /// Takes and returns any preallocated texture matching |size| and |format|.
+  /// Any non-matching preallocated texture is discarded so it is never leaked.
+  std::shared_ptr<Texture> TakePreallocatedTexture(ISize size,
+                                                   PixelFormat format);
+
  private:
   std::shared_ptr<GlyphAtlas> atlas_;
   ISize atlas_size_;
   std::shared_ptr<RectanglePacker> rect_packer_;
+  std::shared_ptr<Texture> preallocated_texture_;
   int64_t height_adjustment_ = 0;
 
   GlyphAtlasContext(const GlyphAtlasContext&) = delete;

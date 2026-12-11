@@ -21,6 +21,7 @@
 namespace flutter {
 
 class DartVM;
+class DartVMRef;
 class DartIsolateGroupData;
 class IsolateConfiguration;
 
@@ -218,6 +219,15 @@ class DartIsolate : public UIDartState {
       const UIDartState::Context& context,
       const DartIsolate* spawning_isolate = nullptr,
       std::shared_ptr<NativeAssetsManager> native_assets_manager = nullptr);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Asynchronously pre-deserializes the AOT isolate snapshot into
+  ///             a ready-to-adopt root Dart_Isolate off the UI/platform thread.
+  ///             Zero Dart code executes during prewarm; the isolate is bound
+  ///             and entered on the platform/UI thread when CreateRootIsolate
+  ///             adopts it, preserving 100% platform-thread affinity.
+  ///             Idempotent across calls; auto-reclaims after 5s if unclaimed.
+  static void PrewarmRootIsolate(DartVMRef vm_ref);
 
   // |UIDartState|
   ~DartIsolate() override;

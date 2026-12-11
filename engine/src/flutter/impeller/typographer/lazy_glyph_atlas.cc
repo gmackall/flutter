@@ -5,7 +5,10 @@
 #include "impeller/typographer/lazy_glyph_atlas.h"
 
 #include "fml/logging.h"
+#include "fml/trace_event.h"
 #include "impeller/base/validation.h"
+#include "impeller/core/allocator.h"
+#include "impeller/core/texture_descriptor.h"
 #include "impeller/typographer/glyph_atlas.h"
 #include "impeller/typographer/text_frame.h"
 #include "impeller/typographer/typographer_context.h"
@@ -44,6 +47,38 @@ void LazyGlyphAtlas::AddTextFrame(const std::shared_ptr<TextFrame>& frame,
 void LazyGlyphAtlas::ResetTextFrames() {
   alpha_data_.reset();
   color_data_.reset();
+}
+
+void LazyGlyphAtlas::PreallocateInitialAlphaAtlas(Context& context) {
+  if (!alpha_data_.context || !context.IsValid()) {
+    return;
+  }
+  auto atlas = alpha_data_.context->GetGlyphAtlas();
+  if (!atlas || atlas->GetTexture() != nullptr) {
+    return;
+  }
+  auto allocator = context.GetResourceAllocator();
+  auto capabilities = context.GetCapabilities();
+  if (!allocator || !capabilities) {
+    return;
+  }
+  static constexpr int64_t kAtlasWidth = 4096;
+  static constexpr int64_t kMinAtlasHeight = 1024;
+  const ISize max_size = allocator->GetMaxTextureSizeSupported();
+  if (max_size.width < kAtlasWidth || max_size.height < kMinAtlasHeight) {
+    return;
+  }
+  TRACE_EVENT0("impeller", "LazyGlyphAtlas::PreallocateInitialAlphaAtlas");
+  TextureDescriptor descriptor;
+  descriptor.format = capabilities->GetDefaultGlyphAtlasFormat();
+  descriptor.size = ISize(kAtlasWidth, kMinAtlasHeight);
+  descriptor.storage_mode = StorageMode::kDevicePrivate;
+  descriptor.usage = TextureUsage::kShaderRead;
+  std::shared_ptr<Texture> texture = allocator->CreateTexture(descriptor);
+  if (texture) {
+    texture->SetLabel("GlyphAtlas");
+    alpha_data_.context->SetPreallocatedTexture(std::move(texture));
+  }
 }
 
 const std::shared_ptr<GlyphAtlas>& LazyGlyphAtlas::CreateOrGetGlyphAtlas(

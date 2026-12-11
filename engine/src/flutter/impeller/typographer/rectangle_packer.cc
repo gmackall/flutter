@@ -71,13 +71,17 @@ bool SkylineRectanglePacker::AddRect(int p_width, int p_height, IPoint16* loc) {
   int bestY = height() + 1;
   int bestIndex = -1;
   for (auto i = 0u; i < skyline_.size(); ++i) {
+    const auto& seg = skyline_[i];
+    if (seg.y_ > bestY || (seg.y_ == bestY && seg.width_ >= bestWidth)) {
+      continue;
+    }
     int y;
     if (RectangleFits(i, p_width, p_height, &y)) {
       // minimize y position first, then width of skyline
-      if (y < bestY || (y == bestY && skyline_[i].width_ < bestWidth)) {
+      if (y < bestY || (y == bestY && seg.width_ < bestWidth)) {
         bestIndex = i;
-        bestWidth = skyline_[i].width_;
-        bestX = skyline_[i].x_;
+        bestWidth = seg.width_;
+        bestX = seg.x_;
         bestY = y;
       }
     }
@@ -162,11 +166,17 @@ void SkylineRectanglePacker::AddSkylineLevel(size_t skyline_index,
     }
   }
 
-  // merge skylines
-  for (auto i = 0u; i < skyline_.size() - 1; ++i) {
+  // merge adjacent skylines around skyline_index (only neighbors of the new
+  // segment can now share equal height).
+  size_t merge_idx = skyline_index > 0 ? skyline_index - 1 : 0;
+  size_t merge_end = std::min(skyline_index + 1, skyline_.size() - 1);
+  for (size_t i = merge_idx; i < merge_end && i + 1 < skyline_.size(); ++i) {
     if (skyline_[i].y_ == skyline_[i + 1].y_) {
       skyline_[i].width_ += skyline_[i + 1].width_;
       skyline_.erase(skyline_.begin() + i + 1);
+      if (merge_end > 0) {
+        --merge_end;
+      }
       --i;
     }
   }
