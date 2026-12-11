@@ -159,18 +159,8 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceGLImpeller::AcquireFrame(
       nullptr,                                // surface
       delegate_->GLContextFramebufferInfo(),  // framebuffer info
       encode_callback,                        // encode callback
-      fml::MakeCopyable([surface = std::move(surface),
-                         weak = weak_factory_.GetWeakPtr(),
-                         impeller_context = impeller_context_](
-                            const SurfaceFrame&) {
-        const bool presented = surface->Present();
-        if (weak && !weak->released_low_priority_pipelines_) {
-          weak->released_low_priority_pipelines_ = true;
-          if (auto pipeline_library = impeller_context->GetPipelineLibrary()) {
-            pipeline_library->ReleaseLowPriorityCompiles();
-          }
-        }
-        return presented;
+      fml::MakeCopyable([surface = std::move(surface)](const SurfaceFrame&) {
+        return surface->Present();
       }),                         // submit callback
       size,                       // frame size
       std::move(context_switch),  // context result

@@ -185,6 +185,7 @@ void PipelineCompileQueueGLES::Run() {
   ActiveJobMap::iterator active_job;
   bool should_start = false;
   bool became_idle = false;
+  bool notify_idle = false;
   {
     Lock lock(mutex_);
     if (ActiveJobMap::iterator awaited_job = FindAwaitedActiveJob();
@@ -203,10 +204,11 @@ void PipelineCompileQueueGLES::Run() {
       // No work remains; stop processing until a new job is posted.
       is_processing_ = false;
       became_idle = true;
+      notify_idle = low_priority_inactive_jobs_.empty();
     }
   }
   if (became_idle) {
-    if (on_idle_) {
+    if (notify_idle && on_idle_) {
       on_idle_();
     }
     return;

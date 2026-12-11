@@ -60,6 +60,7 @@ class AndroidContextGLImpeller : public AndroidContext {
   struct PrewarmedAiksState {
     std::mutex mutex;
     std::shared_ptr<impeller::AiksContext> aiks_context;
+    bool claimed = false;
   };
 
   bool is_valid_ = false;

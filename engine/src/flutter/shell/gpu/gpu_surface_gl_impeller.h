@@ -53,7 +53,6 @@ class GPUSurfaceGLImpeller final : public Surface {
   std::shared_ptr<impeller::AiksContext> aiks_context_;
   AcquireSurfaceCallback acquire_surface_callback_;
   bool is_valid_ = false;
-  bool released_low_priority_pipelines_ = false;
   fml::TaskRunnerAffineWeakPtrFactory<GPUSurfaceGLImpeller> weak_factory_;
 
   // |Surface|

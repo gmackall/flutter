@@ -8,6 +8,7 @@
 #include "flutter/impeller/renderer/backend/gles/context_gles.h"
 #include "flutter/impeller/renderer/backend/gles/proc_table_gles.h"
 #include "flutter/impeller/renderer/backend/gles/reactor_gles.h"
+#include "flutter/impeller/renderer/pipeline_library.h"
 #include "flutter/impeller/toolkit/egl/context.h"
 #include "flutter/impeller/toolkit/egl/surface.h"
 #include "flutter/shell/gpu/gpu_surface_gl_impeller.h"
@@ -236,6 +237,14 @@ AndroidContextGLImpeller::AndroidContextGLImpeller(
   offscreen_config_ = std::move(offscreen_config);
   onscreen_context_ = std::move(onscreen_context);
   offscreen_context_ = std::move(offscreen_context);
+  // Pause Wave-2 (non-first-frame) GLES shader compiles before any
+  // ContentContext is created (either by Shell::OnPlatformViewPrewarmSurface or
+  // PrewarmAiksContext) so 1.io never starves CPU/driver locks during Frame 1.
+  // ContentContext::OnFirstFramePresented() releases Wave-2 15 ms after Frame 1
+  // (with a 300 ms fallback timer for headless engines).
+  if (auto pipeline_library = impeller_context->GetPipelineLibrary()) {
+    pipeline_library->SetLowPriorityCompilesPaused(true);
+  }
   SetImpellerContext(impeller_context);
 
   is_valid_ = true;
@@ -324,11 +333,19 @@ void AndroidContextGLImpeller::StartWarmingDefaultPipelines(
       raster_task_runner,
       [state = prewarmed_aiks_state_,
        impeller_context = std::move(impeller_context)]() {
+        {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          if (state->claimed) {
+            return;
+          }
+        }
         TRACE_EVENT0("flutter", "AndroidContextGLImpeller::PrewarmAiksContext");
         auto aiks = GPUSurfaceGLImpeller::CreateAiksContext(impeller_context);
         if (aiks && aiks->IsValid()) {
           std::lock_guard<std::mutex> lock(state->mutex);
-          state->aiks_context = std::move(aiks);
+          if (!state->claimed) {
+            state->aiks_context = std::move(aiks);
+          }
         }
       });
 }
@@ -336,6 +353,7 @@ void AndroidContextGLImpeller::StartWarmingDefaultPipelines(
 std::shared_ptr<impeller::AiksContext>
 AndroidContextGLImpeller::TakePrewarmedAiksContext() {
   std::lock_guard<std::mutex> lock(prewarmed_aiks_state_->mutex);
+  prewarmed_aiks_state_->claimed = true;
   return std::move(prewarmed_aiks_state_->aiks_context);
 }
 

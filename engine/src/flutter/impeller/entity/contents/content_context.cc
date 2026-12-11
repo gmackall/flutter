@@ -1324,7 +1324,8 @@ void ContentContext::WarmDefaultPipelines(const Context& context) {
 
 void ContentContext::WarmStartupManifestPipelines(const Context& context) {
   if (!context.IsValid() ||
-      context.GetBackendType() != Context::BackendType::kVulkan) {
+      (context.GetBackendType() != Context::BackendType::kVulkan &&
+       context.GetBackendType() != Context::BackendType::kOpenGLES)) {
     return;
   }
   auto pipeline_library = context.GetPipelineLibrary();
@@ -1378,9 +1379,10 @@ ContentContext::ContentContext(
                 context_->GetSubmissionTracker())
           : data_host_buffer_;
 
-  const bool is_vulkan =
-      context_->GetBackendType() == Context::BackendType::kVulkan;
-  if (is_vulkan) {
+  const bool use_two_wave =
+      context_->GetBackendType() == Context::BackendType::kVulkan ||
+      context_->GetBackendType() == Context::BackendType::kOpenGLES;
+  if (use_two_wave) {
     startup_caps_fingerprint_ = ComputeStartupCapsFingerprint(*context_);
     if (auto pipeline_library = context_->GetPipelineLibrary()) {
       loaded_manifest_pipelines_ = ParseStartupManifest(
@@ -1393,9 +1395,6 @@ ContentContext::ContentContext(
   // thread instead of waiting behind pipeline compilation.
   context_->InitializeCommonlyUsedShadersAsync();
 
-  const bool use_two_wave =
-      is_vulkan ||
-      context_->GetBackendType() == Context::BackendType::kOpenGLES;
   std::unique_ptr<Pipelines> pipelines =
       CreatePipelines(*context_, /*eager_all=*/!use_two_wave,
                       loaded_manifest_pipelines_);
@@ -1467,7 +1466,8 @@ void ContentContext::OnFirstFramePresented() const {
   }
   first_frame_presented_ = true;
   if (!context_ ||
-      context_->GetBackendType() != Context::BackendType::kVulkan) {
+      (context_->GetBackendType() != Context::BackendType::kVulkan &&
+       context_->GetBackendType() != Context::BackendType::kOpenGLES)) {
     return;
   }
   auto pipeline_library = context_->GetPipelineLibrary();
