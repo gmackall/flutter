@@ -272,5 +272,71 @@ TEST_F(ContentContextTest,
   }
 }
 
+TEST_F(ContentContextTest,
+       OpenGLESStartupManifestPrioritizesFirstFrameAndReleasesWave2) {
+  ON_CALL(*context_, GetBackendType())
+      .WillByDefault(Return(Context::BackendType::kOpenGLES));
+  auto allocator = std::make_shared<NiceMock<MockAllocator>>();
+  ON_CALL(*allocator, OnCreateBuffer(_))
+      .WillByDefault([](const DeviceBufferDescriptor& desc) {
+        return std::make_shared<NiceMock<MockDeviceBuffer>>(desc);
+      });
+  auto manifest_lib = std::make_shared<ManifestRecordingPipelineLibrary>();
+  ON_CALL(*context_, GetResourceAllocator()).WillByDefault(Return(allocator));
+  ON_CALL(*context_, GetPipelineLibrary()).WillByDefault(Return(manifest_lib));
+  auto* raw_manifest_lib = manifest_lib.get();
+  ON_CALL(*manifest_lib, GetPipeline(_, _, _))
+      .WillByDefault([this, raw_manifest_lib](const PipelineDescriptor& descriptor,
+                                              bool /*async*/,
+                                              bool /*threadsafe*/) {
+        requested_.push_back(descriptor);
+        raw_manifest_lib->requests_with_priority.emplace_back(
+            descriptor, raw_manifest_lib->current_low_priority);
+        return MakeRealizedPipelineFuture(descriptor);
+      });
+
+  // Launch #1 (cold manifest): Wave 1 warms Tier-0 first, Wave 2 warms all
+  // remaining default pipelines at low priority, and OnFirstFramePresented
+  // persists the manifest for Launch #2.
+  {
+    ContentContext ctx(context_, nullptr);
+    ASSERT_TRUE(ctx.IsValid());
+    ContentContextOptions opts;
+    opts.sample_count = SampleCount::kCount1;
+    opts.blend_mode = BlendMode::kSrcOver;
+    opts.depth_compare = CompareFunction::kGreaterEqual;
+    opts.primitive_type = PrimitiveType::kTriangleStrip;
+    opts.color_attachment_pixel_format = PixelFormat::kR8G8B8A8UNormInt;
+    ctx.GetSolidFillPipeline(opts);
+
+    ctx.OnFirstFramePresented();
+    EXPECT_EQ(manifest_lib->persist_manifest_calls, 1);
+    EXPECT_FALSE(manifest_lib->stored_manifest.empty());
+  }
+
+  // Launch #2 (warm manifest): Wave 1 warms only the recorded Frame-1 pipeline,
+  // while Wave 2 eagerly enqueues all remaining default pipelines at low
+  // priority.
+  requested_.clear();
+  manifest_lib->requests_with_priority.clear();
+  {
+    ContentContext ctx(context_, nullptr);
+    ASSERT_TRUE(ctx.IsValid());
+    std::vector<std::string> high_labels;
+    size_t low_count = 0u;
+    for (const auto& [desc, is_low] : manifest_lib->requests_with_priority) {
+      if (is_low) {
+        low_count++;
+      } else {
+        high_labels.emplace_back(desc.GetLabel());
+      }
+    }
+    EXPECT_EQ(high_labels.size(), 1u);
+    EXPECT_THAT(high_labels,
+                Contains(::testing::StartsWith("SolidFill Pipeline")));
+    EXPECT_GT(low_count, 20u);
+  }
+}
+
 }  // namespace testing
 }  // namespace impeller
