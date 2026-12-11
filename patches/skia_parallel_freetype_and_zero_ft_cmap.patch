@@ -1,0 +1,717 @@
+--- a/src/ports/SkTypeface_FreeType.h	2026-12-09 23:50:52.647508384 +0000
++++ b/src/ports/SkTypeface_FreeType.h	2026-12-10 19:13:29.037447043 +0000
+@@ -42,6 +42,19 @@
+     static constexpr SkTypeface::FactoryId FactoryId = SkSetFourByteTag('f','r','e','e');
+     static sk_sp<SkTypeface> MakeFromStream(std::unique_ptr<SkStreamAsset>, const SkFontArguments&);
+ 
++    /**
++     * Enables a thread-local FT_Library and bounded FaceRec cache on the current
++     * worker thread so SkScalerContext_FreeType instances created and destroyed
++     * within this scope execute without contending on FreeType's global mutex.
++     * Any SkScalerContext created inside this scope must be destroyed on the
++     * same thread before the scope exits.
++     */
++    class ScopedWorkerFreeType : SkNoncopyable {
++    public:
++        ScopedWorkerFreeType();
++        ~ScopedWorkerFreeType();
++    };
++
+ protected:
+     SkTypeface_FreeType(const SkFontStyle& style, bool isFixedPitch);
+     ~SkTypeface_FreeType() override;
+--- a/src/ports/SkFontHost_FreeType.cpp	2026-12-10 04:01:26.447793871 +0000
++++ b/src/ports/SkFontHost_FreeType.cpp	2026-12-10 20:37:23.259604897 +0000
+@@ -50,6 +50,7 @@
+ #include <memory>
+ #include <optional>
+ #include <tuple>
++#include <vector>
+ 
+ #include <ft2build.h>
+ #include <freetype/ftadvanc.h>
+@@ -237,11 +238,29 @@
+     FT_UShort fFTPaletteEntryCount = 0;
+     std::unique_ptr<SkColor[]> fSkPalette;
+ 
++    // Last outline glyph loaded into fFace->glyph (protected by f_t_mutex()).
++    // Avoids re-running FT_Load_Glyph (auto-hinting + variable-font delta
++    // interpolation) across back-to-back generateMetrics/generateImage calls
++    // and across subpixel variants of the same glyph ID.
++    struct LastLoadedOutline {
++        FT_Size ftSize = nullptr;
++        FT_UInt glyphID = 0;
++        FT_Int32 loadFlags = 0;
++        FT_Matrix matrix22 = {0, 0, 0, 0};
++        bool manualFTTransform = false;
++        bool degenerateMatrix = false;
++        bool valid = false;
++    };
++    LastLoadedOutline fLastOutline;
++
+     static std::unique_ptr<FaceRec> Make(const SkTypeface_FreeType* typeface);
++    static std::shared_ptr<FaceRec> MakeForLibrary(const SkTypeface_FreeType* typeface,
++                                                   FT_Library ftLibrary);
+     ~FaceRec();
+ 
+ private:
+-    FaceRec(std::unique_ptr<SkStreamAsset> stream);
++    FaceRec(std::unique_ptr<SkStreamAsset> stream, bool ownedByGlobalLibrary);
++    bool fOwnedByGlobalLibrary = true;
+     void setupAxes(const SkFontData& data);
+     void setupPalette(const SkFontData& data);
+ 
+@@ -296,8 +315,10 @@
+     static void sk_ft_stream_close(FT_Stream) {}
+ }
+ 
+-SkTypeface_FreeType::FaceRec::FaceRec(std::unique_ptr<SkStreamAsset> stream)
++SkTypeface_FreeType::FaceRec::FaceRec(std::unique_ptr<SkStreamAsset> stream,
++                                      bool ownedByGlobalLibrary)
+         : fSkStream(std::move(stream))
++        , fOwnedByGlobalLibrary(ownedByGlobalLibrary)
+ {
+     sk_bzero(&fFTStream, sizeof(fFTStream));
+     fFTStream.size = fSkStream->getLength();
+@@ -305,14 +326,20 @@
+     fFTStream.read  = sk_ft_stream_io;
+     fFTStream.close = sk_ft_stream_close;
+ 
+-    f_t_mutex().assertHeld();
+-    ref_ft_library();
++    if (fOwnedByGlobalLibrary) {
++        f_t_mutex().assertHeld();
++        ref_ft_library();
++    }
+ }
+ 
+ SkTypeface_FreeType::FaceRec::~FaceRec() {
+-    f_t_mutex().assertHeld();
++    if (fOwnedByGlobalLibrary) {
++        f_t_mutex().assertHeld();
++    }
+     fFace.reset(); // Must release face before the library, the library frees existing faces.
+-    unref_ft_library();
++    if (fOwnedByGlobalLibrary) {
++        unref_ft_library();
++    }
+ }
+ 
+ void SkTypeface_FreeType::FaceRec::setupAxes(const SkFontData& data) {
+@@ -405,7 +432,7 @@
+         return nullptr;
+     }
+ 
+-    std::unique_ptr<FaceRec> rec(new FaceRec(data->detachStream()));
++    std::unique_ptr<FaceRec> rec(new FaceRec(data->detachStream(), /*ownedByGlobalLibrary=*/true));
+ 
+     FT_Open_Args args;
+     memset(&args, 0, sizeof(args));
+@@ -446,6 +473,138 @@
+     return rec;
+ }
+ 
++std::shared_ptr<SkTypeface_FreeType::FaceRec>
++SkTypeface_FreeType::FaceRec::MakeForLibrary(const SkTypeface_FreeType* typeface,
++                                             FT_Library ftLibrary) {
++    if (!ftLibrary) {
++        return nullptr;
++    }
++    std::unique_ptr<SkFontData> data = typeface->makeFontData();
++    if (nullptr == data || !data->hasStream()) {
++        return nullptr;
++    }
++
++    std::shared_ptr<FaceRec> rec(new FaceRec(data->detachStream(), /*ownedByGlobalLibrary=*/false));
++
++    FT_Open_Args args;
++    memset(&args, 0, sizeof(args));
++    const void* memoryBase = rec->fSkStream->getMemoryBase();
++    if (memoryBase) {
++        args.flags = FT_OPEN_MEMORY;
++        args.memory_base = (const FT_Byte*)memoryBase;
++        args.memory_size = rec->fSkStream->getLength();
++    } else {
++        args.flags = FT_OPEN_STREAM;
++        args.stream = &rec->fFTStream;
++    }
++
++    {
++        FT_Face rawFace;
++        FT_Error err = FT_Open_Face(ftLibrary, &args, data->getIndex(), &rawFace);
++        if (err) {
++            SK_TRACEFTR(err, "unable to open worker font '%x'", (uint32_t)typeface->uniqueID());
++            return nullptr;
++        }
++        rec->fFace.reset(rawFace);
++    }
++    SkASSERT(rec->fFace);
++
++    rec->setupAxes(*data);
++    rec->setupPalette(*data);
++
++    if (!rec->fFace->charmap) {
++        FT_Select_Charmap(rec->fFace.get(), FT_ENCODING_MS_SYMBOL);
++    }
++
++    return rec;
++}
++
++namespace {
++
++struct WorkerFTState {
++    // fLibrary MUST be declared before fFaces so all FT_Face objects are
++    // destroyed before FT_Done_Library runs on thread exit.
++    FreeTypeLibrary fLibrary;
++    struct CacheEntry {
++        SkTypefaceID id;
++        std::shared_ptr<SkTypeface_FreeType::FaceRec> rec;
++        uint64_t stamp;
++    };
++    std::vector<CacheEntry> fFaces;
++    uint64_t fClock = 0;
++    int fActiveDepth = 0;
++
++    static constexpr size_t kMaxCachedFaces = 6;
++
++    std::shared_ptr<SkTypeface_FreeType::FaceRec> getOrCreateFace(
++            const SkTypeface_FreeType* typeface) {
++        if (!fLibrary.library()) {
++            return nullptr;
++        }
++        const SkTypefaceID id = typeface->uniqueID();
++        const uint64_t now = ++fClock;
++        for (auto& entry : fFaces) {
++            if (entry.id == id) {
++                entry.stamp = now;
++                return entry.rec;
++            }
++        }
++        std::shared_ptr<SkTypeface_FreeType::FaceRec> rec =
++                SkTypeface_FreeType::FaceRec::MakeForLibrary(typeface, fLibrary.library());
++        if (!rec) {
++            return nullptr;
++        }
++        if (fFaces.size() >= kMaxCachedFaces) {
++            auto victim = fFaces.begin();
++            for (auto it = fFaces.begin() + 1; it != fFaces.end(); ++it) {
++                if (it->stamp < victim->stamp) {
++                    victim = it;
++                }
++            }
++            *victim = CacheEntry{id, rec, now};
++        } else {
++            fFaces.push_back(CacheEntry{id, rec, now});
++        }
++        return rec;
++    }
++};
++
++thread_local std::unique_ptr<WorkerFTState> gWorkerFTState;
++
++class OptionalFTMutex {
++    SK_ONLY_STACK_ALLOCATABLE;
++public:
++    explicit OptionalFTMutex(bool lockGlobal)
++        : fMutex(lockGlobal ? &f_t_mutex() : nullptr) {
++        if (fMutex) {
++            fMutex->acquire();
++        }
++    }
++    ~OptionalFTMutex() {
++        if (fMutex) {
++            fMutex->release();
++        }
++    }
++private:
++    SkMutex* fMutex;
++};
++
++}  // namespace
++
++SkTypeface_FreeType::ScopedWorkerFreeType::ScopedWorkerFreeType() {
++    if (!gWorkerFTState) {
++        gWorkerFTState = std::make_unique<WorkerFTState>();
++    }
++    ++gWorkerFTState->fActiveDepth;
++}
++
++SkTypeface_FreeType::ScopedWorkerFreeType::~ScopedWorkerFreeType() {
++    SkASSERT(gWorkerFTState && gWorkerFTState->fActiveDepth > 0);
++    if (gWorkerFTState && gWorkerFTState->fActiveDepth > 0) {
++        --gWorkerFTState->fActiveDepth;
++    }
++}
++
+ class AutoFTAccess {
+     SK_ONLY_STACK_ALLOCATABLE;
+ 
+@@ -498,9 +657,11 @@
+     static const FT_Pos kBitmapEmboldenStrength = 1 << 6;
+ 
+     raw_ptr<SkTypeface_FreeType::FaceRec> fFaceRec;  // Borrowed face from the typeface's FaceRec.
++    std::shared_ptr<SkTypeface_FreeType::FaceRec> fWorkerFaceRef;  // Keeps thread-local FaceRec alive.
+     FT_Face   fFace;  // Borrowed face from fFaceRec.
+     FT_Size   fFTSize;  // The size to apply to the fFace.
+     FT_Int    fStrikeIndex; // The bitmap strike for the fFace (or -1 if none).
++    bool      fUseThreadLocalFT = false;
+ 
+     SkScalerContextFTUtils fUtils;
+ 
+@@ -950,9 +1111,16 @@
+     , fFace(nullptr)
+     , fFTSize(nullptr)
+     , fStrikeIndex(-1)
++    , fUseThreadLocalFT(gWorkerFTState && gWorkerFTState->fActiveDepth > 0 &&
++                        gWorkerFTState->fLibrary.library() != nullptr)
+ {
+-    SkAutoMutexExclusive  ac(f_t_mutex());
+-    fFaceRec = realTypeface.getFaceRec();  // The proxyTypeface owns the realTypeface.
++    OptionalFTMutex ac(!fUseThreadLocalFT);
++    if (fUseThreadLocalFT) {
++        fWorkerFaceRef = gWorkerFTState->getOrCreateFace(&realTypeface);
++        fFaceRec = fWorkerFaceRef.get();
++    } else {
++        fFaceRec = realTypeface.getFaceRec();  // The proxyTypeface owns the realTypeface.
++    }
+ 
+     // load the font file
+     if (nullptr == fFaceRec) {
+@@ -1143,20 +1311,27 @@
+ }
+ 
+ SkScalerContext_FreeType::~SkScalerContext_FreeType() {
+-    SkAutoMutexExclusive  ac(f_t_mutex());
++    OptionalFTMutex ac(!fUseThreadLocalFT);
++
++    if (fFaceRec && fFaceRec->fLastOutline.ftSize == fFTSize) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+ 
+     if (fFTSize != nullptr) {
+         FT_Done_Size(fFTSize);
+     }
+ 
+     fFaceRec = nullptr;
++    fWorkerFaceRef.reset();
+ }
+ 
+ /*  We call this before each use of the fFace, since we may be sharing
+     this face with other context (at different sizes).
+ */
+ FT_Error SkScalerContext_FreeType::setupSize() {
+-    f_t_mutex().assertHeld();
++    if (!fUseThreadLocalFT) {
++        f_t_mutex().assertHeld();
++    }
+     FT_Error err = FT_Activate_Size(fFTSize);
+     if (err != 0) {
+         return err;
+@@ -1184,7 +1359,31 @@
+ }
+ 
+ FT_Error SkScalerContext_FreeType::loadGlyph(FT_UInt glyphID, FT_Int32 flags) {
+-    f_t_mutex().assertHeld();
++    if (!fUseThreadLocalFT) {
++        f_t_mutex().assertHeld();
++    }
++    const FT_Int32 normalizedFlags = flags & ~FT_LOAD_BITMAP_METRICS_ONLY;
++    const bool canUseOutlineCache =
++            fFaceRec != nullptr && (flags & FT_LOAD_RENDER) == 0 &&
++            (flags & FT_LOAD_IGNORE_TRANSFORM) == 0;
++    if (canUseOutlineCache) {
++        const auto& cached = fFaceRec->fLastOutline;
++        if (cached.valid && fFace->glyph != nullptr &&
++            fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE &&
++            cached.ftSize == fFTSize && cached.glyphID == glyphID &&
++            cached.loadFlags == normalizedFlags &&
++            cached.manualFTTransform == fManualFTTransform &&
++            cached.degenerateMatrix == fDegenerateMatrix &&
++            cached.matrix22.xx == fMatrix22.xx &&
++            cached.matrix22.xy == fMatrix22.xy &&
++            cached.matrix22.yx == fMatrix22.yx &&
++            cached.matrix22.yy == fMatrix22.yy) {
++            return 0;
++        }
++    }
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+     FT_Error err = FT_Load_Glyph(fFace, glyphID, flags);
+     if (err == 0 && fManualFTTransform && !(flags & FT_LOAD_IGNORE_TRANSFORM)) {
+         if (fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+@@ -1192,6 +1391,17 @@
+         }
+         FT_Vector_Transform(&fFace->glyph->advance, &fMatrix22);
+     }
++    if (err == 0 && canUseOutlineCache && fFace->glyph != nullptr &&
++        fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
++        auto& cached = fFaceRec->fLastOutline;
++        cached.ftSize = fFTSize;
++        cached.glyphID = glyphID;
++        cached.loadFlags = normalizedFlags;
++        cached.matrix22 = fMatrix22;
++        cached.manualFTTransform = fManualFTTransform;
++        cached.degenerateMatrix = fDegenerateMatrix;
++        cached.valid = true;
++    }
+     return err;
+ }
+ 
+@@ -1309,6 +1519,9 @@
+     // Traverse the glyph graph with a focus on measuring the required bounding box.
+     // The call to computeColrV1GlyphBoundingBox may modify the face.
+     // Reset the face to load the base glyph for metrics.
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+     if (!SkScalerContextFTUtils::computeColrV1GlyphBoundingBox(fFace, glyphID, bounds) ||
+         this->setupSize()) {
+         return false;
+@@ -1322,7 +1535,7 @@
+ 
+ SkScalerContext::GlyphMetrics SkScalerContext_FreeType::generateMetrics(const SkGlyph& glyph,
+                                                                         SkArenaAlloc* alloc) {
+-    SkAutoMutexExclusive  ac(f_t_mutex());
++    OptionalFTMutex ac(!fUseThreadLocalFT);
+ 
+     GlyphMetrics mx(glyph.maskFormat());
+ 
+@@ -1491,7 +1704,7 @@
+ }
+ 
+ void SkScalerContext_FreeType::generateImage(const SkGlyph& glyph, void* imageBuffer) {
+-    SkAutoMutexExclusive  ac(f_t_mutex());
++    OptionalFTMutex ac(!fUseThreadLocalFT);
+ 
+     if (fDegenerateMatrix || this->setupSize()) {
+         sk_bzero(imageBuffer, glyph.imageSize());
+@@ -1520,6 +1733,7 @@
+         canvas.translate(-glyph.left(), -glyph.top());
+ 
+         SkSpan<SkColor> palette(fFaceRec->fSkPalette.get(), fFaceRec->fFTPaletteEntryCount);
++        fFaceRec->fLastOutline.valid = false;
+         if (glyph.extraBits() == ScalerContextBits::COLRv0) {
+ #ifdef FT_COLOR_H
+             fUtils.drawCOLRv0Glyph(fFace, glyph, fLoadGlyphFlags, palette, &canvas);
+@@ -1555,6 +1769,11 @@
+     }
+ 
+     fUtils.generateGlyphImage(fFace, glyph, imageBuffer, *bitmapMatrix, fPreBlend);
++    if (fFaceRec != nullptr &&
++        (glyph.maskFormat() == SkMask::kLCD16_Format ||
++         fFace->glyph->format != FT_GLYPH_FORMAT_OUTLINE)) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+ }
+ 
+ sk_sp<SkDrawable> SkScalerContext_FreeType::generateDrawable(const SkGlyph& glyph) {
+@@ -1564,11 +1783,14 @@
+     // It should be possible to draw the drawable straight out of the FT_Face. However, this would
+     // mean locking each time any such drawable is drawn. To avoid locking, this implementation
+     // creates drawables backed as pictures so that they can be played back later without locking.
+-    SkAutoMutexExclusive  ac(f_t_mutex());
++    OptionalFTMutex ac(!fUseThreadLocalFT);
+ 
+     if (this->setupSize()) {
+         return nullptr;
+     }
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+ 
+ #if defined(FT_COLOR_H) || defined(TT_SUPPORT_COLRV1) || defined(FT_CONFIG_OPTION_SVG)
+     if (glyph.extraBits() == ScalerContextBits::COLRv0 ||
+@@ -1614,7 +1836,7 @@
+ 
+ std::optional<SkScalerContext::GeneratedPath>
+ SkScalerContext_FreeType::generatePath(const SkGlyph& glyph) {
+-    SkAutoMutexExclusive  ac(f_t_mutex());
++    OptionalFTMutex ac(!fUseThreadLocalFT);
+ 
+     SkGlyphID glyphID = glyph.getGlyphID();
+     // FT_IS_SCALABLE is documented to mean the face contains outline glyphs.
+@@ -1661,7 +1883,7 @@
+         return;
+     }
+ 
+-    SkAutoMutexExclusive ac(f_t_mutex());
++    OptionalFTMutex ac(!fUseThreadLocalFT);
+ 
+     if (this->setupSize()) {
+         sk_bzero(metrics, sizeof(*metrics));
+@@ -1828,6 +2050,10 @@
+         return false;
+     }
+ 
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
++
+     if (glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+         const FT_Pos strength = FT_MulFix(face->units_per_EM, face->size->metrics.y_scale)
+                                 / SK_OUTLINE_EMBOLDEN_DIVISOR;
+--- a/src/ports/SkTypeface_proxy.h	2026-12-09 23:50:52.651508395 +0000
++++ b/src/ports/SkTypeface_proxy.h	2026-12-10 19:12:43.540990834 +0000
+@@ -75,6 +75,11 @@
+                 const SkTypeface& typeface,
+                 SkFourByteTag scannerFactoryId);
+ 
++        static sk_sp<const UnicodeCoverage> ExtractFromFontData(
++                SkSpan<const uint8_t> fontData,
++                int collectionIndex,
++                SkFourByteTag scannerFactoryId);
++
+     private:
+         std::vector<Range> fRanges;
+     };
+--- a/src/ports/SkTypeface_proxy.cpp	2026-12-09 23:50:52.651508395 +0000
++++ b/src/ports/SkTypeface_proxy.cpp	2026-12-10 19:12:44.513000582 +0000
+@@ -235,38 +235,17 @@
+     return {};
+ }
+ 
+-}  // namespace
+-
+-bool SkTypeface_proxy::UnicodeCoverage::contains(SkUnichar character) const {
+-    if (character < 0 || fRanges.empty()) {
+-        return false;
+-    }
+-    const uint32_t cp = static_cast<uint32_t>(character);
+-    auto it = std::upper_bound(
+-            fRanges.begin(), fRanges.end(), cp,
+-            [](uint32_t target, const Range& r) { return target < r.first; });
+-    if (it == fRanges.begin()) {
+-        return false;
+-    }
+-    --it;
+-    return cp <= it->last;
+-}
+-
+-sk_sp<const SkTypeface_proxy::UnicodeCoverage>
+-SkTypeface_proxy::UnicodeCoverage::ExtractFromTypeface(
+-        const SkTypeface& typeface,
++sk_sp<const SkTypeface_proxy::UnicodeCoverage> extract_coverage_from_cmap(
++        SkSpan<const uint8_t> cmap,
+         SkFourByteTag scannerFactoryId) {
+-    const bool isFontations = (scannerFactoryId == kFontationsFactoryId);
+-    const bool isFreeType = (scannerFactoryId == kFreeTypeFactoryId);
+-    if (!isFontations && !isFreeType) {
++    const bool isFontations =
++            (scannerFactoryId == SkTypeface_proxy::UnicodeCoverage::kFontationsFactoryId);
++    const bool isFreeType =
++            (scannerFactoryId == SkTypeface_proxy::UnicodeCoverage::kFreeTypeFactoryId);
++    if ((!isFontations && !isFreeType) || cmap.size() < 4) {
+         return nullptr;
+     }
+ 
+-    sk_sp<SkData> cmapData = typeface.copyTableData(SkSetFourByteTag('c', 'm', 'a', 'p'));
+-    if (!cmapData || cmapData->size() < 4) {
+-        return nullptr;
+-    }
+-    SkSpan<const uint8_t> cmap(cmapData->bytes(), cmapData->size());
+     uint16_t numSubtables = 0;
+     if (!read_u16(cmap, 2, &numSubtables)) {
+         return nullptr;
+@@ -305,14 +284,14 @@
+         return nullptr;
+     }
+ 
+-    std::vector<Range> rawRanges;
++    std::vector<CoverageRange> rawRanges;
+     if (!extract_cmap_subtable(cmap, best.offset, best.format, rawRanges)) {
+         return nullptr;
+     }
+     if (best.rank.isSymbol && isFontations) {
+         const size_t symEnd = rawRanges.size();
+         for (size_t i = 0; i < symEnd; ++i) {
+-            const Range r = rawRanges[i];
++            const CoverageRange r = rawRanges[i];
+             if (r.last < 0xF000u || r.first > 0xF0FFu) {
+                 continue;
+             }
+@@ -321,16 +300,137 @@
+         }
+     }
+ 
+-    std::sort(rawRanges.begin(), rawRanges.end(), [](const Range& a, const Range& b) {
+-        return a.first < b.first || (a.first == b.first && a.last < b.last);
+-    });
+-    std::vector<Range> merged;
++    std::sort(rawRanges.begin(), rawRanges.end(),
++              [](const CoverageRange& a, const CoverageRange& b) {
++                  return a.first < b.first || (a.first == b.first && a.last < b.last);
++              });
++    std::vector<CoverageRange> merged;
+     merged.reserve(rawRanges.size());
+-    for (const Range& r : rawRanges) {
++    for (const CoverageRange& r : rawRanges) {
+         push_coalesced(merged, r.first, r.last);
+     }
+     merged.shrink_to_fit();
+-    return sk_make_sp<UnicodeCoverage>(std::move(merged));
++    return sk_make_sp<SkTypeface_proxy::UnicodeCoverage>(std::move(merged));
++}
++
++bool find_sfnt_cmap_table(SkSpan<const uint8_t> fontData,
++                          int collectionIndex,
++                          SkSpan<const uint8_t>* outCmap) {
++    if (collectionIndex < 0 || fontData.size() < 12) {
++        return false;
++    }
++    uint32_t tag = 0;
++    if (!read_u32(fontData, 0, &tag)) {
++        return false;
++    }
++
++    size_t tableDirOffset = 0;
++    if (tag == 0x74746366u) {  // 'ttcf'
++        uint32_t version = 0;
++        uint32_t numFonts = 0;
++        if (!read_u32(fontData, 4, &version) ||
++            (version != 0x00010000u && version != 0x00020000u) ||
++            !read_u32(fontData, 8, &numFonts) ||
++            static_cast<uint32_t>(collectionIndex) >= numFonts) {
++            return false;
++        }
++        const size_t entryOff = 12 + static_cast<size_t>(collectionIndex) * 4;
++        uint32_t fontOff = 0;
++        if (!read_u32(fontData, entryOff, &fontOff)) {
++            return false;
++        }
++        tableDirOffset = fontOff;
++        if (tableDirOffset > fontData.size() || fontData.size() - tableDirOffset < 12 ||
++            !read_u32(fontData, tableDirOffset, &tag)) {
++            return false;
++        }
++    } else if (collectionIndex != 0) {
++        return false;
++    }
++
++    if (tag != 0x00010000u && tag != 0x4F54544Fu /* 'OTTO' */ &&
++        tag != 0x74727565u /* 'true' */ && tag != 0x74797031u /* 'typ1' */) {
++        return false;
++    }
++
++    uint16_t numTables = 0;
++    if (!read_u16(fontData, tableDirOffset + 4, &numTables)) {
++        return false;
++    }
++    const size_t recordsStart = tableDirOffset + 12;
++    if (recordsStart > fontData.size() ||
++        static_cast<size_t>(numTables) > (fontData.size() - recordsStart) / 16) {
++        return false;
++    }
++
++    constexpr uint32_t kCmapTag = 0x636D6170u;  // 'cmap'
++    for (uint16_t i = 0; i < numTables; ++i) {
++        const size_t recOff = recordsStart + static_cast<size_t>(i) * 16;
++        uint32_t recTag = 0;
++        if (!read_u32(fontData, recOff, &recTag)) {
++            return false;
++        }
++        if (recTag == kCmapTag) {
++            uint32_t cmapOffset = 0;
++            uint32_t cmapLength = 0;
++            if (!read_u32(fontData, recOff + 8, &cmapOffset) ||
++                !read_u32(fontData, recOff + 12, &cmapLength) ||
++                cmapLength < 4 ||
++                cmapOffset > fontData.size() ||
++                cmapLength > fontData.size() - cmapOffset) {
++                return false;
++            }
++            *outCmap = fontData.subspan(cmapOffset, cmapLength);
++            return true;
++        }
++    }
++    return false;
++}
++
++}  // namespace
++
++bool SkTypeface_proxy::UnicodeCoverage::contains(SkUnichar character) const {
++    if (character < 0 || fRanges.empty()) {
++        return false;
++    }
++    const uint32_t cp = static_cast<uint32_t>(character);
++    auto it = std::upper_bound(
++            fRanges.begin(), fRanges.end(), cp,
++            [](uint32_t target, const Range& r) { return target < r.first; });
++    if (it == fRanges.begin()) {
++        return false;
++    }
++    --it;
++    return cp <= it->last;
++}
++
++sk_sp<const SkTypeface_proxy::UnicodeCoverage>
++SkTypeface_proxy::UnicodeCoverage::ExtractFromTypeface(
++        const SkTypeface& typeface,
++        SkFourByteTag scannerFactoryId) {
++    if (scannerFactoryId != kFontationsFactoryId && scannerFactoryId != kFreeTypeFactoryId) {
++        return nullptr;
++    }
++    sk_sp<SkData> cmapData = typeface.copyTableData(SkSetFourByteTag('c', 'm', 'a', 'p'));
++    if (!cmapData || cmapData->size() < 4) {
++        return nullptr;
++    }
++    return extract_coverage_from_cmap({cmapData->bytes(), cmapData->size()}, scannerFactoryId);
++}
++
++sk_sp<const SkTypeface_proxy::UnicodeCoverage>
++SkTypeface_proxy::UnicodeCoverage::ExtractFromFontData(
++        SkSpan<const uint8_t> fontData,
++        int collectionIndex,
++        SkFourByteTag scannerFactoryId) {
++    if (scannerFactoryId != kFontationsFactoryId && scannerFactoryId != kFreeTypeFactoryId) {
++        return nullptr;
++    }
++    SkSpan<const uint8_t> cmap;
++    if (!find_sfnt_cmap_table(fontData, collectionIndex, &cmap)) {
++        return nullptr;
++    }
++    return extract_coverage_from_cmap(cmap, scannerFactoryId);
+ }
+ 
+ sk_sp<SkData> SkTypeface_proxy::SharedLazyStream::findData() {
+@@ -461,8 +561,39 @@
+         }
+         return this->getRealTypeface()->unicharToGlyph(character) != 0;
+     }
++    // Fast direct SFNT/TTC 'cmap' probe on raw font bytes: avoids opening a
++    // FreeType face (and taking FreeType's global mutex) on every missed
++    // fallback font during multi-script or emoji fallback sweeps.
++    TransientStreamCache localStreamCache;
++    TransientStreamCache* effectiveCache = streamCache ? streamCache : &localStreamCache;
++    sk_sp<SkData> rawData = fLazy->stream->findData();
++    if (!rawData && streamCache) {
++        rawData = streamCache->find(fLazy->stream.get());
++    }
++    if (!rawData && !fLazy->stream->path().isEmpty()) {
++        rawData = SkData::MakeFromFileName(fLazy->stream->path().c_str());
++    }
++    if (rawData) {
++        if (sk_sp<const UnicodeCoverage> extracted = UnicodeCoverage::ExtractFromFontData(
++                    {rawData->bytes(), rawData->size()},
++                    fLazy->collectionIndex,
++                    fLazy->scanner->getFactoryId())) {
++            fLazy->stream->cacheCoverage(fLazy->collectionIndex, extracted);
++            fCoverageOnce([&] {
++                fCoverage = extracted;
++                fCoveragePtr.store(fCoverage.get(), std::memory_order_release);
++            });
++            if (!extracted->contains(character)) {
++                if (streamCache) {
++                    streamCache->insert(fLazy->stream.get(), std::move(rawData));
++                }
++                return false;
++            }
++        }
++        effectiveCache->insert(fLazy->stream.get(), std::move(rawData));
++    }
+     sk_sp<SkData> data;
+-    sk_sp<SkTypeface> typeface = this->realize(/*pinOnSuccess=*/false, streamCache, &data);
++    sk_sp<SkTypeface> typeface = this->realize(/*pinOnSuccess=*/false, effectiveCache, &data);
+     if (!typeface) {
+         // Latch MakeEmpty() intentionally (matching getRealTypeface()) so failed files are
+         // not repeatedly reopened on subsequent fallback probes.
