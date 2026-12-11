@@ -1747,7 +1747,8 @@ void Shell::OnAnimatorFrameBuilt(fml::TimePoint build_start,
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
 
-  if (prewarmed_surface_->requested.load(std::memory_order_acquire)) {
+  if (prewarmed_surface_->requested.load(std::memory_order_acquire) &&
+      prewarmed_surface_->ui_applied_generation > 0) {
     prewarmed_surface_->committed_generation.store(
         prewarmed_surface_->ui_applied_generation, std::memory_order_release);
   }
@@ -1759,6 +1760,19 @@ void Shell::OnAnimatorFrameBuilt(fml::TimePoint build_start,
   if (settings_.frame_built_callback) {
     settings_.frame_built_callback(build_start, build_end);
   }
+}
+
+// |Animator::Delegate|
+bool Shell::ShouldCommitOutOfBandFrame() const {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
+
+  if (prewarmed_surface_->requested.load(std::memory_order_acquire) &&
+      prewarmed_surface_->ui_applied_generation > 0) {
+    return true;
+  }
+  return surface_frame_state_.load(std::memory_order_acquire) ==
+         SurfaceFrameState::kAwaitingFrame;
 }
 
 // |Animator::Delegate|

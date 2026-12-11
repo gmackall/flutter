@@ -779,6 +779,9 @@ class Shell final : public PlatformView::Delegate,
                             fml::TimePoint build_end) override;
 
   // |Animator::Delegate|
+  bool ShouldCommitOutOfBandFrame() const override;
+
+  // |Animator::Delegate|
   void OnAnimatorDraw(std::shared_ptr<FramePipeline> pipeline) override;
 
   // |Animator::Delegate|
