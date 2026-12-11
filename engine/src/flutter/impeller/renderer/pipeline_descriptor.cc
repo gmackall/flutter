@@ -46,6 +46,7 @@ std::size_t PipelineDescriptor::GetHash() const {
   fml::HashCombineSeed(seed, cull_mode_);
   fml::HashCombineSeed(seed, primitive_type_);
   fml::HashCombineSeed(seed, polygon_mode_);
+  fml::HashCombineSeed(seed, uses_input_attachments_);
   return seed;
 }
 
@@ -66,7 +67,8 @@ bool PipelineDescriptor::IsEqual(const PipelineDescriptor& other) const {
          cull_mode_ == other.cull_mode_ &&
          primitive_type_ == other.primitive_type_ &&
          polygon_mode_ == other.polygon_mode_ &&
-         specialization_constants_ == other.specialization_constants_;
+         specialization_constants_ == other.specialization_constants_ &&
+         uses_input_attachments_ == other.uses_input_attachments_;
 }
 
 PipelineDescriptor& PipelineDescriptor::SetLabel(std::string_view label) {
@@ -290,6 +292,14 @@ void PipelineDescriptor::SetSpecializationConstants(
 const std::vector<Scalar>& PipelineDescriptor::GetSpecializationConstants()
     const {
   return specialization_constants_;
+}
+
+void PipelineDescriptor::SetUsesInputAttachments(bool uses_input_attachments) {
+  uses_input_attachments_ = uses_input_attachments;
+}
+
+bool PipelineDescriptor::UsesInputAttachments() const {
+  return uses_input_attachments_;
 }
 
 }  // namespace impeller

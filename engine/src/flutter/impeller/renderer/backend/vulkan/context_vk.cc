@@ -761,6 +761,7 @@ void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
       rt_allocator.CreateOffscreenMSAA(*this, {1, 1}, 1);
 
   RenderPassBuilderVK builder;
+  builder.SetEnableInputAttachments(false);
 
   render_target.IterateAllColorAttachments(
       [&builder](size_t index, const ColorAttachment& attachment) -> bool {

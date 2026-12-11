@@ -330,7 +330,9 @@ void DlDispatcherBase::saveLayer(const DlRect& bounds,
       // Unbounded content can still have user specified bounds that require a
       // saveLayer to be created to perform the clip.
       options.can_distribute_opacity() && !options.content_is_unbounded(),
-      backdrop_id  //
+      backdrop_id,  //
+      /*requires_input_attachments=*/
+      max_content_mode > Entity::kLastPipelineBlendMode  //
   );
 }
 
@@ -936,6 +938,14 @@ static bool RequiresReadbackForBlends(
          max_root_blend_mode > Entity::kLastPipelineBlendMode;
 }
 
+static RenderTarget& ConfigureRootRenderTarget(
+    RenderTarget& render_target,
+    flutter::DlBlendMode max_root_blend_mode) {
+  render_target.SetEnableInputAttachments(
+      max_root_blend_mode > Entity::kLastPipelineBlendMode);
+  return render_target;
+}
+
 CanvasDlDispatcher::CanvasDlDispatcher(ContentContext& renderer,
                                        RenderTarget& render_target,
                                        bool is_onscreen,
@@ -944,7 +954,7 @@ CanvasDlDispatcher::CanvasDlDispatcher(ContentContext& renderer,
                                        IRect32 cull_rect)
     : DlDispatcherBase(),
       canvas_(renderer,
-              render_target,
+              ConfigureRootRenderTarget(render_target, max_root_blend_mode),
               is_onscreen,
               has_root_backdrop_filter ||
                   RequiresReadbackForBlends(renderer, max_root_blend_mode),

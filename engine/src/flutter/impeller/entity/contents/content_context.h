@@ -84,6 +84,7 @@ struct ContentContextOptions {
   bool has_depth_stencil_attachments = true;
   bool depth_write_enabled = false;
   bool is_for_rrect_blur_clear = false;
+  bool uses_input_attachments = false;
 
   constexpr uint64_t ToKey() const {
     static_assert(sizeof(sample_count) == 1);
@@ -95,7 +96,7 @@ struct ContentContextOptions {
     static_assert(sizeof(color_attachment_pixel_format) == 1);
 
     return (is_for_rrect_blur_clear ? 1llu : 0llu) << 0 |
-           (0) << 1 |  // // Unused, previously wireframe.
+           (uses_input_attachments ? 1llu : 0llu) << 1 |
            (has_depth_stencil_attachments ? 1llu : 0llu) << 2 |
            (depth_write_enabled ? 1llu : 0llu) << 3 |
            // enums
@@ -249,7 +250,8 @@ class ContentContext {
       const SubpassCallback& subpass_callback,
       bool msaa_enabled = true,
       bool depth_stencil_enabled = false,
-      int32_t mip_count = 1) const;
+      int32_t mip_count = 1,
+      bool enable_input_attachments = false) const;
 
   /// Makes a subpass that will render to `subpass_target`.
   absl::StatusOr<RenderTarget> MakeSubpass(

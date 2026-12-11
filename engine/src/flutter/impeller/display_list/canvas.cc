@@ -190,7 +190,8 @@ static const constexpr RenderTarget::AttachmentConfig kDefaultStencilConfig =
 static std::unique_ptr<EntityPassTarget> CreateRenderTarget(
     ContentContext& renderer,
     ISize size,
-    const Color& clear_color) {
+    const Color& clear_color,
+    bool enable_input_attachments = false) {
   const std::shared_ptr<Context>& context = renderer.GetContext();
 
   /// All of the load/store actions are managed by `InlinePassContext` when
@@ -229,6 +230,7 @@ static std::unique_ptr<EntityPassTarget> CreateRenderTarget(
     );
   }
 
+  target.SetEnableInputAttachments(enable_input_attachments);
   return std::make_unique<EntityPassTarget>(
       target,                                                           //
       renderer.GetDeviceCapabilities().SupportsReadFromResolve(),       //
@@ -1749,10 +1751,11 @@ void Canvas::SetupRenderPass() {
   // a second save layer with the same dimensions as the onscreen. When
   // rendering is completed, we must blit this saveLayer to the onscreen.
   if (requires_readback_) {
-    auto entity_pass_target =
-        CreateRenderTarget(renderer_,                  //
-                           color0.texture->GetSize(),  //
-                           /*clear_color=*/Color::BlackTransparent());
+    auto entity_pass_target = CreateRenderTarget(
+        renderer_,                                      //
+        color0.texture->GetSize(),                      //
+        /*clear_color=*/Color::BlackTransparent(),      //
+        render_target_.GetEnableInputAttachments());
     render_passes_.push_back(
         LazyRenderingConfig(renderer_, std::move(entity_pass_target)));
   } else {
@@ -1829,7 +1832,8 @@ void Canvas::SaveLayer(const Paint& paint,
                        ContentBoundsPromise bounds_promise,
                        uint32_t total_content_depth,
                        bool can_distribute_opacity,
-                       std::optional<int64_t> backdrop_id) {
+                       std::optional<int64_t> backdrop_id,
+                       bool requires_input_attachments) {
   TRACE_EVENT0("flutter", "Canvas::saveLayer");
   if (IsSkipping()) {
     return SkipUntilMatchingRestore(total_content_depth);
@@ -2022,12 +2026,13 @@ void Canvas::SaveLayer(const Paint& paint,
   paint_copy.color.alpha *= transform_stack_.back().distributed_opacity;
   transform_stack_.back().distributed_opacity = 1.0;
 
-  render_passes_.push_back(
-      LazyRenderingConfig(renderer_,                                    //
-                          CreateRenderTarget(renderer_,                 //
-                                             subpass_size,              //
-                                             Color::BlackTransparent()  //
-                                             )));
+  render_passes_.push_back(LazyRenderingConfig(
+      renderer_,                                           //
+      CreateRenderTarget(renderer_,                        //
+                         subpass_size,                     //
+                         Color::BlackTransparent(),        //
+                         requires_input_attachments        //
+                         )));
   save_layer_state_.push_back(
       SaveLayerState{paint_copy, adjusted_subpass_coverage});
 
@@ -2141,7 +2146,12 @@ bool Canvas::Restore() {
         Matrix::MakeTranslation(Vector3(subpass_texture_position)));
 
     if (element_entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
-      if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
+      if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch() &&
+          render_passes_.back()
+              .GetInlinePassContext()
+              ->GetPassTarget()
+              .GetRenderTarget()
+              .GetEnableInputAttachments()) {
         ApplyFramebufferBlend(element_entity);
       } else {
         // End the active pass and flush the buffer before rendering "advanced"
@@ -2492,7 +2502,12 @@ void Canvas::AddRenderEntityToCurrentPass(Entity& entity, bool reuse_depth) {
   entity.SetClipDepth(current_depth_);
 
   if (entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
-    if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
+    if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch() &&
+        render_passes_.back()
+            .GetInlinePassContext()
+            ->GetPassTarget()
+            .GetRenderTarget()
+            .GetEnableInputAttachments()) {
       ApplyFramebufferBlend(entity);
     } else {
       // End the active pass and flush the buffer before rendering "advanced"
@@ -2706,7 +2721,9 @@ bool Canvas::BlitToOnscreen(bool is_onscreen) {
       return false;
     }
   } else {
-    auto render_pass = command_buffer->CreateRenderPass(render_target_);
+    RenderTarget blit_target = render_target_;
+    blit_target.SetEnableInputAttachments(false);
+    auto render_pass = command_buffer->CreateRenderPass(blit_target);
     render_pass->SetLabel("EntityPass Root Render Pass");
 
     {

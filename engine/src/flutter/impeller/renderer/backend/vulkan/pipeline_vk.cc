@@ -128,8 +128,10 @@ static void ReportPipelineCreationFeedback(
 ///
 static vk::UniqueRenderPass CreateCompatRenderPassForPipeline(
     const vk::Device& device,
-    const PipelineDescriptor& desc) {
+    const PipelineDescriptor& desc,
+    bool enable_input_attachments) {
   RenderPassBuilderVK builder;
+  builder.SetEnableInputAttachments(enable_input_attachments);
 
   for (const auto& [bind_point, color] : desc.GetColorAttachmentDescriptors()) {
     builder.SetColorAttachment(bind_point,             //
@@ -501,8 +503,12 @@ std::unique_ptr<PipelineVK> PipelineVK::Create(
     return nullptr;
   }
 
-  vk::UniqueRenderPass render_pass =
-      CreateCompatRenderPassForPipeline(device_holder->GetDevice(), desc);
+  const auto* caps = pso_cache->GetCapabilities();
+  const bool enable_input_attachments =
+      (!caps || caps->SupportsFramebufferFetch()) &&
+      desc.UsesInputAttachments();
+  vk::UniqueRenderPass render_pass = CreateCompatRenderPassForPipeline(
+      device_holder->GetDevice(), desc, enable_input_attachments);
   if (!render_pass) {
     VALIDATION_LOG << "Could not create render pass for pipeline.";
     return nullptr;

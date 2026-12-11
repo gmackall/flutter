@@ -893,7 +893,9 @@ std::optional<Entity> BlendFilterContents::CreateFramebufferAdvancedBlend(
                            cmd_buffer,                        //
                            subpass_callback,                  //
                            /*msaa_enabled=*/true,             //
-                           /*depth_stencil_enabled=*/true     //
+                           /*depth_stencil_enabled=*/true,    //
+                           /*mip_count=*/1,                   //
+                           /*enable_input_attachments=*/true  //
       );
 
   if (!render_target.ok()) {

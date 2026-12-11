@@ -164,7 +164,8 @@ class Canvas {
       ContentBoundsPromise bounds_promise = ContentBoundsPromise::kUnknown,
       uint32_t total_content_depth = kMaxDepth,
       bool can_distribute_opacity = false,
-      std::optional<int64_t> backdrop_id = std::nullopt);
+      std::optional<int64_t> backdrop_id = std::nullopt,
+      bool requires_input_attachments = true);
 
   bool Restore();
 
