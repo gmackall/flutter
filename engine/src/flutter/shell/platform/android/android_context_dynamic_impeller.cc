@@ -5,11 +5,25 @@
 #include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 
 #include <android/api-level.h>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
 
+#include "flutter/fml/cpu_affinity.h"
+#include "flutter/fml/file.h"
+#include "flutter/fml/mapping.h"
+#include "flutter/fml/paths.h"
+#include "flutter/fml/thread.h"
+#include "flutter/fml/trace_event.h"
 #include "flutter/impeller/base/validation.h"
+#include "flutter/shell/platform/android/android_shell_holder.h"
 #include "shell/platform/android/android_rendering_selector.h"
 
 namespace fs = std::filesystem;
@@ -155,7 +169,332 @@ GetActualRenderingAPIForImpeller(
   }
   return vulkan_backend;
 }
+
+bool ContextSettingsEqual(const AndroidContext::ContextSettings& a,
+                          const AndroidContext::ContextSettings& b) {
+  return a.enable_validation == b.enable_validation &&
+         a.enable_gpu_tracing == b.enable_gpu_tracing &&
+         a.enable_surface_control == b.enable_surface_control &&
+         a.impeller_flags.use_sdfs == b.impeller_flags.use_sdfs;
+}
+
+// Reuses the same OS-build-keyed cache file format as Impeller GLES fast-start
+// so Vulkan-vs-GLES autoselect probes are skipped on known GLES devices across
+// launches and automatically invalidated on any OS/vendor OTA update.
+static constexpr const char* kBackendCacheFileName =
+    "flutter.impeller.backend.cache";
+
+struct CachedBackendChoice {
+  bool use_vulkan = false;
+  std::optional<impeller::RuntimeStageBackend> runtime_stage_backend;
+};
+
+static std::string BuildBackendCacheKey(
+    int api_level,
+    const AndroidContext::ContextSettings& settings) {
+  char build_fp[PROP_VALUE_MAX] = {};
+  char vendor_fp[PROP_VALUE_MAX] = {};
+  __system_property_get("ro.build.fingerprint", build_fp);
+  __system_property_get("ro.vendor.build.fingerprint", vendor_fp);
+  return std::string("v1|") + build_fp + "|" + vendor_fp + "|" +
+         std::to_string(api_level) + "|" +
+         (settings.impeller_flags.use_sdfs ? "1" : "0") + "|" +
+         (settings.enable_surface_control ? "1" : "0") + "|";
+}
+
+static std::optional<CachedBackendChoice> ReadCachedBackendChoice(
+    const std::string& cache_key) {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (!cache_dir.is_valid()) {
+    return std::nullopt;
+  }
+  auto mapping =
+      fml::FileMapping::CreateReadOnly(cache_dir, kBackendCacheFileName);
+  if (!mapping || !mapping->IsValid()) {
+    return std::nullopt;
+  }
+  std::string_view content(reinterpret_cast<const char*>(mapping->GetMapping()),
+                           mapping->GetSize());
+  if (content == (cache_key + "VK")) {
+    return CachedBackendChoice{true, impeller::RuntimeStageBackend::kVulkan};
+  }
+  if (content == (cache_key + "GLES3")) {
+    return CachedBackendChoice{false,
+                               impeller::RuntimeStageBackend::kOpenGLES3};
+  }
+  if (content == (cache_key + "GLES2")) {
+    return CachedBackendChoice{false, impeller::RuntimeStageBackend::kOpenGLES};
+  }
+  if (content == (cache_key + "GLES")) {
+    return CachedBackendChoice{false, std::nullopt};
+  }
+  return std::nullopt;
+}
+
+static void WriteBackendCacheChoice(
+    const std::string& cache_key,
+    impeller::RuntimeStageBackend backend) {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (!cache_dir.is_valid()) {
+    return;
+  }
+  const char* suffix = nullptr;
+  switch (backend) {
+    case impeller::RuntimeStageBackend::kVulkan:
+      suffix = "VK";
+      break;
+    case impeller::RuntimeStageBackend::kOpenGLES3:
+      suffix = "GLES3";
+      break;
+    case impeller::RuntimeStageBackend::kOpenGLES:
+      suffix = "GLES2";
+      break;
+    default:
+      return;
+  }
+  std::string payload = cache_key + suffix;
+  fml::DataMapping mapping(payload);
+  fml::WriteAtomically(cache_dir, kBackendCacheFileName, mapping);
+}
+
+// Bridges prewarmed AndroidContextGLImpeller's IO task runner to Shell's real
+// shutdown-safe IO task runner upon adoption, and cancels cleanly if the
+// prewarmed context is discarded without ever attaching to a Shell.
+class SwappableBasicTaskRunner final : public fml::BasicTaskRunner {
+ public:
+  explicit SwappableBasicTaskRunner(fml::RefPtr<fml::TaskRunner> initial_runner)
+      : initial_runner_(std::move(initial_runner)) {}
+
+  void PostTask(const fml::closure& task) override {
+    std::shared_ptr<fml::BasicTaskRunner> delegate;
+    fml::RefPtr<fml::TaskRunner> initial;
+    {
+      std::scoped_lock lock(mutex_);
+      if (cancelled_) {
+        return;
+      }
+      delegate = delegate_;
+      if (!delegate) {
+        initial = initial_runner_;
+      }
+    }
+    if (delegate) {
+      delegate->PostTask(task);
+    } else if (initial) {
+      initial->PostTask(task);
+    }
+  }
+
+  void SetDelegate(std::shared_ptr<fml::BasicTaskRunner> delegate) {
+    std::scoped_lock lock(mutex_);
+    delegate_ = std::move(delegate);
+    initial_runner_ = nullptr;
+  }
+
+  void Cancel() {
+    std::scoped_lock lock(mutex_);
+    cancelled_ = true;
+    delegate_.reset();
+    initial_runner_ = nullptr;
+  }
+
+ private:
+  std::mutex mutex_;
+  bool cancelled_ = false;
+  fml::RefPtr<fml::TaskRunner> initial_runner_;
+  std::shared_ptr<fml::BasicTaskRunner> delegate_;
+};
+
+struct PrewarmState {
+  std::mutex mutex;
+  bool started = false;
+  bool consumed_or_discarded = false;
+  int api_level = 0;
+  AndroidContext::ContextSettings settings;
+  fml::ManualResetWaitableEvent ready;
+  fml::ManualResetWaitableEvent done_with_slot;
+  std::shared_ptr<AndroidContextVKImpeller> vk_context;
+  std::shared_ptr<AndroidContextGLImpeller> gl_context;
+  std::unique_ptr<impeller::egl::Display> egl_display;
+  std::shared_ptr<SwappableBasicTaskRunner> swappable_io_runner;
+  // Persists across consumption so early RuntimeStageBackend queries succeed
+  // without blocking even for secondary shells with identical settings.
+  bool has_early_backend = false;
+  impeller::RuntimeStageBackend early_backend =
+      impeller::RuntimeStageBackend::kVulkan;
+  AndroidContext::ContextSettings early_backend_settings;
+};
+
+PrewarmState& GetPrewarmState() {
+  static PrewarmState* state = new PrewarmState();
+  return *state;
+}
+
+void PublishEarlyBackend(const AndroidContext::ContextSettings& settings,
+                         impeller::RuntimeStageBackend backend) {
+  PrewarmState& state = GetPrewarmState();
+  std::scoped_lock lock(state.mutex);
+  state.has_early_backend = true;
+  state.early_backend = backend;
+  state.early_backend_settings = settings;
+}
+
 }  // namespace
+
+std::optional<impeller::RuntimeStageBackend>
+AndroidContextDynamicImpeller::TryGetEarlyRuntimeStageBackend(
+    const AndroidContext::ContextSettings& settings) {
+  PrewarmState& state = GetPrewarmState();
+  {
+    std::scoped_lock lock(state.mutex);
+    if (state.has_early_backend &&
+        ContextSettingsEqual(state.early_backend_settings, settings)) {
+      return state.early_backend;
+    }
+  }
+  const int api_level = android_get_device_api_level();
+  const std::string cache_key = BuildBackendCacheKey(api_level, settings);
+  if (auto cached = ReadCachedBackendChoice(cache_key);
+      cached.has_value() && cached->runtime_stage_backend.has_value()) {
+    PublishEarlyBackend(settings, *cached->runtime_stage_backend);
+    return *cached->runtime_stage_backend;
+  }
+  return std::nullopt;
+}
+
+void AndroidContextDynamicImpeller::PrewarmImpellerContext(
+    int api_level,
+    const AndroidContext::ContextSettings& settings,
+    fml::RefPtr<fml::TaskRunner> prewarm_io_task_runner) {
+  PrewarmState& state = GetPrewarmState();
+  {
+    std::scoped_lock lock(state.mutex);
+    if (state.started || state.consumed_or_discarded) {
+      return;
+    }
+    state.started = true;
+    state.api_level = api_level;
+    state.settings = settings;
+  }
+
+  std::thread([api_level, settings,
+               prewarm_io_task_runner = std::move(prewarm_io_task_runner)]() {
+    fml::Thread::SetCurrentThreadName(fml::Thread::ThreadConfig(
+        "impeller-prewarm", fml::Thread::ThreadPriority::kRaster));
+    fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+    if (::setpriority(PRIO_PROCESS, 0, -5) != 0) {
+      ::setpriority(PRIO_PROCESS, 0, -2);
+    }
+
+    TRACE_EVENT0("flutter", "PrewarmImpellerContext");
+    const std::string cache_key = BuildBackendCacheKey(api_level, settings);
+    const auto cached = ReadCachedBackendChoice(cache_key);
+    if (cached.has_value() && cached->runtime_stage_backend.has_value()) {
+      PublishEarlyBackend(settings, *cached->runtime_stage_backend);
+    }
+
+    std::shared_ptr<AndroidContextVKImpeller> vk_ctx;
+    if (!cached.has_value() || cached->use_vulkan) {
+      vk_ctx = GetActualRenderingAPIForImpeller(api_level, settings);
+      if (vk_ctx) {
+        PublishEarlyBackend(settings, impeller::RuntimeStageBackend::kVulkan);
+        if (!cached.has_value() || !cached->use_vulkan) {
+          WriteBackendCacheChoice(cache_key,
+                                  impeller::RuntimeStageBackend::kVulkan);
+        }
+      }
+    }
+
+    std::shared_ptr<AndroidContextGLImpeller> gl_ctx;
+    std::unique_ptr<impeller::egl::Display> egl_disp;
+    std::shared_ptr<SwappableBasicTaskRunner> swappable_io_runner;
+    if (!vk_ctx) {
+      TRACE_EVENT0("flutter", "PrewarmGLImpellerContext");
+      auto display = std::make_unique<impeller::egl::Display>();
+      if (display && display->IsValid() && prewarm_io_task_runner) {
+        swappable_io_runner =
+            std::make_shared<SwappableBasicTaskRunner>(prewarm_io_task_runner);
+        auto candidate_gl = std::make_shared<AndroidContextGLImpeller>(
+            std::move(display), settings.enable_gpu_tracing,
+            settings.impeller_flags, swappable_io_runner);
+        if (candidate_gl && candidate_gl->IsValid() &&
+            candidate_gl->GetImpellerContext()) {
+          const auto actual_backend =
+              candidate_gl->GetImpellerContext()->GetRuntimeStageBackend();
+          PublishEarlyBackend(settings, actual_backend);
+          if (!cached.has_value() || cached->use_vulkan ||
+              cached->runtime_stage_backend != actual_backend) {
+            WriteBackendCacheChoice(cache_key, actual_backend);
+          }
+          gl_ctx = std::move(candidate_gl);
+        } else {
+          swappable_io_runner->Cancel();
+          swappable_io_runner.reset();
+        }
+      } else {
+        egl_disp = std::move(display);
+      }
+    }
+
+    PrewarmState& s = GetPrewarmState();
+    {
+      std::scoped_lock lock(s.mutex);
+      if (!s.consumed_or_discarded) {
+        s.vk_context = std::move(vk_ctx);
+        s.gl_context = std::move(gl_ctx);
+        s.egl_display = std::move(egl_disp);
+        s.swappable_io_runner = std::move(swappable_io_runner);
+      } else if (swappable_io_runner) {
+        swappable_io_runner->Cancel();
+      }
+    }
+    s.ready.Signal();
+
+    // Auto-reclaim prewarmed GPU resources & ThreadHost if the process was
+    // started in the background (e.g. BroadcastReceiver/WorkManager) and never
+    // creates a FlutterEngine within 5 seconds.
+    if (s.done_with_slot.WaitWithTimeout(fml::TimeDelta::FromSeconds(5))) {
+      std::shared_ptr<AndroidContextVKImpeller> reclaim_vk;
+      std::shared_ptr<AndroidContextGLImpeller> reclaim_gl;
+      std::unique_ptr<impeller::egl::Display> reclaim_egl;
+      std::shared_ptr<SwappableBasicTaskRunner> reclaim_runner;
+      {
+        std::scoped_lock lock(s.mutex);
+        if (!s.consumed_or_discarded) {
+          s.consumed_or_discarded = true;
+          reclaim_vk = std::move(s.vk_context);
+          reclaim_gl = std::move(s.gl_context);
+          reclaim_egl = std::move(s.egl_display);
+          reclaim_runner = std::move(s.swappable_io_runner);
+        }
+      }
+      if (reclaim_runner) {
+        reclaim_runner->Cancel();
+      }
+      reclaim_vk.reset();
+      reclaim_gl.reset();
+      reclaim_egl.reset();
+      AndroidShellHolder::DiscardPrewarmedThreadHost();
+    }
+  }).detach();
+}
+
+void AndroidContextDynamicImpeller::DiscardPrewarmedImpellerContext() {
+  PrewarmState& state = GetPrewarmState();
+  std::shared_ptr<SwappableBasicTaskRunner> runner;
+  {
+    std::scoped_lock lock(state.mutex);
+    state.consumed_or_discarded = true;
+    state.vk_context.reset();
+    state.gl_context.reset();
+    state.egl_display.reset();
+    runner = std::move(state.swappable_io_runner);
+  }
+  if (runner) {
+    runner->Cancel();
+  }
+  state.done_with_slot.Signal();
+}
 
 AndroidContextDynamicImpeller::AndroidContextDynamicImpeller(
     const AndroidContext::ContextSettings& settings,
@@ -211,13 +550,69 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
 #ifdef FML_DCHECK_IS_ON
   setup_thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
 #endif
-  vk_context_ = GetActualRenderingAPIForImpeller(android_get_device_api_level(),
-                                                 settings_);
-  if (!vk_context_) {
+  std::unique_ptr<impeller::egl::Display> prewarmed_egl_display;
+  {
+    PrewarmState& state = GetPrewarmState();
+    bool should_wait = false;
+    {
+      std::scoped_lock lock(state.mutex);
+      if (state.started && !state.consumed_or_discarded &&
+          ContextSettingsEqual(state.settings, settings_)) {
+        should_wait = true;
+      }
+    }
+    if (should_wait) {
+      TRACE_EVENT0("flutter", "WaitForPrewarmedImpellerContext");
+      state.ready.Wait();
+      std::shared_ptr<SwappableBasicTaskRunner> swappable_runner;
+      {
+        std::scoped_lock lock(state.mutex);
+        if (!state.consumed_or_discarded &&
+            ContextSettingsEqual(state.settings, settings_)) {
+          state.consumed_or_discarded = true;
+          vk_context_ = std::move(state.vk_context);
+          gl_context_ = std::move(state.gl_context);
+          prewarmed_egl_display = std::move(state.egl_display);
+          swappable_runner = std::move(state.swappable_io_runner);
+          state.done_with_slot.Signal();
+        }
+      }
+      if (swappable_runner) {
+        swappable_runner->SetDelegate(io_task_runner_);
+      }
+    }
+  }
+
+  if (!vk_context_ && !gl_context_ && !prewarmed_egl_display) {
+    const int api_level = android_get_device_api_level();
+    const std::string cache_key = BuildBackendCacheKey(api_level, settings_);
+    const auto cached = ReadCachedBackendChoice(cache_key);
+    if (!cached.has_value() || cached->use_vulkan) {
+      vk_context_ = GetActualRenderingAPIForImpeller(api_level, settings_);
+      if (vk_context_) {
+        PublishEarlyBackend(settings_, impeller::RuntimeStageBackend::kVulkan);
+        if (!cached.has_value() || !cached->use_vulkan) {
+          WriteBackendCacheChoice(cache_key,
+                                  impeller::RuntimeStageBackend::kVulkan);
+        }
+      }
+    }
+  }
+  if (!vk_context_ && !gl_context_) {
     gl_context_ = std::make_shared<AndroidContextGLImpeller>(
-        std::make_unique<impeller::egl::Display>(),
+        prewarmed_egl_display ? std::move(prewarmed_egl_display)
+                              : std::make_unique<impeller::egl::Display>(),
         settings_.enable_gpu_tracing, settings_.impeller_flags,
         io_task_runner_);
+    if (gl_context_ && gl_context_->IsValid() &&
+        gl_context_->GetImpellerContext()) {
+      const int api_level = android_get_device_api_level();
+      const auto actual_backend =
+          gl_context_->GetImpellerContext()->GetRuntimeStageBackend();
+      PublishEarlyBackend(settings_, actual_backend);
+      WriteBackendCacheChoice(BuildBackendCacheKey(api_level, settings_),
+                              actual_backend);
+    }
   }
   // The id is only meaningful while setup is in flight. Cleared before the
   // signal so a waiter can never observe a completed setup alongside a stale

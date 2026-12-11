@@ -48,8 +48,10 @@ import androidx.lifecycle.LifecycleRegistry;
 import io.flutter.Log;
 import io.flutter.embedding.android.FlutterActivityLaunchConfigs.BackgroundMode;
 import io.flutter.embedding.engine.FlutterEngine;
+import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.FlutterShellArgs;
 import io.flutter.embedding.engine.flags.FlutterEngineFlagsProviderImpl;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.plugins.activity.ActivityControlSurface;
 import io.flutter.embedding.engine.plugins.util.GeneratedPluginRegister;
 import io.flutter.plugin.platform.PlatformPlugin;
@@ -598,9 +600,17 @@ public class FlutterActivity extends Activity
   @VisibleForTesting protected FlutterActivityAndFragmentDelegate delegate;
 
   @NonNull private LifecycleRegistry lifecycle;
+  private boolean hasCachedMetaData;
+  @Nullable private Bundle cachedMetaData;
 
   public FlutterActivity() {
     lifecycle = new LifecycleRegistry(this);
+    // Flutter's native library is needed by the time this activity is created, which is not long
+    // after it is constructed. Skip spawning a second preload thread when Application-birth
+    // pre-warming has already initiated libflutter.so loading.
+    if (!FlutterStartupPrewarmer.isStarted()) {
+      FlutterJNI.preloadLibrary();
+    }
   }
 
   /**
@@ -1347,9 +1357,13 @@ public class FlutterActivity extends Activity
    */
   @Nullable
   protected Bundle getMetaData() throws PackageManager.NameNotFoundException {
-    ActivityInfo activityInfo =
-        getPackageManager().getActivityInfo(getComponentName(), PackageManager.GET_META_DATA);
-    return activityInfo != null ? activityInfo.metaData : null;
+    if (!hasCachedMetaData) {
+      ActivityInfo activityInfo =
+          getPackageManager().getActivityInfo(getComponentName(), PackageManager.GET_META_DATA);
+      cachedMetaData = activityInfo != null ? activityInfo.metaData : null;
+      hasCachedMetaData = true;
+    }
+    return cachedMetaData;
   }
 
   @Nullable

@@ -4,11 +4,16 @@
 
 package io.flutter.util;
 
+import static io.flutter.Build.API_LEVELS;
+
 import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.graphics.Rect;
+import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.window.layout.WindowMetrics;
@@ -28,13 +33,24 @@ public final class ViewUtils {
       @Nullable Context context, @NonNull DisplayUpdater updater) {
     Activity activity = getActivity(context);
     if (activity != null) {
-      WindowMetrics metrics =
-          WindowMetricsCalculator.getOrCreate().computeMaximumWindowMetrics(activity);
-      float width = metrics.getBounds().width();
-      float height = metrics.getBounds().height();
+      final Rect bounds = getMaximumWindowBounds(activity);
+      float width = bounds.width();
+      float height = bounds.height();
       float density = context.getResources().getDisplayMetrics().density;
       updater.updateDisplayMetrics(width, height, density);
     }
+  }
+
+  private static Rect getMaximumWindowBounds(@NonNull Activity activity) {
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_30) {
+      // This is what WindowMetricsCalculator reports on these API levels. Asking the platform
+      // directly avoids initializing Jetpack WindowManager, and computing window insets that are
+      // not needed here, while the engine is being created.
+      return activity.getSystemService(WindowManager.class).getMaximumWindowMetrics().getBounds();
+    }
+    WindowMetrics metrics =
+        WindowMetricsCalculator.getOrCreate().computeMaximumWindowMetrics(activity);
+    return metrics.getBounds();
   }
 
   /**

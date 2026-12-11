@@ -109,6 +109,14 @@ class AndroidShellHolder {
   // Visible for testing.
   const std::unique_ptr<Shell>& GetShellForTesting() const { return shell_; }
 
+  // Pre-creates the initial ThreadHost (1.raster + 1.io) on a background
+  // thread before AndroidShellHolder is constructed on the platform thread.
+  static std::shared_ptr<ThreadHost> PrewarmThreadHost();
+
+  // Discards any unadopted prewarmed ThreadHost (e.g. background process
+  // timeout or re-init with incompatible settings).
+  static void DiscardPrewarmedThreadHost();
+
  private:
   const flutter::Settings settings_;
   const std::shared_ptr<PlatformViewAndroidJNI> jni_facade_;

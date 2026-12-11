@@ -6,7 +6,9 @@
 
 #include <android/log.h>
 #include <sys/system_properties.h>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -18,13 +20,20 @@
 #include "flutter/fml/message_loop.h"
 #include "flutter/fml/platform/android/jni_util.h"
 #include "flutter/fml/platform/android/paths_android.h"
+#include "flutter/fml/trace_event.h"
 #include "flutter/lib/ui/plugins/callback_cache.h"
+#include "flutter/runtime/dart_snapshot.h"
 #include "flutter/runtime/dart_vm.h"
+#include "flutter/runtime/dart_vm_lifecycle.h"
+#include "flutter/shell/common/shell.h"
 #include "flutter/shell/common/switches.h"
+#include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 #include "flutter/shell/platform/android/android_context_vk_impeller.h"
 #include "flutter/shell/platform/android/android_rendering_selector.h"
+#include "flutter/shell/platform/android/android_shell_holder.h"
 #include "flutter/shell/platform/android/context/android_context.h"
 #include "flutter/shell/platform/android/flutter_main.h"
+#include "flutter/shell/platform/android/platform_view_android.h"
 #include "impeller/base/validation.h"
 #include "impeller/toolkit/android/proc_table.h"
 #include "txt/platform.h"
@@ -43,7 +52,9 @@ extern const intptr_t kPlatformStrongDillSize;
 
 namespace {
 
+#if !FLUTTER_RELEASE
 fml::jni::ScopedJavaGlobalRef<jclass>* g_flutter_jni_class = nullptr;
+#endif
 
 // Workaround for crashes in Vivante GL driver on Android.
 //
@@ -70,9 +81,11 @@ FlutterMain::FlutterMain(const flutter::Settings& settings,
 
 FlutterMain::~FlutterMain() = default;
 
+static std::mutex g_flutter_main_mutex;
 static std::unique_ptr<FlutterMain> g_flutter_main;
 
 FlutterMain& FlutterMain::Get() {
+  std::scoped_lock lock(g_flutter_main_mutex);
   FML_CHECK(g_flutter_main) << "ensureInitializationComplete must have already "
                                "been called.";
   return *g_flutter_main;
@@ -153,8 +166,7 @@ void FlutterMain::Init(JNIEnv* env,
 
   fml::paths::InitializeAndroidCachesPath(
       fml::jni::JavaStringToString(env, engineCachesPath));
-
-  flutter::DartCallbackCache::LoadCacheFromDisk();
+  // DartCallbackCache loads lazily on first lookup (avoiding cold-start disk I/O).
 
   if (!flutter::DartVM::IsRunningPrecompiledCode() && kernelPath) {
     // Check to see if the appropriate kernel files are present and configure
@@ -200,13 +212,86 @@ void FlutterMain::Init(JNIEnv* env,
       make_mapping_callback(kPlatformStrongDill, kPlatformStrongDillSize);
 #endif  // FLUTTER_RUNTIME_MODE == FLUTTER_RUNTIME_MODE_DEBUG
 
-  // Not thread safe. Will be removed when FlutterMain is refactored to no
-  // longer be a singleton.
-  g_flutter_main.reset(new FlutterMain(settings, android_rendering_api));
-  g_flutter_main->SetupDartVMServiceUriCallback(env);
+  {
+    std::scoped_lock lock(g_flutter_main_mutex);
+    if (g_flutter_main) {
+      // Re-initialization (e.g. non-default CLI args arrived after background
+      // pre-boot): invalidate any prewarmed GPU context built for earlier flags.
+      AndroidContextDynamicImpeller::DiscardPrewarmedImpellerContext();
+      if (settings.merged_platform_ui_thread !=
+          Settings::MergedPlatformUIThread::kEnabled) {
+        AndroidShellHolder::DiscardPrewarmedThreadHost();
+      }
+    }
+    g_flutter_main.reset(new FlutterMain(settings, android_rendering_api));
+#if !FLUTTER_RELEASE
+    g_flutter_main->SetupDartVMServiceUriCallback(env);
+#endif
+  }
+}
+
+void FlutterMain::PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level) {
+  static std::atomic<bool> prewarm_started{false};
+  if (prewarm_started.exchange(true)) {
+    return;
+  }
+
+  flutter::Settings settings;
+  flutter::AndroidRenderingAPI rendering_api;
+  {
+    std::scoped_lock lock(g_flutter_main_mutex);
+    if (!g_flutter_main) {
+      return;
+    }
+    settings = g_flutter_main->GetSettings();
+    rendering_api = g_flutter_main->GetAndroidRenderingAPI();
+  }
+
+  TRACE_EVENT0("flutter", "FlutterMain::PrewarmEngine");
+
+  // 1. Resolve AOT snapshots first (single cached dlopen of libapp.so) so
+  //    neither DartVMRef::Create nor Shell::Create contends on bionic's
+  //    g_dl_mutex against Vulkan/EGL driver loading below.
+  auto vm_snapshot = DartSnapshot::VMSnapshotFromSettings(settings);
+  auto isolate_snapshot = DartSnapshot::IsolateSnapshotFromSettings(settings);
+
+  // 2. Pre-create the initial ThreadHost (1.raster + 1.io) and kick off
+  //    Impeller Vulkan/OpenGLES context pre-creation IMMEDIATELY (before
+  //    DartVMRef::Create & ICU/SkGraphics init) so GPU driver bring-up starts
+  //    ~12-15 ms earlier and finishes well ahead of RenderThread / 1.raster.
+  fml::RefPtr<fml::TaskRunner> prewarm_io_runner;
+  if (settings.merged_platform_ui_thread ==
+      Settings::MergedPlatformUIThread::kEnabled) {
+    auto prewarmed_host = AndroidShellHolder::PrewarmThreadHost();
+    if (prewarmed_host && prewarmed_host->io_thread) {
+      prewarm_io_runner = prewarmed_host->io_thread->GetTaskRunner();
+    }
+  }
+
+  if (rendering_api == AndroidRenderingAPI::kImpellerAutoselect) {
+    AndroidContextDynamicImpeller::PrewarmImpellerContext(
+        api_level,
+        PlatformViewAndroid::CreateContextSettings(settings, api_level),
+        std::move(prewarm_io_runner));
+  }
+
+  // 3. Overlap SkGraphics/ICU init, DartVM creation, and CallbackCache disk
+  //    load with GPU driver initialization running in parallel.
+  Shell::PrewarmGlobalInitialization(settings);
+
+  if (settings.leak_vm) {
+    auto vm = DartVMRef::Create(settings, std::move(vm_snapshot),
+                                std::move(isolate_snapshot));
+    (void)vm;
+  }
+
+  // Eagerly restore the callback cache on this background thread so first
+  // PluginUtilities lookup pays zero disk I/O.
+  flutter::DartCallbackCache::LoadCacheFromDisk();
 }
 
 void FlutterMain::SetupDartVMServiceUriCallback(JNIEnv* env) {
+#if !FLUTTER_RELEASE
   g_flutter_jni_class = new fml::jni::ScopedJavaGlobalRef<jclass>(
       env, env->FindClass("io/flutter/embedding/engine/FlutterJNI"));
   if (g_flutter_jni_class->is_null()) {
@@ -233,6 +318,7 @@ void FlutterMain::SetupDartVMServiceUriCallback(JNIEnv* env) {
       [platform_runner, set_uri](const std::string& uri) {
         platform_runner->PostTask([uri, set_uri] { set_uri(uri); });
       });
+#endif  // !FLUTTER_RELEASE
 }
 
 static void PrefetchDefaultFontManager(JNIEnv* env, jclass jcaller) {
@@ -252,6 +338,11 @@ bool FlutterMain::Register(JNIEnv* env) {
           .name = "nativePrefetchDefaultFontManager",
           .signature = "()V",
           .fnPtr = reinterpret_cast<void*>(&PrefetchDefaultFontManager),
+      },
+      {
+          .name = "nativePrewarmEngine",
+          .signature = "(I)V",
+          .fnPtr = reinterpret_cast<void*>(&PrewarmEngine),
       },
   };
 

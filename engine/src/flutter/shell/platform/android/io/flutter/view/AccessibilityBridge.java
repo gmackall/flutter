@@ -34,6 +34,7 @@ import androidx.annotation.VisibleForTesting;
 import io.flutter.Build.API_LEVELS;
 import io.flutter.BuildConfig;
 import io.flutter.Log;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.systemchannels.AccessibilityChannel;
 import io.flutter.plugin.platform.PlatformViewsAccessibilityDelegate;
 import io.flutter.util.ViewUtils;
@@ -420,7 +421,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
 
   // Listener that is notified when the high contrast mode is turned on/off on API 34+.
   // Stored as an Object to avoid class-verification issues on pre-API 34 devices.
-  private final Object highContrastObserver;
+  @Nullable private Object highContrastObserver;
 
   // Listener that is notified when the invert colors flag is turned on/off.
   private final AccessibilityFeatureObserver invertColorsObserver;
@@ -428,6 +429,10 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
   // Listener that is notified when the global TRANSITION_ANIMATION_SCALE. When this scale goes
   // to zero, we instruct Flutter to disable animations.
   private final AccessibilityFeatureObserver animationScaleObserver;
+
+  private boolean observersRegistered = false;
+  private boolean initialAccessibilityEnabled = false;
+  private boolean initialTouchExplorationEnabled = false;
 
   public AccessibilityBridge(
       @NonNull View rootAccessibilityView,
@@ -441,7 +446,25 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
         accessibilityManager,
         contentResolver,
         new AccessibilityViewEmbedder(rootAccessibilityView, MIN_ENGINE_GENERATED_NODE_ID),
-        platformViewsAccessibilityDelegate);
+        platformViewsAccessibilityDelegate,
+        null);
+  }
+
+  public AccessibilityBridge(
+      @NonNull View rootAccessibilityView,
+      @NonNull AccessibilityChannel accessibilityChannel,
+      @NonNull AccessibilityManager accessibilityManager,
+      @NonNull ContentResolver contentResolver,
+      @NonNull PlatformViewsAccessibilityDelegate platformViewsAccessibilityDelegate,
+      @Nullable FlutterStartupPrewarmer.SettingsSnapshot startupSettings) {
+    this(
+        rootAccessibilityView,
+        accessibilityChannel,
+        accessibilityManager,
+        contentResolver,
+        new AccessibilityViewEmbedder(rootAccessibilityView, MIN_ENGINE_GENERATED_NODE_ID),
+        platformViewsAccessibilityDelegate,
+        startupSettings);
   }
 
   /**
@@ -531,6 +554,24 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
       @NonNull ContentResolver contentResolver,
       @NonNull AccessibilityViewEmbedder accessibilityViewEmbedder,
       @NonNull PlatformViewsAccessibilityDelegate platformViewsAccessibilityDelegate) {
+    this(
+        rootAccessibilityView,
+        accessibilityChannel,
+        accessibilityManager,
+        contentResolver,
+        accessibilityViewEmbedder,
+        platformViewsAccessibilityDelegate,
+        null);
+  }
+
+  private AccessibilityBridge(
+      @NonNull View rootAccessibilityView,
+      @NonNull AccessibilityChannel accessibilityChannel,
+      @NonNull AccessibilityManager accessibilityManager,
+      @NonNull ContentResolver contentResolver,
+      @NonNull AccessibilityViewEmbedder accessibilityViewEmbedder,
+      @NonNull PlatformViewsAccessibilityDelegate platformViewsAccessibilityDelegate,
+      @Nullable FlutterStartupPrewarmer.SettingsSnapshot startupSettings) {
     this.rootAccessibilityView = rootAccessibilityView;
     this.accessibilityChannel = accessibilityChannel;
     this.accessibilityManager = accessibilityManager;
@@ -538,13 +579,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     this.accessibilityViewEmbedder = accessibilityViewEmbedder;
     this.platformViewsAccessibilityDelegate = platformViewsAccessibilityDelegate;
     accessibilityChannel.setAccessibilityMessageHandler(accessibilityMessageHandler);
-    // Tell Flutter whether accessibility is initially active or not. Then register a listener
-    // to be notified of changes in the future.
-    accessibilityStateChangeListener.onAccessibilityStateChanged(accessibilityManager.isEnabled());
-    this.accessibilityManager.addAccessibilityStateChangeListener(accessibilityStateChangeListener);
 
-    // Tell Flutter whether touch exploration is initially active or not. Then register a listener
-    // to be notified of changes in the future.
     touchExplorationStateChangeListener =
         new AccessibilityManager.TouchExplorationStateChangeListener() {
           @Override
@@ -563,54 +598,132 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
             }
           }
         };
-    touchExplorationStateChangeListener.onTouchExplorationStateChanged(
-        accessibilityManager.isTouchExplorationEnabled());
-    this.accessibilityManager.addTouchExplorationStateChangeListener(
-        touchExplorationStateChangeListener);
 
-    accessibilityFeatureFlags |= AccessibilityFeature.NO_ANNOUNCE.value;
-    // Tell Flutter whether animations should initially be enabled or disabled. Then register a
-    // listener to be notified of changes in the future.
     animationScaleObserver =
         new GlobalSettingObserver(
             AccessibilityFeature.DISABLE_ANIMATIONS,
             Settings.Global.TRANSITION_ANIMATION_SCALE,
             DISABLED_TRANSITION_ANIMATION_SCALE,
             DEFAULT_TRANSITION_ANIMATION_SCALE);
-    animationScaleObserver.initialize();
-    contentResolver.registerContentObserver(
-        Settings.Global.getUriFor(Settings.Global.TRANSITION_ANIMATION_SCALE),
-        false,
-        animationScaleObserver);
 
-    // Tells Flutter whether the text should be bolded or not. If the user changes bold text
-    // setting, the configuration will change and trigger a re-build of the
-    // accessibilityBridge.
-    if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
-      setBoldTextFlag();
-    }
-
-    // Initialize and register invert colors observer
     invertColorsObserver =
         new SecureSettingObserver(
             AccessibilityFeature.INVERT_COLORS,
             Settings.Secure.ACCESSIBILITY_DISPLAY_INVERSION_ENABLED);
-    invertColorsObserver.initialize();
+
+    accessibilityFeatureFlags |= AccessibilityFeature.NO_ANNOUNCE.value;
+
+    if (startupSettings != null) {
+      initialAccessibilityEnabled = startupSettings.accessibilityEnabled;
+      initialTouchExplorationEnabled = startupSettings.touchExplorationEnabled;
+      accessibilityStateChangeListener.onAccessibilityStateChanged(initialAccessibilityEnabled);
+      touchExplorationStateChangeListener.onTouchExplorationStateChanged(
+          initialTouchExplorationEnabled);
+
+      updateAccessibilityFeature(
+          AccessibilityFeature.DISABLE_ANIMATIONS, startupSettings.disableAnimations);
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
+        setBoldTextFlag();
+      }
+      updateAccessibilityFeature(AccessibilityFeature.INVERT_COLORS, startupSettings.invertColors);
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+        updateAccessibilityFeature(
+            AccessibilityFeature.HIGH_CONTRAST, startupSettings.highContrast);
+      }
+
+      if (initialAccessibilityEnabled || initialTouchExplorationEnabled) {
+        registerSystemObservers();
+      }
+    } else {
+      // Tell Flutter whether accessibility is initially active or not. Then register a listener
+      // to be notified of changes in the future.
+      accessibilityStateChangeListener.onAccessibilityStateChanged(
+          accessibilityManager.isEnabled());
+      this.accessibilityManager.addAccessibilityStateChangeListener(
+          accessibilityStateChangeListener);
+
+      // Tell Flutter whether touch exploration is initially active or not. Then register a listener
+      // to be notified of changes in the future.
+      touchExplorationStateChangeListener.onTouchExplorationStateChanged(
+          accessibilityManager.isTouchExplorationEnabled());
+      this.accessibilityManager.addTouchExplorationStateChangeListener(
+          touchExplorationStateChangeListener);
+
+      // Tell Flutter whether animations should initially be enabled or disabled. Then register a
+      // listener to be notified of changes in the future.
+      animationScaleObserver.initialize();
+      contentResolver.registerContentObserver(
+          Settings.Global.getUriFor(Settings.Global.TRANSITION_ANIMATION_SCALE),
+          false,
+          animationScaleObserver);
+
+      // Tells Flutter whether the text should be bolded or not. If the user changes bold text
+      // setting, the configuration will change and trigger a re-build of the
+      // accessibilityBridge.
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
+        setBoldTextFlag();
+      }
+
+      // Initialize and register invert colors observer
+      invertColorsObserver.initialize();
+      contentResolver.registerContentObserver(
+          Settings.Secure.getUriFor(Settings.Secure.ACCESSIBILITY_DISPLAY_INVERSION_ENABLED),
+          false,
+          invertColorsObserver);
+
+      // Initialize and register contrast listener
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+        highContrastObserver =
+            Api34Impl.registerHighContrastObserver(rootAccessibilityView.getContext(), this);
+        setHighContrastFlag();
+      } else {
+        highContrastObserver = null;
+      }
+      observersRegistered = true;
+    }
+
+    platformViewsAccessibilityDelegate.attachAccessibilityBridge(this);
+  }
+
+  private void registerSystemObservers() {
+    if (observersRegistered || isReleased) {
+      return;
+    }
+    observersRegistered = true;
+    this.accessibilityManager.addAccessibilityStateChangeListener(accessibilityStateChangeListener);
+    this.accessibilityManager.addTouchExplorationStateChangeListener(
+        touchExplorationStateChangeListener);
+    contentResolver.registerContentObserver(
+        Settings.Global.getUriFor(Settings.Global.TRANSITION_ANIMATION_SCALE),
+        false,
+        animationScaleObserver);
     contentResolver.registerContentObserver(
         Settings.Secure.getUriFor(Settings.Secure.ACCESSIBILITY_DISPLAY_INVERSION_ENABLED),
         false,
         invertColorsObserver);
-
-    // Initialize and register contrast listener
     if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
       highContrastObserver =
           Api34Impl.registerHighContrastObserver(rootAccessibilityView.getContext(), this);
-      setHighContrastFlag();
-    } else {
-      highContrastObserver = null;
     }
+  }
 
-    platformViewsAccessibilityDelegate.attachAccessibilityBridge(this);
+  /**
+   * Registers live accessibility and settings observers that were deferred past the first frame
+   * when accessibility was initially disabled during cold start.
+   */
+  public void registerDeferredObservers() {
+    if (observersRegistered || isReleased) {
+      return;
+    }
+    registerSystemObservers();
+    boolean currentA11y = accessibilityManager.isEnabled();
+    boolean currentTouch = accessibilityManager.isTouchExplorationEnabled();
+    if (currentA11y != initialAccessibilityEnabled) {
+      accessibilityStateChangeListener.onAccessibilityStateChanged(currentA11y);
+    }
+    if (currentTouch != initialTouchExplorationEnabled) {
+      touchExplorationStateChangeListener.onTouchExplorationStateChanged(currentTouch);
+    }
   }
 
   private static String getStringFromBuffer(@NonNull ByteBuffer buffer, @NonNull String[] strings) {
@@ -640,25 +753,34 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     isReleased = true;
     platformViewsAccessibilityDelegate.detachAccessibilityBridge();
     setOnAccessibilityChangeListener(null);
-    accessibilityManager.removeAccessibilityStateChangeListener(accessibilityStateChangeListener);
-    accessibilityManager.removeTouchExplorationStateChangeListener(
-        touchExplorationStateChangeListener);
-    contentResolver.unregisterContentObserver(animationScaleObserver);
-    contentResolver.unregisterContentObserver(invertColorsObserver);
-    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34 && highContrastObserver != null) {
-      Api34Impl.unregisterHighContrastObserver(
-          rootAccessibilityView.getContext(), highContrastObserver);
+    if (observersRegistered) {
+      accessibilityManager.removeAccessibilityStateChangeListener(accessibilityStateChangeListener);
+      accessibilityManager.removeTouchExplorationStateChangeListener(
+          touchExplorationStateChangeListener);
+      contentResolver.unregisterContentObserver(animationScaleObserver);
+      contentResolver.unregisterContentObserver(invertColorsObserver);
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34 && highContrastObserver != null) {
+        Api34Impl.unregisterHighContrastObserver(
+            rootAccessibilityView.getContext(), highContrastObserver);
+      }
+      observersRegistered = false;
     }
     accessibilityChannel.setAccessibilityMessageHandler(null);
   }
 
   /** Returns true if the Android OS currently has accessibility enabled, false otherwise. */
   public boolean isAccessibilityEnabled() {
+    if (!observersRegistered && !isReleased) {
+      return initialAccessibilityEnabled;
+    }
     return accessibilityManager.isEnabled();
   }
 
   /** Returns true if the Android OS currently has touch exploration enabled, false otherwise. */
   public boolean isTouchExplorationEnabled() {
+    if (!observersRegistered && !isReleased) {
+      return initialTouchExplorationEnabled;
+    }
     return accessibilityManager.isTouchExplorationEnabled();
   }
 

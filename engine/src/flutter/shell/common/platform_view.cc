@@ -121,6 +121,11 @@ std::shared_ptr<impeller::Context> PlatformView::GetImpellerContext() const {
   return nullptr;
 }
 
+std::optional<impeller::RuntimeStageBackend>
+PlatformView::GetExpectedRuntimeStageBackend() const {
+  return std::nullopt;
+}
+
 void PlatformView::ReleaseResourceContext() const {}
 
 fml::WeakPtr<PlatformView> PlatformView::GetWeakPtr() const {

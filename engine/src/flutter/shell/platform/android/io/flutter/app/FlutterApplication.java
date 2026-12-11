@@ -5,14 +5,19 @@
 package io.flutter.app;
 
 import android.app.Application;
+import android.content.Context;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 
 /**
- * Empty implementation of the {@link Application} class, provided to avoid breaking older Flutter
- * projects. Flutter projects which need to extend an Application should migrate to extending {@link
- * android.app.Application} instead.
- *
- * <p>For more information on the removal of Flutter's v1 Android embedding, see: <a
- * href="https://docs.flutter.dev/release/breaking-changes/v1-android-embedding">https://docs.flutter.dev/release/breaking-changes/v1-android-embedding</a>.
+ * Default {@link Application} class for Flutter Android apps. Initiates background startup
+ * pre-warming during {@link #attachBaseContext(Context)} so native library loading, engine
+ * initialization, GPU context setup, and system-settings queries overlap with OS process and
+ * activity bring-up.
  */
-@Deprecated
-public class FlutterApplication extends Application {}
+public class FlutterApplication extends Application {
+  @Override
+  protected void attachBaseContext(Context base) {
+    super.attachBaseContext(base);
+    FlutterStartupPrewarmer.onApplicationAttach(this);
+  }
+}

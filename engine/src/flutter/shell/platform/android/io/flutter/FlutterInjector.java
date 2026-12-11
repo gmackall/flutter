@@ -25,6 +25,7 @@ import java.util.concurrent.ThreadFactory;
 public final class FlutterInjector {
 
   private static FlutterInjector instance;
+  private static boolean instanceIsDefault;
   private static boolean accessed;
 
   /**
@@ -45,6 +46,17 @@ public final class FlutterInjector {
   }
 
   /**
+   * Returns whether a {@code FlutterInjector} was installed with {@link
+   * #setInstance(FlutterInjector)}.
+   *
+   * <p>Unlike {@link #instance()}, calling this does not prevent a later {@link
+   * #setInstance(FlutterInjector)}.
+   */
+  public static boolean isInstanceOverridden() {
+    return instance != null && !instanceIsDefault;
+  }
+
+  /**
    * Retrieve the static instance of the {@code FlutterInjector} to use in your program.
    *
    * <p>Once you access it, you can no longer change the values injected.
@@ -55,6 +67,7 @@ public final class FlutterInjector {
     accessed = true;
     if (instance == null) {
       instance = new Builder().build();
+      instanceIsDefault = true;
     }
     return instance;
   }
@@ -65,6 +78,7 @@ public final class FlutterInjector {
   public static void reset() {
     accessed = false;
     instance = null;
+    instanceIsDefault = false;
   }
 
   private FlutterInjector(
