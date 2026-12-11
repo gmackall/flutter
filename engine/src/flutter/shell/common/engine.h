@@ -1119,6 +1119,7 @@ class Engine final : public RuntimeDelegate {
   std::shared_ptr<AssetManager> asset_manager_;
   std::shared_ptr<FontCollection> font_collection_;
   std::shared_ptr<NativeAssetsManager> native_assets_manager_;
+  std::shared_ptr<fml::ConcurrentTaskRunner> concurrent_task_runner_;
   const std::unique_ptr<ImageDecoder> image_decoder_;
   ImageGeneratorRegistry image_generator_registry_;
   TaskRunners task_runners_;

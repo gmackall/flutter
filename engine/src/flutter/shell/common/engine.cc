@@ -48,6 +48,7 @@ Engine::Engine(
       animator_(std::move(animator)),
       runtime_controller_(std::move(runtime_controller)),
       font_collection_(font_collection),
+      concurrent_task_runner_(image_decoder_task_runner),
       image_decoder_(ImageDecoder::Make(settings_,
                                         task_runners,
                                         image_decoder_task_runner,
@@ -186,6 +187,7 @@ bool Engine::UpdateAssetManager(
   // Using libTXT as the text engine.
   if (settings_.use_asset_fonts) {
     font_collection_->RegisterFonts(asset_manager_);
+    font_collection_->PrewarmAssetFonts(concurrent_task_runner_);
   }
 
   if (settings_.use_test_fonts) {
