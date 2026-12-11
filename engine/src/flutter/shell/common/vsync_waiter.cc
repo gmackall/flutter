@@ -49,78 +49,113 @@ void VsyncWaiter::FireCallback(fml::TimePoint frame_start_time,
                                fml::TimePoint frame_target_time) {
   FML_DCHECK(fml::TimePoint::Now() >= frame_start_time);
 
-  Callback callback;
-
+  auto pending = std::make_shared<PendingUiCallback>();
   {
     std::scoped_lock lock(callback_mutex_);
-    callback_.swap(callback);
+    if (!callback_) {
+      // This means that the vsync waiter implementation fired a callback for a
+      // request we did not make. This is a paranoid check but we still want to
+      // make sure we catch misbehaving vsync implementations.
+      TRACE_EVENT_INSTANT0("flutter", "MismatchedFrameCallback");
+      return;
+    }
+    pending->callback.swap(callback_);
+    pending->frame_start_time = frame_start_time;
+    pending->frame_target_time = frame_target_time;
+    pending->flow_identifier = fml::tracing::TraceNonce();
+    queued_callback_ = pending;
   }
 
-  if (!callback) {
-    // This means that the vsync waiter implementation fired a callback for a
-    // request we did not make. This is a paranoid check but we still want to
-    // make sure we catch misbehaving vsync implementations.
-    TRACE_EVENT_INSTANT0("flutter", "MismatchedFrameCallback");
-    return;
-  }
+  const uint64_t flow_identifier = pending->flow_identifier;
 
-  if (callback) {
-    const uint64_t flow_identifier = fml::tracing::TraceNonce();
+  PauseDartEventLoopTasks();
 
-    PauseDartEventLoopTasks();
+  // The base trace ensures that flows have a root to begin from if one does
+  // not exist. The trace viewer will ignore traces that have no base event
+  // trace. While all our message loops insert a base trace trace
+  // (MessageLoop::RunExpiredTasks), embedders may not.
+  TRACE_EVENT0_WITH_FLOW_IDS("flutter", "VsyncFireCallback",
+                             /*flow_id_count=*/1,
+                             /*flow_ids=*/&flow_identifier);
 
-    // The base trace ensures that flows have a root to begin from if one does
-    // not exist. The trace viewer will ignore traces that have no base event
-    // trace. While all our message loops insert a base trace trace
-    // (MessageLoop::RunExpiredTasks), embedders may not.
-    TRACE_EVENT0_WITH_FLOW_IDS("flutter", "VsyncFireCallback",
-                               /*flow_id_count=*/1,
-                               /*flow_ids=*/&flow_identifier);
+  TRACE_FLOW_BEGIN("flutter", kVsyncFlowName, flow_identifier);
 
-    TRACE_FLOW_BEGIN("flutter", kVsyncFlowName, flow_identifier);
+  fml::TaskQueueId ui_task_queue_id =
+      task_runners_.GetUITaskRunner()->GetTaskQueueId();
+  task_runners_.GetUITaskRunner()->PostTask(
+      [ui_task_queue_id, pending, flow_identifier, frame_start_time,
+       frame_target_time]() {
+        Callback callback;
+        {
+          std::scoped_lock lock(pending->mutex);
+          callback.swap(pending->callback);
+        }
+        if (callback) {
+          FML_TRACE_EVENT_WITH_FLOW_IDS(
+              "flutter", kVsyncTraceName, /*flow_id_count=*/1,
+              /*flow_ids=*/&flow_identifier, "StartTime", frame_start_time,
+              "TargetTime", frame_target_time);
+          std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder =
+              std::make_unique<FrameTimingsRecorder>();
+          frame_timings_recorder->RecordVsync(frame_start_time,
+                                              frame_target_time);
+          callback(std::move(frame_timings_recorder));
+          TRACE_FLOW_END("flutter", kVsyncFlowName, flow_identifier);
+        }
 
-    fml::TaskQueueId ui_task_queue_id =
-        task_runners_.GetUITaskRunner()->GetTaskQueueId();
-    task_runners_.GetUITaskRunner()->PostTask([ui_task_queue_id, callback,
-                                               flow_identifier,
-                                               frame_start_time,
-                                               frame_target_time]() {
-      FML_TRACE_EVENT_WITH_FLOW_IDS(
-          "flutter", kVsyncTraceName, /*flow_id_count=*/1,
-          /*flow_ids=*/&flow_identifier, "StartTime", frame_start_time,
-          "TargetTime", frame_target_time);
-      std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder =
-          std::make_unique<FrameTimingsRecorder>();
-      frame_timings_recorder->RecordVsync(frame_start_time, frame_target_time);
-      callback(std::move(frame_timings_recorder));
-      TRACE_FLOW_END("flutter", kVsyncFlowName, flow_identifier);
-
-      ResumeDartEventLoopTasks(ui_task_queue_id);
-    });
-  }
+        ResumeDartEventLoopTasks(ui_task_queue_id);
+      });
 }
 
 bool VsyncWaiter::FireCallbackNow() {
   FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
 
   Callback callback;
+  std::shared_ptr<PendingUiCallback> queued;
   {
     std::scoped_lock lock(callback_mutex_);
-    callback_.swap(callback);
+    if (callback_) {
+      callback_.swap(callback);
+    } else if (queued_callback_) {
+      queued = std::move(queued_callback_);
+    }
   }
+
+  bool stole_queued = false;
+  fml::TimePoint frame_start_time;
+  fml::TimePoint frame_target_time;
+  uint64_t stolen_flow_identifier = 0;
+  if (!callback && queued) {
+    std::scoped_lock queued_lock(queued->mutex);
+    if (queued->callback) {
+      callback.swap(queued->callback);
+      frame_start_time = queued->frame_start_time;
+      frame_target_time = queued->frame_target_time;
+      stolen_flow_identifier = queued->flow_identifier;
+      stole_queued = true;
+    }
+  }
+
   if (!callback) {
     return false;
   }
 
   TRACE_EVENT0("flutter", "VsyncFireCallbackNow");
-  // There is no vsync signal to take the frame times from. Use the same
-  // placeholder as `Animator::Render` does for frames the framework produces
-  // out of band.
-  const fml::TimePoint now = fml::TimePoint::Now();
+  if (!stole_queued) {
+    // There is no vsync signal to take the frame times from. Use the same
+    // placeholder as `Animator::Render` does for frames the framework produces
+    // out of band.
+    const fml::TimePoint now = fml::TimePoint::Now();
+    frame_start_time = now;
+    frame_target_time = now;
+  }
   std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder =
       std::make_unique<FrameTimingsRecorder>();
-  frame_timings_recorder->RecordVsync(now, now);
+  frame_timings_recorder->RecordVsync(frame_start_time, frame_target_time);
   callback(std::move(frame_timings_recorder));
+  if (stole_queued) {
+    TRACE_FLOW_END("flutter", kVsyncFlowName, stolen_flow_identifier);
+  }
   return true;
 }
 

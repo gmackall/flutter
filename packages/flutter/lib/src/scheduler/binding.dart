@@ -957,6 +957,19 @@ mixin SchedulerBinding on BindingBase {
       return true;
     }());
     ensureFrameCallbacksRegistered();
+    if (_warmUpFrame && !_warmUpFrameStarted) {
+      // A warm-up frame is already queued in the Dart event loop and will
+      // build and draw without waiting for a vsync. Asking the engine for a
+      // vsync now (e.g. from WidgetsBinding.attachToBuildOwner during runApp)
+      // lets that vsync arrive before the queued warm-up timers run, which
+      // pauses them behind the platform's frame work only for
+      // _handleBeginFrame to discard the vsync. Remember the request and issue
+      // it once the warm-up frame has completed instead. The request is
+      // deferred, never dropped.
+      _frameRequestedBeforeWarmUpFrameStarted = true;
+      _hasScheduledFrame = true;
+      return;
+    }
     platformDispatcher.scheduleFrame();
     _hasScheduledFrame = true;
   }
@@ -992,11 +1005,63 @@ mixin SchedulerBinding on BindingBase {
       return true;
     }());
     ensureFrameCallbacksRegistered();
+    if (_warmUpFrame && !_warmUpFrameStarted) {
+      // See the comment in scheduleFrame. The forced request is deferred until
+      // the queued warm-up frame has completed.
+      _forcedFrameRequestedBeforeWarmUpFrameStarted = true;
+      _hasScheduledFrame = true;
+      return;
+    }
     platformDispatcher.scheduleFrame();
     _hasScheduledFrame = true;
   }
 
   bool _warmUpFrame = false;
+  bool _warmUpFrameStarted = false;
+  bool _adoptedWarmUpFrame = false;
+  int _warmUpFrameGeneration = 0;
+
+  // Whether a frame was already scheduled when the warm-up frame was
+  // scheduled. That frame is requested again once the warm-up frame is done.
+  bool _frameScheduledBeforeWarmUpFrame = false;
+
+  // Whether [scheduleFrame] or [scheduleForcedFrame] was called between
+  // [scheduleWarmUpFrame] and the start of the warm-up frame. Those requests
+  // are issued once the warm-up frame is done.
+  bool _frameRequestedBeforeWarmUpFrameStarted = false;
+  bool _forcedFrameRequestedBeforeWarmUpFrameStarted = false;
+
+  // Issues the frame requests that were held back for the warm-up frame.
+  void _scheduleFrameAfterWarmUpFrame() {
+    final bool forced = _forcedFrameRequestedBeforeWarmUpFrameStarted;
+    final bool requested =
+        _frameScheduledBeforeWarmUpFrame || _frameRequestedBeforeWarmUpFrameStarted;
+    _frameScheduledBeforeWarmUpFrame = false;
+    _frameRequestedBeforeWarmUpFrameStarted = false;
+    _forcedFrameRequestedBeforeWarmUpFrameStarted = false;
+    if (forced) {
+      scheduleForcedFrame();
+    } else if (requested) {
+      scheduleFrame();
+    }
+  }
+
+  // Ends a warm-up frame, whether it ran from its timers or was adopted by an
+  // engine frame.
+  void _finishWarmUpFrame() {
+    // We call resetEpoch after this frame so that, in the hot reload case,
+    // the very next frame pretends to have occurred immediately after this
+    // warm-up frame. The warm-up frame's timestamp will typically be far in
+    // the past (the time of the last real frame), so if we didn't reset the
+    // epoch we would see a sudden jump from the old time in the warm-up frame
+    // to the new time in the "real" frame. The biggest problem with this is
+    // that implicit animations end up being triggered at the old time and
+    // then skipping every frame and finishing in the new time.
+    resetEpoch();
+    _warmUpFrame = false;
+    _warmUpFrameStarted = false;
+    _adoptedWarmUpFrame = false;
+  }
 
   /// Schedule a frame to run as soon as possible, rather than waiting for
   /// the engine to request a frame in response to a system "Vsync" signal.
@@ -1043,32 +1108,34 @@ mixin SchedulerBinding on BindingBase {
     }
 
     _warmUpFrame = true;
+    _warmUpFrameStarted = false;
+    final int generation = ++_warmUpFrameGeneration;
+    ensureFrameCallbacksRegistered();
     TimelineTask? debugTimelineTask;
     if (!kReleaseMode) {
       debugTimelineTask = TimelineTask()..start('Warm-up frame');
     }
-    final bool hadScheduledFrame = _hasScheduledFrame;
+    _frameScheduledBeforeWarmUpFrame = _hasScheduledFrame;
+    _frameRequestedBeforeWarmUpFrameStarted = false;
+    _forcedFrameRequestedBeforeWarmUpFrameStarted = false;
     PlatformDispatcher.instance.scheduleWarmUpFrame(
       beginFrame: () {
-        assert(_warmUpFrame);
+        if (!_warmUpFrame || _warmUpFrameStarted || generation != _warmUpFrameGeneration) {
+          return;
+        }
+        _warmUpFrameStarted = true;
         handleBeginFrame(null);
       },
       drawFrame: () {
-        assert(_warmUpFrame);
-        handleDrawFrame();
-        // We call resetEpoch after this frame so that, in the hot reload case,
-        // the very next frame pretends to have occurred immediately after this
-        // warm-up frame. The warm-up frame's timestamp will typically be far in
-        // the past (the time of the last real frame), so if we didn't reset the
-        // epoch we would see a sudden jump from the old time in the warm-up frame
-        // to the new time in the "real" frame. The biggest problem with this is
-        // that implicit animations end up being triggered at the old time and
-        // then skipping every frame and finishing in the new time.
-        resetEpoch();
-        _warmUpFrame = false;
-        if (hadScheduledFrame) {
-          scheduleFrame();
+        if (!_warmUpFrame || generation != _warmUpFrameGeneration) {
+          return;
         }
+        try {
+          handleDrawFrame();
+        } finally {
+          _finishWarmUpFrame();
+        }
+        _scheduleFrameAfterWarmUpFrame();
       },
     );
 
@@ -1168,8 +1235,43 @@ mixin SchedulerBinding on BindingBase {
   // engine frame.
   bool _rescheduleAfterWarmUpFrame = false;
 
+  /// Prepares the binding to produce a warm-up frame synchronously when an
+  /// engine frame arrives before the queued warm-up timers have run.
+  ///
+  /// Subclasses such as `WidgetsBinding` override this to flush any pending
+  /// root widget attachment queued just before [scheduleWarmUpFrame].
+  @protected
+  void flushPendingWarmUpFramePreparation() {}
+
   void _handleBeginFrame(Duration rawTimeStamp) {
     if (_warmUpFrame) {
+      if (!_warmUpFrameStarted && _framesEnabled && schedulerPhase == SchedulerPhase.idle) {
+        // The engine requested a frame (for example via synchronous first-frame
+        // submission or an early VSync) before the queued warm-up frame timers
+        // started executing. Flush any pending warm-up preparation (such as
+        // runApp's scheduled attachRootWidget) and adopt the warm-up frame
+        // synchronously instead of discarding the engine frame and missing
+        // VSync #1.
+        flushPendingWarmUpFramePreparation();
+        if (framesEnabled) {
+          _warmUpFrameStarted = true;
+          _adoptedWarmUpFrame = true;
+          var began = false;
+          try {
+            handleBeginFrame(rawTimeStamp);
+            began = true;
+          } finally {
+            if (!began) {
+              // The warm-up frame cannot be completed. End it here, so that
+              // the state does not depend on a draw callback following, and
+              // let the rest of this engine frame run as an ordinary frame.
+              _finishWarmUpFrame();
+              _scheduleFrameAfterWarmUpFrame();
+            }
+          }
+          return;
+        }
+      }
       // "begin frame" and "draw frame" must strictly alternate. Therefore
       // _rescheduleAfterWarmUpFrame cannot possibly be true here as it is
       // reset by _handleDrawFrame.
@@ -1196,6 +1298,15 @@ mixin SchedulerBinding on BindingBase {
         _hasScheduledFrame = false;
         scheduleFrame();
       }, debugLabel: 'SchedulerBinding.scheduleFrame');
+      return;
+    }
+    if (_adoptedWarmUpFrame) {
+      try {
+        handleDrawFrame();
+      } finally {
+        _finishWarmUpFrame();
+      }
+      _scheduleFrameAfterWarmUpFrame();
       return;
     }
     handleDrawFrame();
