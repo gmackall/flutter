@@ -607,6 +607,14 @@ static void ScheduleFrame(JNIEnv* env, jobject jcaller, jlong shell_holder) {
   ANDROID_SHELL_HOLDER->GetPlatformView()->ScheduleFrame();
 }
 
+static jboolean EnsureFrameSubmitted(JNIEnv* env,
+                                     jobject jcaller,
+                                     jlong shell_holder) {
+  return ANDROID_SHELL_HOLDER->GetPlatformView()->EnsureFrameSubmitted()
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
 static void InvokePlatformMessageResponseCallback(JNIEnv* env,
                                                   jobject jcaller,
                                                   jlong shell_holder,
@@ -889,6 +897,11 @@ bool RegisterApi(JNIEnv* env) {
           .name = "nativeScheduleFrame",
           .signature = "(J)V",
           .fnPtr = reinterpret_cast<void*>(&ScheduleFrame),
+      },
+      {
+          .name = "nativeEnsureFrameSubmitted",
+          .signature = "(J)Z",
+          .fnPtr = reinterpret_cast<void*>(&EnsureFrameSubmitted),
       },
       {
           .name = "nativeUnregisterTexture",

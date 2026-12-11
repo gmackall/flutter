@@ -16,7 +16,9 @@ import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.ViewTreeObserver.OnPreDrawListener;
+import android.view.ViewTreeObserver.OnWindowAttachListener;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import androidx.annotation.NonNull;
@@ -535,7 +537,12 @@ import java.util.List;
   }
 
   /**
-   * Delays the first drawing of the {@code flutterView} until the Flutter first has been displayed.
+   * Delays the first drawing of the {@code flutterView} until Flutter's first frame is displayed,
+   * or is on its way to the screen and the Android framework waits for it before it presents the
+   * window.
+   *
+   * <p>In the latter case the Android view hierarchy draws while Flutter rasterizes its frame,
+   * instead of one vsync after Flutter is done. See {@link FlutterView#ensureFirstFrameInFlight()}.
    */
   private void delayFirstAndroidViewDraw(FlutterView flutterView) {
     if (host.getRenderMode() != RenderMode.surface) {
@@ -556,14 +563,38 @@ import java.util.List;
         new OnPreDrawListener() {
           @Override
           public boolean onPreDraw() {
-            if (isFlutterUiDisplayed && activePreDrawListener != null) {
+            final boolean canDraw = isFlutterUiDisplayed || flutterView.ensureFirstFrameInFlight();
+            if (canDraw && activePreDrawListener != null) {
               flutterView.getViewTreeObserver().removeOnPreDrawListener(this);
               activePreDrawListener = null;
             }
-            return isFlutterUiDisplayed;
+            return canDraw;
           }
         };
     flutterView.getViewTreeObserver().addOnPreDrawListener(activePreDrawListener);
+
+    // A SurfaceView creates its surface from a pre-draw listener of its own, which it registers
+    // when it is attached to the window. Pre-draw listeners run in registration order, so the
+    // listener above would run first and could never let the drawing pass that creates the
+    // surface proceed. Once the view hierarchy is attached, move it behind the SurfaceView's.
+    final OnPreDrawListener preDrawListener = activePreDrawListener;
+    flutterView
+        .getViewTreeObserver()
+        .addOnWindowAttachListener(
+            new OnWindowAttachListener() {
+              @Override
+              public void onWindowAttached() {
+                final ViewTreeObserver observer = flutterView.getViewTreeObserver();
+                observer.removeOnWindowAttachListener(this);
+                if (activePreDrawListener == preDrawListener) {
+                  observer.removeOnPreDrawListener(preDrawListener);
+                  observer.addOnPreDrawListener(preDrawListener);
+                }
+              }
+
+              @Override
+              public void onWindowDetached() {}
+            });
   }
 
   /**

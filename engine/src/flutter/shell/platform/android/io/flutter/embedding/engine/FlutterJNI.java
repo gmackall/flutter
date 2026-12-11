@@ -1048,6 +1048,25 @@ public class FlutterJNI {
   private native void nativeScheduleFrame(long nativeShellHolderId);
 
   /**
+   * Returns whether the engine has submitted a frame for rasterization since the surface it
+   * currently renders to was created.
+   *
+   * <p>A submitted frame reaches the surface without further work on this thread. If no frame has
+   * been submitted yet but one is scheduled, and Dart runs on this thread, the engine builds that
+   * frame before returning instead of waiting for the next vsync.
+   */
+  @UiThread
+  public boolean ensureFrameSubmitted() {
+    ensureRunningOnMainThread();
+    if (!isAttached()) {
+      return false;
+    }
+    return nativeEnsureFrameSubmitted(nativeShellHolderId);
+  }
+
+  private native boolean nativeEnsureFrameSubmitted(long nativeShellHolderId);
+
+  /**
    * Unregisters a texture that was registered with {@link #registerTexture(long,
    * SurfaceTextureWrapper)}.
    */
