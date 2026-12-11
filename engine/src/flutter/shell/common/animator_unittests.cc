@@ -58,7 +58,12 @@ class FakeAnimatorDelegate : public Animator::Delegate {
     }
   }
 
+  bool ShouldCommitOutOfBandFrame() const override {
+    return should_commit_out_of_band_frame_;
+  }
+
   bool notify_idle_called_ = false;
+  bool should_commit_out_of_band_frame_ = false;
   std::function<void()> on_draw_last_layer_trees_;
 };
 
@@ -422,6 +427,44 @@ TEST_F(ShellTest, AnimatorDoesNotNotifyFrameBuiltWhenCommitFails) {
   auto layer_tree = std::make_unique<LayerTree>(nullptr, DlISize(600, 800));
   animator.Render(kImplicitViewId, std::move(layer_tree), 1.0);
   animator.OnAllViewsRendered();
+}
+
+TEST_F(ShellTest, AnimatorCommitsOutOfBandFrameWhenDelegateAllows) {
+  FakeAnimatorDelegate delegate;
+  delegate.should_commit_out_of_band_frame_ = true;
+
+  fml::MessageLoop::EnsureInitializedForCurrentThread();
+  auto task_runner = fml::MessageLoop::GetCurrent().GetTaskRunner();
+  TaskRunners task_runners("test", task_runner, task_runner, task_runner,
+                           task_runner);
+
+  auto vsync_waiter = std::make_unique<CountingVsyncWaiter>(task_runners);
+  Animator animator(delegate, task_runners, std::move(vsync_waiter));
+
+  std::shared_ptr<FramePipeline> drawn_pipeline;
+  EXPECT_CALL(delegate, OnAnimatorUpdateLatestFrameTargetTime).Times(1);
+  EXPECT_CALL(delegate, OnAnimatorDraw)
+      .WillOnce([&](std::shared_ptr<FramePipeline> pipeline) {
+        drawn_pipeline = std::move(pipeline);
+      });
+  EXPECT_CALL(delegate, OnAnimatorFrameBuilt).Times(1);
+
+  // Render and end a warm-up frame without a preceding BeginFrame while the
+  // delegate reports an active prewarmed or awaiting surface.
+  auto layer_tree = std::make_unique<LayerTree>(nullptr, DlISize(600, 800));
+  animator.Render(kImplicitViewId, std::move(layer_tree), 1.0);
+  animator.OnAllViewsRendered();
+
+  ASSERT_NE(drawn_pipeline, nullptr);
+  bool consumed = false;
+  EXPECT_EQ(drawn_pipeline->Consume([&](std::unique_ptr<FrameItem> item) {
+              ASSERT_NE(item, nullptr);
+              ASSERT_EQ(item->layer_tree_tasks.size(), 1u);
+              EXPECT_EQ(item->layer_tree_tasks[0]->view_id, kImplicitViewId);
+              consumed = true;
+            }),
+            PipelineConsumeResult::Done);
+  EXPECT_TRUE(consumed);
 }
 
 TEST_F(ShellTest, AnimatorBeginsScheduledFrameNowWithoutVsync) {
