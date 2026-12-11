@@ -33,6 +33,7 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Looper;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewTreeObserver.OnPreDrawListener;
@@ -1934,6 +1935,23 @@ public class FlutterActivityAndFragmentDelegateTest {
     assertFalse(
         FlutterActivityAndFragmentDelegate.isGetFlutterShellArgsOverridden(
             FlutterActivity.class, mockActivity));
+  }
+
+  @Test
+  public void onPostResume_flushesPrewarmFrameTasks() {
+    FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
+    when(mockFlutterEngine.getRenderer().isPrewarmSurfaceRequested()).thenReturn(true);
+    try (ActivityScenario<Activity> scenario = ActivityScenario.launch(Activity.class)) {
+      scenario.onActivity(
+          activity -> {
+            when(mockHost.getActivity()).thenReturn(activity);
+            delegate.onAttach(ctx);
+            delegate.onPostResume();
+            verify(mockFlutterEngine.getRenderer(), never()).flushPrewarmFrameTasks();
+            shadowOf(Looper.getMainLooper()).idle();
+            verify(mockFlutterEngine.getRenderer(), times(1)).flushPrewarmFrameTasks();
+          });
+    }
   }
 
   static class HostWithoutOverride extends FlutterActivity {}
