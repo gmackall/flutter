@@ -1,0 +1,167 @@
+diff -ruN a/src/ports/SkFontHost_FreeType_common.cpp b/src/ports/SkFontHost_FreeType_common.cpp
+--- a/src/ports/SkFontHost_FreeType_common.cpp	2026-12-09 23:50:52.635508350 +0000
++++ b/src/ports/SkFontHost_FreeType_common.cpp	2026-12-10 02:05:50.623774684 +0000
+@@ -1774,12 +1774,15 @@
+                     translatedYMin < -kMaxOutlineCoord || translatedYMax > kMaxOutlineCoord) {
+                     return;
+                 }
++                const int savedOutlineFlags = outline->flags;
+                 if (translatedXMin < 0 || translatedYMin < 0 || translatedXMax > targetWidth ||
+                     translatedYMax > targetHeight) {
+                     outline->flags &= ~FT_OUTLINE_HIGH_PRECISION;
+                 }
+ 
+-                FT_Outline_Translate(outline, SkToS32(xShift), SkToS32(yShift));
++                const FT_Pos tx = SkToS32(xShift);
++                const FT_Pos ty = SkToS32(yShift);
++                FT_Outline_Translate(outline, tx, ty);
+ 
+                 FT_Bitmap target;
+                 target.width = glyph.width();
+@@ -1790,6 +1793,12 @@
+                 target.num_grays = 256;
+ 
+                 FT_Outline_Get_Bitmap(face->glyph->library, outline, &target);
++
++                // Restore the outline to its exact pre-translated state so
++                // SkScalerContext_FreeType can reuse fFace->glyph across
++                // subpixel variants without re-running FT_Load_Glyph.
++                FT_Outline_Translate(outline, -tx, -ty);
++                outline->flags = savedOutlineFlags;
+                 if constexpr (kSkShowTextBlitCoverage) {
+                     if (glyph.maskFormat() == SkMask::kBW_Format) {
+                         for (unsigned y = 0; y < target.rows; y += 2) {
+diff -ruN a/src/ports/SkFontHost_FreeType.cpp b/src/ports/SkFontHost_FreeType.cpp
+--- a/src/ports/SkFontHost_FreeType.cpp	2026-12-09 23:50:52.635508350 +0000
++++ b/src/ports/SkFontHost_FreeType.cpp	2026-12-10 02:21:51.806124764 +0000
+@@ -237,6 +237,21 @@
+     FT_UShort fFTPaletteEntryCount = 0;
+     std::unique_ptr<SkColor[]> fSkPalette;
+ 
++    // Last outline glyph loaded into fFace->glyph (protected by f_t_mutex()).
++    // Avoids re-running FT_Load_Glyph (auto-hinting + variable-font delta
++    // interpolation) across back-to-back generateMetrics/generateImage calls
++    // and across subpixel variants of the same glyph ID.
++    struct LastLoadedOutline {
++        FT_Size ftSize = nullptr;
++        FT_UInt glyphID = 0;
++        FT_Int32 loadFlags = 0;
++        FT_Matrix matrix22 = {0, 0, 0, 0};
++        bool manualFTTransform = false;
++        bool degenerateMatrix = false;
++        bool valid = false;
++    };
++    LastLoadedOutline fLastOutline;
++
+     static std::unique_ptr<FaceRec> Make(const SkTypeface_FreeType* typeface);
+     ~FaceRec();
+ 
+@@ -1145,6 +1160,10 @@
+ SkScalerContext_FreeType::~SkScalerContext_FreeType() {
+     SkAutoMutexExclusive  ac(f_t_mutex());
+ 
++    if (fFaceRec && fFaceRec->fLastOutline.ftSize == fFTSize) {
++        fFaceRec->fLastOutline.valid = false;
++    }
++
+     if (fFTSize != nullptr) {
+         FT_Done_Size(fFTSize);
+     }
+@@ -1185,6 +1204,28 @@
+ 
+ FT_Error SkScalerContext_FreeType::loadGlyph(FT_UInt glyphID, FT_Int32 flags) {
+     f_t_mutex().assertHeld();
++    const FT_Int32 normalizedFlags = flags & ~FT_LOAD_BITMAP_METRICS_ONLY;
++    const bool canUseOutlineCache =
++            fFaceRec != nullptr && (flags & FT_LOAD_RENDER) == 0 &&
++            (flags & FT_LOAD_IGNORE_TRANSFORM) == 0;
++    if (canUseOutlineCache) {
++        const auto& cached = fFaceRec->fLastOutline;
++        if (cached.valid && fFace->glyph != nullptr &&
++            fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE &&
++            cached.ftSize == fFTSize && cached.glyphID == glyphID &&
++            cached.loadFlags == normalizedFlags &&
++            cached.manualFTTransform == fManualFTTransform &&
++            cached.degenerateMatrix == fDegenerateMatrix &&
++            cached.matrix22.xx == fMatrix22.xx &&
++            cached.matrix22.xy == fMatrix22.xy &&
++            cached.matrix22.yx == fMatrix22.yx &&
++            cached.matrix22.yy == fMatrix22.yy) {
++            return 0;
++        }
++    }
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+     FT_Error err = FT_Load_Glyph(fFace, glyphID, flags);
+     if (err == 0 && fManualFTTransform && !(flags & FT_LOAD_IGNORE_TRANSFORM)) {
+         if (fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+@@ -1192,6 +1233,17 @@
+         }
+         FT_Vector_Transform(&fFace->glyph->advance, &fMatrix22);
+     }
++    if (err == 0 && canUseOutlineCache && fFace->glyph != nullptr &&
++        fFace->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
++        auto& cached = fFaceRec->fLastOutline;
++        cached.ftSize = fFTSize;
++        cached.glyphID = glyphID;
++        cached.loadFlags = normalizedFlags;
++        cached.matrix22 = fMatrix22;
++        cached.manualFTTransform = fManualFTTransform;
++        cached.degenerateMatrix = fDegenerateMatrix;
++        cached.valid = true;
++    }
+     return err;
+ }
+ 
+@@ -1309,6 +1361,9 @@
+     // Traverse the glyph graph with a focus on measuring the required bounding box.
+     // The call to computeColrV1GlyphBoundingBox may modify the face.
+     // Reset the face to load the base glyph for metrics.
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+     if (!SkScalerContextFTUtils::computeColrV1GlyphBoundingBox(fFace, glyphID, bounds) ||
+         this->setupSize()) {
+         return false;
+@@ -1520,6 +1575,7 @@
+         canvas.translate(-glyph.left(), -glyph.top());
+ 
+         SkSpan<SkColor> palette(fFaceRec->fSkPalette.get(), fFaceRec->fFTPaletteEntryCount);
++        fFaceRec->fLastOutline.valid = false;
+         if (glyph.extraBits() == ScalerContextBits::COLRv0) {
+ #ifdef FT_COLOR_H
+             fUtils.drawCOLRv0Glyph(fFace, glyph, fLoadGlyphFlags, palette, &canvas);
+@@ -1555,6 +1611,11 @@
+     }
+ 
+     fUtils.generateGlyphImage(fFace, glyph, imageBuffer, *bitmapMatrix, fPreBlend);
++    if (fFaceRec != nullptr &&
++        (glyph.maskFormat() == SkMask::kLCD16_Format ||
++         fFace->glyph->format != FT_GLYPH_FORMAT_OUTLINE)) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+ }
+ 
+ sk_sp<SkDrawable> SkScalerContext_FreeType::generateDrawable(const SkGlyph& glyph) {
+@@ -1569,6 +1630,9 @@
+     if (this->setupSize()) {
+         return nullptr;
+     }
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
+ 
+ #if defined(FT_COLOR_H) || defined(TT_SUPPORT_COLRV1) || defined(FT_CONFIG_OPTION_SVG)
+     if (glyph.extraBits() == ScalerContextBits::COLRv0 ||
+@@ -1828,6 +1892,10 @@
+         return false;
+     }
+ 
++    if (fFaceRec != nullptr) {
++        fFaceRec->fLastOutline.valid = false;
++    }
++
+     if (glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+         const FT_Pos strength = FT_MulFix(face->units_per_EM, face->size->metrics.y_scale)
+                                 / SK_OUTLINE_EMBOLDEN_DIVISOR;

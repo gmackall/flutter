@@ -1,0 +1,16 @@
+--- a/BUILD.gn	2026-12-10 01:05:48.154998052 +0000
++++ b/BUILD.gn	2026-12-10 01:05:48.343492616 +0000
+@@ -55,6 +55,13 @@
+       "-Wno-macro-redefined",
+     ]
+   }
++
++  if (is_android && !is_debug && is_clang) {
++    cflags += [
++      "-O2",
++      "-mno-outline",
++    ]
++  }
+ }
+ 
+ target(default_library_type, "freetype2") {

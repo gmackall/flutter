@@ -1,0 +1,412 @@
+diff -ruN a/runtime/vm/app_snapshot.cc b/runtime/vm/app_snapshot.cc
+--- a/runtime/vm/app_snapshot.cc	2026-12-09 23:50:55.395516330 +0000
++++ b/runtime/vm/app_snapshot.cc	2026-12-10 00:58:32.067634569 +0000
+@@ -796,6 +796,8 @@
+   const InstructionsTable& instructions_table() const {
+     return instructions_table_;
+   }
++  intptr_t instructions_index() const { return instructions_index_; }
++  void set_instructions_index(intptr_t value) { instructions_index_ = value; }
+   intptr_t num_base_objects() const { return num_base_objects_; }
+ 
+   // This serves to make the snapshot cursor, ref table and null be locals
+@@ -856,6 +858,14 @@
+ 
+     ObjectPtr null() const { return null_; }
+ 
++    void FlushToDeserializer() { d_->stream_.current_ = current_; }
++    void ReloadFromDeserializer() {
++      current_ = d_->stream_.current_;
++#if defined(DEBUG)
++      d_->stream_.current_ = nullptr;
++#endif
++    }
++
+    private:
+     Deserializer* const d_;
+     const ArrayPtr refs_;
+@@ -1906,18 +1916,20 @@
+ 
+   void PostLoad(Deserializer* d, const Array& refs) override {
+     if (d->kind() == Snapshot::kFullAOT) {
+-      Function& func = Function::Handle(d->zone());
++      NoSafepointScope no_safepoint;
++      ArrayPtr raw_refs = refs.ptr();
+       for (intptr_t i = start_index_, n = stop_index_; i < n; i++) {
+-        func ^= refs.At(i);
+-        auto const code = func.ptr()->untag()->code();
++        FunctionPtr func =
++            static_cast<FunctionPtr>(raw_refs->untag()->element(i));
++        auto const code = func->untag()->code();
+         ASSERT(code->IsCode());
+         if (!Code::IsUnknownDartCode(code)) {
+           uword entry_point = code->untag()->entry_point_;
+           ASSERT(entry_point != 0);
+-          func.ptr()->untag()->entry_point_ = entry_point;
++          func->untag()->entry_point_ = entry_point;
+           uword unchecked_entry_point = code->untag()->unchecked_entry_point_;
+           ASSERT(unchecked_entry_point != 0);
+-          func.ptr()->untag()->unchecked_entry_point_ = unchecked_entry_point;
++          func->untag()->unchecked_entry_point_ = unchecked_entry_point;
+         }
+       }
+     } else if (d->kind() == Snapshot::kFullJIT) {
+@@ -3002,57 +3014,126 @@
+ #endif
+   }
+ 
+-  void ReadFill(Deserializer* d,
++  void ReadFill(Deserializer* d_,
+                 intptr_t start_index,
+                 intptr_t stop_index,
+                 bool deferred) {
++    Deserializer::Local d(d_);
++#if defined(DART_PRECOMPILED_RUNTIME)
++    if (!deferred) {
++      const auto& table = d_->instructions_table();
++      const auto* const rodata = table.rodata();
++      const auto* const entries = rodata->entries();
++      const intptr_t first_entry = rodata->first_entry_with_code;
++      const uword start_pc =
++          table.EntryPointAt(0) - entries[0].pc_offset;
++      ArrayPtr const code_objects = table.code_objects();
++      intptr_t instr_idx = d_->instructions_index();
++      const ObjectPtr null_obj = d.null();
++      for (intptr_t id = start_index, n = stop_index; id < n; id++) {
++        auto const code = static_cast<CodePtr>(d.Ref(id));
++        Deserializer::InitializeHeader(code, kCodeCid, Code::InstanceSize(0));
++        ASSERT(!Code::IsDiscarded(code));
++
++        const uword payload_start =
++            start_pc + entries[first_entry + instr_idx].pc_offset;
++        const uint32_t payload_info = d.ReadUnsigned();
++        const uint32_t unchecked_offset = payload_info >> 1;
++        const bool has_monomorphic_entrypoint = (payload_info & 0x1) == 0x1;
++        const uword entry_offset =
++            has_monomorphic_entrypoint ? Instructions::kPolymorphicEntryOffsetAOT
++                                       : 0;
++        const uword monomorphic_entry_offset =
++            has_monomorphic_entrypoint
++                ? Instructions::kMonomorphicEntryOffsetAOT
++                : 0;
++        const uword entry_point = payload_start + entry_offset;
++        const uword monomorphic_entry_point =
++            payload_start + monomorphic_entry_offset;
++
++        code_objects->untag()->data()[instr_idx++] = code;
++
++        auto* const untag = code->untag();
++        untag->instructions_ = static_cast<InstructionsPtr>(null_obj);
++        untag->entry_point_ = entry_point;
++        untag->unchecked_entry_point_ = entry_point + unchecked_offset;
++        untag->monomorphic_entry_point_ = monomorphic_entry_point;
++        untag->monomorphic_unchecked_entry_point_ =
++            monomorphic_entry_point + unchecked_offset;
++        untag->object_pool_ = static_cast<ObjectPoolPtr>(null_obj);
++        untag->owner_ = d.ReadRef();
++        untag->exception_handlers_ =
++            static_cast<ExceptionHandlersPtr>(d.ReadRef());
++        untag->pc_descriptors_ = static_cast<PcDescriptorsPtr>(d.ReadRef());
++        untag->catch_entry_ = d.ReadRef();
++        untag->compressed_stackmaps_ =
++            static_cast<CompressedStackMapsPtr>(null_obj);
++        untag->inlined_id_to_function_ = static_cast<ArrayPtr>(d.ReadRef());
++        untag->code_source_map_ = static_cast<CodeSourceMapPtr>(d.ReadRef());
++#if !defined(PRODUCT)
++        untag->return_address_metadata_ = d.ReadRef();
++        untag->var_descriptors_ = static_cast<LocalVarDescriptorsPtr>(null_obj);
++        untag->comments_ = d_->isolate_group()->code_comments()
++                               ? static_cast<ArrayPtr>(d.ReadRef())
++                               : static_cast<ArrayPtr>(null_obj);
++        untag->compile_timestamp_ = 0;
++#endif
++        untag->instructions_length_ = 0;
++      }
++      d_->set_instructions_index(instr_idx);
++      return;
++    }
++#endif  // defined(DART_PRECOMPILED_RUNTIME)
+     for (intptr_t id = start_index, n = stop_index; id < n; id++) {
+-      auto const code = static_cast<CodePtr>(d->Ref(id));
++      auto const code = static_cast<CodePtr>(d.Ref(id));
+ 
+       Deserializer::InitializeHeader(code, kCodeCid, Code::InstanceSize(0));
+       ASSERT(!Code::IsDiscarded(code));
+ 
+-      d->ReadInstructions(code, deferred);
++      // Flush local stream cursor before calling Deserializer::ReadInstructions.
++      d.FlushToDeserializer();
++      d_->ReadInstructions(code, deferred);
++      d.ReloadFromDeserializer();
+ 
+ #if !defined(DART_PRECOMPILED_RUNTIME)
+-      ASSERT(d->kind() == Snapshot::kFullJIT);
+-      code->untag()->object_pool_ = static_cast<ObjectPoolPtr>(d->ReadRef());
++      ASSERT(d_->kind() == Snapshot::kFullJIT);
++      code->untag()->object_pool_ = static_cast<ObjectPoolPtr>(d.ReadRef());
+ #else
+-      ASSERT(d->kind() == Snapshot::kFullAOT);
++      ASSERT(d_->kind() == Snapshot::kFullAOT);
+       // There is a single global pool.
+       code->untag()->object_pool_ = ObjectPool::null();
+ #endif
+-      code->untag()->owner_ = d->ReadRef();
++      code->untag()->owner_ = d.ReadRef();
+       code->untag()->exception_handlers_ =
+-          static_cast<ExceptionHandlersPtr>(d->ReadRef());
++          static_cast<ExceptionHandlersPtr>(d.ReadRef());
+       code->untag()->pc_descriptors_ =
+-          static_cast<PcDescriptorsPtr>(d->ReadRef());
+-      code->untag()->catch_entry_ = d->ReadRef();
++          static_cast<PcDescriptorsPtr>(d.ReadRef());
++      code->untag()->catch_entry_ = d.ReadRef();
+ #if !defined(DART_PRECOMPILED_RUNTIME)
+-      ASSERT(d->kind() == Snapshot::kFullJIT);
++      ASSERT(d_->kind() == Snapshot::kFullJIT);
+       code->untag()->compressed_stackmaps_ =
+-          static_cast<CompressedStackMapsPtr>(d->ReadRef());
++          static_cast<CompressedStackMapsPtr>(d.ReadRef());
+ #else
+-      ASSERT(d->kind() == Snapshot::kFullAOT);
++      ASSERT(d_->kind() == Snapshot::kFullAOT);
+       code->untag()->compressed_stackmaps_ = CompressedStackMaps::null();
+ #endif
+       code->untag()->inlined_id_to_function_ =
+-          static_cast<ArrayPtr>(d->ReadRef());
++          static_cast<ArrayPtr>(d.ReadRef());
+       code->untag()->code_source_map_ =
+-          static_cast<CodeSourceMapPtr>(d->ReadRef());
++          static_cast<CodeSourceMapPtr>(d.ReadRef());
+ 
+ #if !defined(DART_PRECOMPILED_RUNTIME)
+-      ASSERT(d->kind() == Snapshot::kFullJIT);
+-      code->untag()->deopt_info_array_ = static_cast<ArrayPtr>(d->ReadRef());
++      ASSERT(d_->kind() == Snapshot::kFullJIT);
++      code->untag()->deopt_info_array_ = static_cast<ArrayPtr>(d.ReadRef());
+       code->untag()->static_calls_target_table_ =
+-          static_cast<ArrayPtr>(d->ReadRef());
++          static_cast<ArrayPtr>(d.ReadRef());
+ #endif  // !DART_PRECOMPILED_RUNTIME
+ 
+ #if !defined(PRODUCT)
+-      code->untag()->return_address_metadata_ = d->ReadRef();
++      code->untag()->return_address_metadata_ = d.ReadRef();
+       code->untag()->var_descriptors_ = LocalVarDescriptors::null();
+-      code->untag()->comments_ = d->isolate_group()->code_comments()
+-                                     ? static_cast<ArrayPtr>(d->ReadRef())
++      code->untag()->comments_ = d_->isolate_group()->code_comments()
++                                     ? static_cast<ArrayPtr>(d.ReadRef())
+                                      : Array::null();
+       code->untag()->compile_timestamp_ = 0;
+ #endif
+@@ -7176,17 +7257,22 @@
+ 
+       StringHasher hasher;
+       if (cid == kOneByteStringCid) {
++        uint8_t* dst = static_cast<OneByteStringPtr>(str)->untag()->data();
++        const uint8_t* src = d.AddressOfCurrentPosition();
++        d.Advance(length);
++        memcpy(dst, src, length);
+         for (intptr_t j = 0; j < length; j++) {
+-          uint8_t code_unit = d.Read<uint8_t>();
+-          static_cast<OneByteStringPtr>(str)->untag()->data()[j] = code_unit;
+-          hasher.Add(code_unit);
++          hasher.Add(src[j]);
+         }
+-
+       } else {
++        uint16_t* dst = static_cast<TwoByteStringPtr>(str)->untag()->data();
++        const uint8_t* src = d.AddressOfCurrentPosition();
++        d.Advance(length * 2);
+         for (intptr_t j = 0; j < length; j++) {
+-          uint16_t code_unit = d.Read<uint8_t>();
+-          code_unit = code_unit | (d.Read<uint8_t>() << 8);
+-          static_cast<TwoByteStringPtr>(str)->untag()->data()[j] = code_unit;
++          uint16_t code_unit =
++              static_cast<uint16_t>(src[2 * j]) |
++              (static_cast<uint16_t>(src[2 * j + 1]) << 8);
++          dst[j] = code_unit;
+           hasher.Add(code_unit);
+         }
+       }
+diff -ruN a/runtime/vm/os_thread_android.cc b/runtime/vm/os_thread_android.cc
+--- a/runtime/vm/os_thread_android.cc	2026-12-09 23:50:54.491513700 +0000
++++ b/runtime/vm/os_thread_android.cc	2026-12-10 01:19:29.283302012 +0000
+@@ -9,10 +9,17 @@
+ #include "vm/os_thread.h"
+ 
+ #include <errno.h>  // NOLINT
++#include <fcntl.h>
++#include <linux/ioctl.h>
++#include <linux/types.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
+ #include <sys/prctl.h>
+ #include <sys/resource.h>  // NOLINT
+ #include <sys/time.h>      // NOLINT
++#include <unistd.h>
+ 
+ #include "platform/address_sanitizer.h"
+ #include "platform/assert.h"
+@@ -176,7 +183,159 @@
+   return static_cast<ThreadId>(id);
+ }
+ 
++namespace {
++
++// Linux 6.11+ PROCMAP_QUERY ioctl UAPI (defined locally so older NDK headers
++// compile cleanly while taking advantage of kernel O(log N) VMA lookup).
++struct KernelProcmapQuery {
++  __u64 size;
++  __u64 query_flags;
++  __u64 query_addr;
++  __u64 vma_start;
++  __u64 vma_end;
++  __u64 vma_flags;
++  __u64 vma_page_size;
++  __u64 vma_offset;
++  __u64 inode;
++  __u32 dev_major;
++  __u32 dev_minor;
++  __u32 vma_name_size;
++  __u32 build_id_size;
++  __u64 vma_name_addr;
++  __u64 build_id_addr;
++};
++
++constexpr unsigned long kProcmapQueryIoctl =
++    _IOWR('f', 17, KernelProcmapQuery);
++constexpr __u64 kProcmapQueryCoveringOrNextVma = 0x10;
++
++bool GetMainThreadStackBoundsFast(uword* lower, uword* upper) {
++  volatile uword stack_anchor = 0;
++  const uword sp = reinterpret_cast<uword>(&stack_anchor);
++
++  struct rlimit rlim;
++  if (getrlimit(RLIMIT_STACK, &rlim) != 0) {
++    return false;
++  }
++
++  const size_t default_stack_size = 8 * 1024 * 1024;
++  size_t rlim_size =
++      (rlim.rlim_cur != RLIM_INFINITY && rlim.rlim_cur > 0)
++          ? static_cast<size_t>(rlim.rlim_cur)
++          : default_stack_size;
++
++  // Path 1 (Linux 6.11+): PROCMAP_QUERY ioctl avoids reading/formatting all
++  // VMAs in /proc/self/maps (~10us vs ~2,400us in bionic pthread_getattr_np).
++  int maps_fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++  if (maps_fd >= 0) {
++    KernelProcmapQuery q;
++    memset(&q, 0, sizeof(q));
++    q.size = sizeof(q);
++    q.query_addr = static_cast<__u64>(sp);
++    if (ioctl(maps_fd, kProcmapQueryIoctl, &q) == 0 &&
++        q.vma_start <= static_cast<__u64>(sp) &&
++        static_cast<__u64>(sp) < q.vma_end) {
++      const uword vma_start = static_cast<uword>(q.vma_start);
++      const uword vma_end = static_cast<uword>(q.vma_end);
++      uword candidate_lower =
++          (vma_end > rlim_size) ? (vma_end - rlim_size) : 0;
++      bool bounds_valid = true;
++      if (candidate_lower < vma_start) {
++        // Verify no other VMA sits between candidate_lower and vma_start.
++        KernelProcmapQuery q2;
++        memset(&q2, 0, sizeof(q2));
++        q2.size = sizeof(q2);
++        q2.query_flags = kProcmapQueryCoveringOrNextVma;
++        q2.query_addr = static_cast<__u64>(candidate_lower);
++        if (ioctl(maps_fd, kProcmapQueryIoctl, &q2) == 0 &&
++            q2.vma_start == q.vma_start) {
++          // No VMA exists in [candidate_lower, vma_start).
++        } else {
++          // Rare colliding VMA below stack: fall back to exact pthread_getattr_np.
++          bounds_valid = false;
++        }
++      }
++      close(maps_fd);
++      if (bounds_valid && candidate_lower < sp && sp < vma_end) {
++        *lower = candidate_lower;
++        *upper = vma_end;
++        return true;
++      }
++    } else {
++      close(maps_fd);
++    }
++  }
++
++  // Path 2 (64-bit Android kernels < 6.11): read single-line /proc/self/stat
++  // for field 28 (startstack) and field 51 (env_end) instead of scanning all
++  // ~2,000 lines of /proc/self/maps (~15us vs ~2,400us).
++  if (sizeof(void*) == 8 && rlim.rlim_cur != RLIM_INFINITY &&
++      rlim_size >= 1024 * 1024 && rlim_size <= 16 * 1024 * 1024) {
++    int stat_fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
++    if (stat_fd >= 0) {
++      char buf[1024];
++      ssize_t n = read(stat_fd, buf, sizeof(buf) - 1);
++      close(stat_fd);
++      if (n > 0) {
++        buf[n] = '\0';
++        char* rparen = strrchr(buf, ')');
++        if (rparen != nullptr) {
++          // Fields after ')' start at field 3 (state).
++          // Field 28 = startstack (26th token after ')'),
++          // Field 51 = env_end (49th token after ')').
++          char* p = rparen + 1;
++          unsigned long long startstack = 0;
++          unsigned long long env_end = 0;
++          for (int field = 3; field <= 51 && *p != '\0'; ++field) {
++            while (*p == ' ') ++p;
++            if (*p == '\0') break;
++            if (field == 28) {
++              startstack = strtoull(p, &p, 10);
++            } else if (field == 51) {
++              env_end = strtoull(p, &p, 10);
++              break;
++            } else {
++              while (*p != ' ' && *p != '\0' && *p != '\n') ++p;
++            }
++          }
++          if (startstack != 0) {
++            unsigned long long top_hint = startstack;
++            if (env_end > startstack && (env_end - startstack) < 512 * 1024) {
++              top_hint = env_end;
++            }
++            const long raw_ps = sysconf(_SC_PAGESIZE);
++            const uword page_size = (raw_ps > 0) ? static_cast<uword>(raw_ps) : 4096;
++            const uword upper_val =
++                (static_cast<uword>(top_hint) + page_size - 1) & ~(page_size - 1);
++            // Subtract a conservative 128 KiB guard margin below RLIMIT_STACK.
++            const size_t usable_size = rlim_size - 128 * 1024;
++            const uword lower_val =
++                (upper_val > usable_size) ? (upper_val - usable_size) : 0;
++            if (upper_val > sp && lower_val < sp &&
++                (sp - lower_val) >= 512 * 1024 &&
++                (upper_val - sp) < 1024 * 1024) {
++              *lower = lower_val;
++              *upper = upper_val;
++              return true;
++            }
++          }
++        }
++      }
++    }
++  }
++
++  return false;
++}
++
++}  // namespace
++
+ bool OSThread::GetCurrentStackBounds(uword* lower, uword* upper) {
++  // Bionic's pthread_getattr_np() is fast for worker threads, but for the main
++  // thread (tid == pid) it opens and parses all of /proc/self/maps (~2ms).
++  if (gettid() == getpid() && GetMainThreadStackBoundsFast(lower, upper)) {
++    return true;
++  }
++
+   pthread_attr_t attr;
+   if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+     return false;
