@@ -75,6 +75,8 @@ public final class ApplicationInfoLoader {
             appInfo.metaData,
             FlutterEngineFlags.FLUTTER_ASSETS_DIR.metadataKey,
             FlutterEngineFlags.DEPRECATED_FLUTTER_ASSETS_DIR.metadataKey),
-        appInfo.nativeLibraryDir);
+        appInfo.nativeLibraryDir,
+        /* hasApplicationMetaData= */ true,
+        appInfo.metaData);
   }
 }

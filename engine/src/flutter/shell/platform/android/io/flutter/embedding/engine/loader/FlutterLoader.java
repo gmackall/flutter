@@ -15,6 +15,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.DisplayMetrics;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -346,12 +348,19 @@ public class FlutterLoader {
       // Add engine flags provided by metadata in the application manifest. These settings will take
       // precedent over any defaults set below, but will be overridden if additionally set by the
       // command line.
-      ApplicationInfo applicationInfo =
-          applicationContext
-              .getPackageManager()
-              .getApplicationInfo(
-                  applicationContext.getPackageName(), PackageManager.GET_META_DATA);
-      Bundle applicationMetaData = applicationInfo.metaData;
+      // Reuse application metadata already loaded in startInitialization() to
+      // avoid a redundant PackageManager.getApplicationInfo Binder IPC.
+      Bundle applicationMetaData;
+      if (flutterApplicationInfo != null && flutterApplicationInfo.hasApplicationMetaData) {
+        applicationMetaData = flutterApplicationInfo.applicationMetaData;
+      } else {
+        ApplicationInfo applicationInfo =
+            applicationContext
+                .getPackageManager()
+                .getApplicationInfo(
+                    applicationContext.getPackageName(), PackageManager.GET_META_DATA);
+        applicationMetaData = applicationInfo.metaData;
+      }
       boolean oldGenHeapSizeSet = false;
       boolean isLeakVMSet = false;
 
@@ -575,12 +584,26 @@ public class FlutterLoader {
       }
 
       if (!oldGenHeapSizeSet) {
-        // Default to half of total memory.
-        ActivityManager activityManager =
-            (ActivityManager) applicationContext.getSystemService(Context.ACTIVITY_SERVICE);
-        ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
-        activityManager.getMemoryInfo(memInfo);
-        int oldGenHeapSizeMegaBytes = (int) (memInfo.totalMem / 1e6 / 2);
+        // Default to half of total memory. Read via Os.sysconf() to avoid a
+        // synchronous ActivityManager.getMemoryInfo() Binder IPC on startup.
+        long totalMemBytes = -1;
+        try {
+          long physPages = Os.sysconf(OsConstants._SC_PHYS_PAGES);
+          long pageSize = Os.sysconf(OsConstants._SC_PAGE_SIZE);
+          if (physPages > 0 && pageSize > 0) {
+            totalMemBytes = physPages * pageSize;
+          }
+        } catch (Throwable ignored) {
+          // Fall back to ActivityManager below.
+        }
+        if (totalMemBytes <= 0) {
+          ActivityManager activityManager =
+              (ActivityManager) applicationContext.getSystemService(Context.ACTIVITY_SERVICE);
+          ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
+          activityManager.getMemoryInfo(memInfo);
+          totalMemBytes = memInfo.totalMem;
+        }
+        int oldGenHeapSizeMegaBytes = (int) (totalMemBytes / 1e6 / 2);
         shellArgs.add(
             FlutterEngineFlags.OLD_GEN_HEAP_SIZE.engineArgument + oldGenHeapSizeMegaBytes);
       }

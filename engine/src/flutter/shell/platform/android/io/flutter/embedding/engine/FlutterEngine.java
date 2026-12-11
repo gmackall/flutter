@@ -337,14 +337,19 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     this.engineId = nextEngineId++;
     idToEngine.put(engineId, this);
 
-    AssetManager assetManager;
-    try {
-      assetManager = context.createPackageContext(context.getPackageName(), 0).getAssets();
-    } catch (NameNotFoundException e) {
-      assetManager = context.getAssets();
-    }
-
     FlutterInjector injector = FlutterInjector.instance();
+
+    AssetManager assetManager;
+    if (injector.deferredComponentManager() == null) {
+      Context appContext = context.getApplicationContext();
+      assetManager = (appContext != null ? appContext : context).getAssets();
+    } else {
+      try {
+        assetManager = context.createPackageContext(context.getPackageName(), 0).getAssets();
+      } catch (NameNotFoundException e) {
+        assetManager = context.getAssets();
+      }
+    }
 
     if (flutterJNI == null) {
       flutterJNI = injector.getFlutterJNIFactory().provideFlutterJNI();

@@ -140,6 +140,16 @@ class IntentUtils {
     return false;
   }
 
+  private static boolean hasExtraSafe(@NonNull Intent intent, @NonNull String key) {
+    try {
+      return intent.hasExtra(key);
+    } catch (RuntimeException e) {
+      // Unparceling untrusted extras can throw BadParcelableException; fall through
+      // to isIntentSelfSent() so untrusted intents are rejected cleanly.
+      return true;
+    }
+  }
+
   /**
    * Safe accessors for intent extras that automatically check the intent is self-sent. If the
    * intent is not self-sent, these return null or default values.
@@ -147,7 +157,7 @@ class IntentUtils {
   @Nullable
   public static String safeGetStringExtra(@NonNull Activity activity, @NonNull String key) {
     Intent intent = activity.getIntent();
-    if (intent == null || !isIntentSelfSent(activity)) {
+    if (intent == null || !hasExtraSafe(intent, key) || !isIntentSelfSent(activity)) {
       return null;
     }
     return intent.getStringExtra(key);
@@ -157,7 +167,7 @@ class IntentUtils {
   public static java.io.Serializable safeGetSerializableExtra(
       @NonNull Activity activity, @NonNull String key) {
     Intent intent = activity.getIntent();
-    if (intent == null || !isIntentSelfSent(activity)) {
+    if (intent == null || !hasExtraSafe(intent, key) || !isIntentSelfSent(activity)) {
       return null;
     }
     return intent.getSerializableExtra(key);

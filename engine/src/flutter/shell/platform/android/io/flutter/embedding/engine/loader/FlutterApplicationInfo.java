@@ -4,6 +4,9 @@
 
 package io.flutter.embedding.engine.loader;
 
+import android.os.Bundle;
+import androidx.annotation.Nullable;
+
 /** Encapsulates all the information that Flutter needs from application manifest. */
 public final class FlutterApplicationInfo {
   private static final String DEFAULT_AOT_SHARED_LIBRARY_NAME = "libapp.so";
@@ -18,6 +21,8 @@ public final class FlutterApplicationInfo {
   public final String domainNetworkPolicy = "";
   public final String nativeLibraryDir;
   final boolean automaticallyRegisterPlugins = true;
+  final boolean hasApplicationMetaData;
+  @Nullable final Bundle applicationMetaData;
 
   public FlutterApplicationInfo(
       String aotSharedLibraryName,
@@ -25,6 +30,24 @@ public final class FlutterApplicationInfo {
       String isolateSnapshotData,
       String flutterAssetsDir,
       String nativeLibraryDir) {
+    this(
+        aotSharedLibraryName,
+        vmSnapshotData,
+        isolateSnapshotData,
+        flutterAssetsDir,
+        nativeLibraryDir,
+        /* hasApplicationMetaData= */ false,
+        /* applicationMetaData= */ null);
+  }
+
+  FlutterApplicationInfo(
+      String aotSharedLibraryName,
+      String vmSnapshotData,
+      String isolateSnapshotData,
+      String flutterAssetsDir,
+      String nativeLibraryDir,
+      boolean hasApplicationMetaData,
+      @Nullable Bundle applicationMetaData) {
     this.aotSharedLibraryName =
         aotSharedLibraryName == null ? DEFAULT_AOT_SHARED_LIBRARY_NAME : aotSharedLibraryName;
     this.vmSnapshotData = vmSnapshotData == null ? DEFAULT_VM_SNAPSHOT_DATA : vmSnapshotData;
@@ -33,5 +56,7 @@ public final class FlutterApplicationInfo {
     this.flutterAssetsDir =
         flutterAssetsDir == null ? DEFAULT_FLUTTER_ASSETS_DIR : flutterAssetsDir;
     this.nativeLibraryDir = nativeLibraryDir;
+    this.hasApplicationMetaData = hasApplicationMetaData;
+    this.applicationMetaData = applicationMetaData;
   }
 }
