@@ -96,6 +96,7 @@ public class FlutterRenderer implements TextureRegistry {
   @NonNull private final FlutterJNI flutterJNI;
   @NonNull private final AtomicLong nextTextureId = new AtomicLong(0L);
   @Nullable private Surface surface;
+  private boolean prewarmSurfaceRequested = false;
   private boolean isDisplayingFlutterUi = false;
   @Nullable private ViewportMetrics lastSentViewportMetrics;
   private final Handler handler = new Handler();
@@ -1172,7 +1173,24 @@ public class FlutterRenderer implements TextureRegistry {
     if (surface != null || width <= 0 || height <= 0) {
       return;
     }
+    prewarmSurfaceRequested = true;
     flutterJNI.prewarmSurface(width, height);
+  }
+
+  /** Returns true if a prewarmed surface was requested and no real surface is attached yet. */
+  public boolean isPrewarmSurfaceRequested() {
+    return prewarmSurfaceRequested && surface == null;
+  }
+
+  /**
+   * Flushes already-queued UI startup tasks and, when a prewarmed surface is active, builds and
+   * submits the first frame before Choreographer lays out and attaches the surface.
+   */
+  public void flushPrewarmFrameTasks() {
+    if (!prewarmSurfaceRequested || surface != null) {
+      return;
+    }
+    flutterJNI.flushPrewarmFrameTasks();
   }
 
   /**
@@ -1201,6 +1219,7 @@ public class FlutterRenderer implements TextureRegistry {
     }
 
     this.surface = surface;
+    prewarmSurfaceRequested = false;
 
     if (onlySwap) {
       // In the swap case we are just swapping the surface that we render to.
@@ -1220,6 +1239,7 @@ public class FlutterRenderer implements TextureRegistry {
    */
   public void swapSurface(@NonNull Surface surface) {
     this.surface = surface;
+    prewarmSurfaceRequested = false;
     flutterJNI.onSurfaceWindowChanged(surface);
   }
 
@@ -1258,6 +1278,7 @@ public class FlutterRenderer implements TextureRegistry {
       isDisplayingFlutterUi = false;
       surface = null;
     }
+    prewarmSurfaceRequested = false;
   }
 
   private void translateFeatureBounds(int[] displayFeatureBounds, int offset, Rect bounds) {

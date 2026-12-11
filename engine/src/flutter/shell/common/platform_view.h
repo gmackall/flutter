@@ -193,6 +193,18 @@ class PlatformView {
     ///
     virtual bool OnPlatformViewEnsureFrameSubmitted() { return false; }
 
+    //--------------------------------------------------------------------------
+    /// @brief      Flushes already-queued UI startup tasks on the platform
+    ///             thread and, when a prewarmed surface is active and ready for
+    ///             the current viewport metrics, begins the first frame
+    ///             synchronously so rasterization overlaps window creation.
+    ///
+    /// @param[in]  flush_tasks  Optional embedder callback that drains expired
+    ///                          tasks on the current thread's message loop.
+    ///
+    virtual void OnPlatformViewFlushPrewarmFrameTasks(
+        const fml::closure& flush_tasks) {}
+
     /// @brief  Allocate resources for a new non-implicit view and inform
     ///         Dart about the view, and on success, schedules a new frame.
     ///
@@ -739,6 +751,16 @@ class PlatformView {
   ///             the rendering surface was created.
   ///
   bool EnsureFrameSubmitted();
+
+  //----------------------------------------------------------------------------
+  /// @brief      Flushes already-queued UI startup tasks on the platform thread
+  ///             and begins the first frame onto an active prewarmed surface
+  ///             before the native window is added.
+  ///
+  /// @param[in]  flush_tasks  Optional embedder callback that drains expired
+  ///                          tasks on the current thread's message loop.
+  ///
+  void FlushPrewarmFrameTasks(const fml::closure& flush_tasks);
 
   /// @brief  Used by embedders to notify the shell of a new non-implicit view.
   ///

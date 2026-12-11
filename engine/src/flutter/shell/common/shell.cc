@@ -1409,6 +1409,59 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted() {
 }
 
 // |PlatformView::Delegate|
+void Shell::OnPlatformViewFlushPrewarmFrameTasks(
+    const fml::closure& flush_tasks) {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  if (!engine_ ||
+      !prewarmed_surface_->requested.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const uint64_t expected_metrics_gen =
+      prewarmed_surface_->metrics_generation.load(std::memory_order_acquire);
+  if (expected_metrics_gen == 0 ||
+      prewarmed_surface_->committed_generation.load(
+          std::memory_order_acquire) == expected_metrics_gen) {
+    return;
+  }
+
+  if (!task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
+      Dart_CurrentIsolate() != nullptr) {
+    return;
+  }
+
+  TRACE_EVENT0("flutter", "Shell::OnPlatformViewFlushPrewarmFrameTasks");
+
+  auto weak_self = weak_factory_.GetWeakPtr();
+  if (flush_tasks) {
+    flush_tasks();
+  }
+
+  if (!weak_self || !engine_ ||
+      !prewarmed_surface_->requested.load(std::memory_order_acquire) ||
+      !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
+      Dart_CurrentIsolate() != nullptr) {
+    return;
+  }
+
+  const uint64_t current_metrics_gen =
+      prewarmed_surface_->metrics_generation.load(std::memory_order_acquire);
+  if (current_metrics_gen == 0 ||
+      prewarmed_surface_->ui_applied_generation != current_metrics_gen ||
+      prewarmed_surface_->committed_generation.load(
+          std::memory_order_acquire) == current_metrics_gen) {
+    return;
+  }
+
+  if (!engine_->BeginScheduledFrameNow()) {
+    engine_->ScheduleFrame();
+    engine_->BeginScheduledFrameNow();
+  }
+}
+
+// |PlatformView::Delegate|
 void Shell::OnPlatformViewScheduleFrame() {
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewScheduleFrame");
   FML_DCHECK(is_set_up_);

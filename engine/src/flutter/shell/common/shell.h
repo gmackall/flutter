@@ -688,6 +688,10 @@ class Shell final : public PlatformView::Delegate,
   bool OnPlatformViewEnsureFrameSubmitted() override;
 
   // |PlatformView::Delegate|
+  void OnPlatformViewFlushPrewarmFrameTasks(
+      const fml::closure& flush_tasks) override;
+
+  // |PlatformView::Delegate|
   void OnPlatformViewAddView(int64_t view_id,
                              const ViewportMetrics& viewport_metrics,
                              AddViewCallback callback) override;

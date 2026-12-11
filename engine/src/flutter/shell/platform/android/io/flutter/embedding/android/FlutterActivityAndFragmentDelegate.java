@@ -13,6 +13,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -704,9 +706,32 @@ import java.util.List;
     if (flutterEngine != null) {
       updateSystemUiOverlays();
       flutterEngine.getPlatformViewsController().onResume();
+      schedulePrewarmFrameFlush();
     } else {
       Log.w(TAG, "onPostResume() invoked before FlutterFragment was attached to an Activity.");
     }
+  }
+
+  private void schedulePrewarmFrameFlush() {
+    final FlutterEngine engine = flutterEngine;
+    if (engine == null
+        || engine.getRenderer() == null
+        || !engine.getRenderer().isPrewarmSurfaceRequested()) {
+      return;
+    }
+    // Post at the front of the main Looper queue so ActivityThread.handleResumeActivity()
+    // finishes wm.addView(decor, l) (and schedules the first Choreographer VSync) without
+    // delay, then our flush runs immediately upon return—strictly ahead of ViewRootImpl's
+    // sync barrier and Choreographer#doFrame. This gives 1.ui the full wm.addView() window
+    // to finish isolate merge, builds Frame 1 in one uninterrupted pass, and overlaps
+    // GPURasterizer::Draw with ViewRootImpl.relayoutWindow().
+    new Handler(Looper.getMainLooper())
+        .postAtFrontOfQueue(
+            () -> {
+              if (flutterEngine == engine && engine.getRenderer() != null) {
+                engine.getRenderer().flushPrewarmFrameTasks();
+              }
+            });
   }
 
   /**

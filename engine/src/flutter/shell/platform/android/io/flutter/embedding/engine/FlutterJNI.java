@@ -1088,6 +1088,22 @@ public class FlutterJNI {
   private native boolean nativeEnsureFrameSubmitted(long nativeShellHolderId);
 
   /**
+   * Flushes already-queued UI startup tasks on the main thread and, if a prewarmed surface is
+   * active and ready for the current viewport metrics, builds and submits the first frame before
+   * Android adds the window.
+   */
+  @UiThread
+  public void flushPrewarmFrameTasks() {
+    ensureRunningOnMainThread();
+    if (!isAttached()) {
+      return;
+    }
+    nativeFlushPrewarmFrameTasks(nativeShellHolderId);
+  }
+
+  private native void nativeFlushPrewarmFrameTasks(long nativeShellHolderId);
+
+  /**
    * Unregisters a texture that was registered with {@link #registerTexture(long,
    * SurfaceTextureWrapper)}.
    */

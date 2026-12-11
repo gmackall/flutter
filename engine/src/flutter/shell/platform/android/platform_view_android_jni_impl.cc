@@ -624,6 +624,12 @@ static jboolean EnsureFrameSubmitted(JNIEnv* env,
              : JNI_FALSE;
 }
 
+static void FlushPrewarmFrameTasks(JNIEnv* env,
+                                   jobject jcaller,
+                                   jlong shell_holder) {
+  ANDROID_SHELL_HOLDER->FlushPrewarmFrameTasks();
+}
+
 static void InvokePlatformMessageResponseCallback(JNIEnv* env,
                                                   jobject jcaller,
                                                   jlong shell_holder,
@@ -916,6 +922,11 @@ bool RegisterApi(JNIEnv* env) {
           .name = "nativeEnsureFrameSubmitted",
           .signature = "(J)Z",
           .fnPtr = reinterpret_cast<void*>(&EnsureFrameSubmitted),
+      },
+      {
+          .name = "nativeFlushPrewarmFrameTasks",
+          .signature = "(J)V",
+          .fnPtr = reinterpret_cast<void*>(&FlushPrewarmFrameTasks),
       },
       {
           .name = "nativeUnregisterTexture",
