@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -14,7 +15,9 @@
 #include "impeller/core/formats.h"
 #include "impeller/renderer/backend/vulkan/command_pool_vk.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
+#include "impeller/renderer/backend/vulkan/render_pass_builder_vk.h"
 #include "impeller/renderer/backend/vulkan/test/mock_vulkan.h"
+#include "impeller/renderer/render_target.h"
 #include "vulkan/vulkan_core.h"
 
 namespace impeller {
@@ -299,6 +302,54 @@ TEST(ContextVKTest, WarmUpFunctionCreatesRenderPass) {
   auto functions = GetMockVulkanFunctions(context->GetDevice());
   ASSERT_TRUE(std::find(functions->begin(), functions->end(),
                         "vkCreateRenderPass") != functions->end());
+}
+
+TEST(ContextVKTest, RenderPassCacheDeduplicatesIdenticalPasses) {
+  const std::shared_ptr<ContextVK> context = MockVulkanContextBuilder().Build();
+  context->SetOffscreenFormat(PixelFormat::kR8G8B8A8UNormInt);
+  context->InitializeCommonlyUsedShadersIfNeeded();
+
+  const auto& caps = context->GetCapabilities();
+  const auto& stencil_config = RenderTarget::kDefaultStencilAttachmentConfig;
+  RenderPassBuilderVK onscreen_builder;
+  onscreen_builder.SetColorAttachment(
+      0u, caps->GetDefaultColorFormat(), SampleCount::kCount4,
+      LoadAction::kClear, StoreAction::kMultisampleResolve,
+      vk::ImageLayout::eUndefined, /*is_swapchain=*/true);
+  if (caps->GetDefaultDepthStencilFormat() != PixelFormat::kUnknown) {
+    onscreen_builder.SetDepthStencilAttachment(
+        caps->GetDefaultDepthStencilFormat(), SampleCount::kCount4,
+        stencil_config.load_action, stencil_config.store_action);
+  }
+
+  auto functions = GetMockVulkanFunctions(context->GetDevice());
+  const size_t creates_before = std::count(
+      functions->begin(), functions->end(), "vkCreateRenderPass");
+
+  auto pass1 = context->GetOrCreateRenderPass(onscreen_builder, "Onscreen1");
+  auto pass2 = context->GetOrCreateRenderPass(onscreen_builder, "Onscreen2");
+  ASSERT_NE(pass1, nullptr);
+  ASSERT_EQ(pass1.get(), pass2.get());
+
+  // Both lookups must hit the render pass pre-warmed by
+  // InitializeCommonlyUsedShadersIfNeeded().
+  const size_t creates_after_hit = std::count(
+      functions->begin(), functions->end(), "vkCreateRenderPass");
+  EXPECT_EQ(creates_before, creates_after_hit);
+
+  // A different attachment spec must create a distinct render pass.
+  RenderPassBuilderVK single_sample_builder;
+  single_sample_builder.SetColorAttachment(
+      0u, caps->GetDefaultColorFormat(), SampleCount::kCount1,
+      LoadAction::kLoad, StoreAction::kStore, vk::ImageLayout::eGeneral,
+      /*is_swapchain=*/false);
+  auto pass3 =
+      context->GetOrCreateRenderPass(single_sample_builder, "SingleSample");
+  ASSERT_NE(pass3, nullptr);
+  EXPECT_NE(pass3.get(), pass1.get());
+  const size_t creates_after_miss = std::count(
+      functions->begin(), functions->end(), "vkCreateRenderPass");
+  EXPECT_EQ(creates_after_miss, creates_before + 1u);
 }
 
 TEST(ContextVKTest, FatalMissingValidations) {
