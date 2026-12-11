@@ -275,5 +275,76 @@ TEST(PipelineCompileQueueVulkanTest, DestructorFinishesPendingJobs) {
   EXPECT_EQ(executed, 1);
 }
 
+TEST(PipelineCompileQueueVulkanTest,
+     HighPriorityWaveCompletesBeforeLowPriorityWaveAndNotifiesDrained) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; });
+  ASSERT_NE(queue, nullptr);
+
+  std::vector<std::string> order;
+  for (int i = 0; i < 3; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("H" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&order, label = std::string(d.GetLabel())]() { order.push_back(label); },
+        /*low_priority=*/false));
+  }
+  for (int i = 0; i < 4; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("L" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&order, label = std::string(d.GetLabel())]() { order.push_back(label); },
+        /*low_priority=*/true));
+  }
+
+  runner->RunAll();
+  ASSERT_EQ(order.size(), 7u);
+  EXPECT_EQ(order[0], "H0");
+  EXPECT_EQ(order[1], "H1");
+  EXPECT_EQ(order[2], "H2");
+  EXPECT_EQ(order[3], "L0");
+  EXPECT_EQ(order[4], "L1");
+  EXPECT_EQ(order[5], "L2");
+  EXPECT_EQ(order[6], "L3");
+  EXPECT_EQ(drained_calls, 1);
+}
+
+TEST(PipelineCompileQueueVulkanTest,
+     PerformJobEagerlyStealsFromLowPriorityAndWakesWave2) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; });
+  ASSERT_NE(queue, nullptr);
+
+  PipelineDescriptor h0;
+  h0.SetLabel("H0");
+  PipelineDescriptor l0;
+  l0.SetLabel("L0");
+  PipelineDescriptor l1;
+  l1.SetLabel("L1");
+
+  std::vector<std::string> order;
+  ASSERT_TRUE(queue->PostJobForDescriptor(
+      h0, [&order]() { order.push_back("H0"); }, /*low_priority=*/false));
+  ASSERT_TRUE(queue->PostJobForDescriptor(
+      l0, [&order]() { order.push_back("L0"); }, /*low_priority=*/true));
+  ASSERT_TRUE(queue->PostJobForDescriptor(
+      l1, [&order]() { order.push_back("L1"); }, /*low_priority=*/true));
+
+  // Elevate L1 directly, then elevate H0 before runner drains.
+  queue->PerformJobEagerly(l1);
+  queue->PerformJobEagerly(h0);
+  runner->RunAll();
+
+  ASSERT_EQ(order.size(), 3u);
+  EXPECT_EQ(order[0], "L1");
+  EXPECT_EQ(order[1], "H0");
+  EXPECT_EQ(order[2], "L0");
+  EXPECT_EQ(drained_calls, 1);
+}
+
 }  // namespace testing
 }  // namespace impeller
