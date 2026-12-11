@@ -4,7 +4,20 @@
 
 #include "flutter/runtime/dart_snapshot.h"
 
+#include <mutex>
 #include <sstream>
+
+#if defined(OS_ANDROID) || defined(__ANDROID__)
+#include <dlfcn.h>
+#include <elf.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#endif
 
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/native_library.h"
@@ -75,29 +88,121 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
   }
 
   // Look in application specified native library if specified.
+  // Cache resolved NativeLibrary handles by path so VM/Isolate data &
+  // instructions lookups across Prewarm + Shell::Create don't repeat dlopen().
+  static std::mutex cached_libs_mutex;
+  static std::vector<std::pair<std::string, fml::RefPtr<fml::NativeLibrary>>>*
+      cached_libs = new std::vector<
+          std::pair<std::string, fml::RefPtr<fml::NativeLibrary>>>();
   for (const std::string& path : native_library_paths) {
     if (path.empty()) {
       continue;
     }
-    auto native_library = fml::NativeLibrary::Create(path.c_str());
+    fml::RefPtr<fml::NativeLibrary> native_library;
+    {
+      std::lock_guard<std::mutex> lock(cached_libs_mutex);
+      for (const auto& entry : *cached_libs) {
+        if (entry.first == path) {
+          native_library = entry.second;
+          break;
+        }
+      }
+    }
     if (!native_library) {
-      auto directory = fml::paths::GetExecutableDirectoryPath();
-      if (directory.first) {
-        std::string path_relative_to_executable =
-            fml::paths::JoinPaths({directory.second, path});
-        native_library =
-            fml::NativeLibrary::Create(path_relative_to_executable.c_str());
-        if (!native_library) {
-          std::string path_relative_to_parent =
-              fml::paths::JoinPaths({directory.second, "..", path});
+      native_library = fml::NativeLibrary::Create(path.c_str());
+      if (!native_library) {
+        auto directory = fml::paths::GetExecutableDirectoryPath();
+        if (directory.first) {
+          std::string path_relative_to_executable =
+              fml::paths::JoinPaths({directory.second, path});
           native_library =
-              fml::NativeLibrary::Create(path_relative_to_parent.c_str());
+              fml::NativeLibrary::Create(path_relative_to_executable.c_str());
+          if (!native_library) {
+            std::string path_relative_to_parent =
+                fml::paths::JoinPaths({directory.second, "..", path});
+            native_library =
+                fml::NativeLibrary::Create(path_relative_to_parent.c_str());
+          }
+        }
+      }
+      if (native_library) {
+        std::lock_guard<std::mutex> lock(cached_libs_mutex);
+        if (cached_libs->size() < 8) {
+          bool already = false;
+          for (const auto& entry : *cached_libs) {
+            if (entry.first == path) {
+              already = true;
+              break;
+            }
+          }
+          if (!already) {
+            cached_libs->emplace_back(path, native_library);
+          }
         }
       }
     }
     auto symbol_mapping = std::make_unique<const fml::SymbolMapping>(
         native_library, native_library_symbol_name);
     if (symbol_mapping->GetMapping() != nullptr) {
+#if defined(OS_ANDROID) || defined(__ANDROID__)
+      static std::once_flag app_prefetch_once;
+      const void* sym_ptr = symbol_mapping->GetMapping();
+      std::call_once(app_prefetch_once, [sym_ptr]() {
+        Dl_info dli{};
+        if (!dladdr(sym_ptr, &dli) || !dli.dli_fbase) {
+          return;
+        }
+        const auto base = reinterpret_cast<uintptr_t>(dli.dli_fbase);
+        const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(base);
+        if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+            ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
+          return;
+        }
+        const auto* phdrs =
+            reinterpret_cast<const Elf64_Phdr*>(base + ehdr->e_phoff);
+        const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        struct Range {
+          uintptr_t addr;
+          size_t len;
+        };
+        std::array<Range, 4> ranges{};
+        size_t count = 0;
+        constexpr size_t kMaxSegmentPrefetch = 6 * 1024 * 1024;
+        for (uint16_t i = 0; i < ehdr->e_phnum && count < ranges.size(); ++i) {
+          if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_W) == 0) {
+            uintptr_t raw = base + phdrs[i].p_vaddr;
+            uintptr_t aligned = raw & ~(page_size - 1);
+            size_t len = std::min<size_t>(phdrs[i].p_memsz, kMaxSegmentPrefetch) +
+                         (raw - aligned);
+            ranges[count++] = {aligned, len};
+          }
+        }
+        if (count > 0) {
+          // 1us cold-cache probe: skip thread spawn and madvise on warm launches
+          // when libapp.so is already resident in the OS page cache.
+          bool any_cold = false;
+          for (size_t i = 0; i < count; ++i) {
+            const uintptr_t probe =
+                (ranges[i].addr + (ranges[i].len / 2)) & ~(page_size - 1);
+            unsigned char resident = 0;
+            if (mincore(reinterpret_cast<void*>(probe), page_size, &resident) != 0 ||
+                (resident & 1) == 0) {
+              any_cold = true;
+              break;
+            }
+          }
+          if (!any_cold) {
+            return;
+          }
+          std::thread([ranges, count]() {
+            for (size_t i = 0; i < count; ++i) {
+              madvise(reinterpret_cast<void*>(ranges[i].addr), ranges[i].len,
+                      MADV_WILLNEED);
+            }
+          }).detach();
+        }
+      });
+#endif
       return symbol_mapping;
     }
   }
@@ -233,9 +338,9 @@ fml::RefPtr<DartSnapshot> DartSnapshot::IsolateSnapshotFromMappings(
 
 fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
     const Settings& settings) {
-#if DART_SNAPSHOT_STATIC_LINK
+#if DART_SNAPSHOT_STATIC_LINK || FLUTTER_RELEASE
   return nullptr;
-#else  // DART_SNAPSHOT_STATIC_LINK
+#else  // DART_SNAPSHOT_STATIC_LINK || FLUTTER_RELEASE
   if (!Dart_IsPrecompiledRuntime()) {
     return nullptr;
   }

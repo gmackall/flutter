@@ -24,6 +24,13 @@ config("harfbuzz_flags") {
     ]
   }
 
+  if (is_android && !is_debug && is_clang) {
+    cflags += [
+      "-O2",
+      "-mno-outline",
+    ]
+  }
+
   defines = [
     "HAVE_OT",
     "HAVE_ICU",

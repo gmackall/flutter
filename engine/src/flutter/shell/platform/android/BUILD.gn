@@ -90,6 +90,14 @@ shared_library("flutter_shell_native") {
   deps = [ ":flutter_shell_native_src" ]
   ldflags = [ "-Wl,--version-script=" +
               rebase_path("android_exports.lst", root_build_dir) ]
+  if (current_cpu == "arm64" && !is_debug) {
+    inputs += [ "startup_arm64.orderfile" ]
+    ldflags += [
+      "-Wl,--symbol-ordering-file=" +
+          rebase_path("startup_arm64.orderfile", root_build_dir),
+      "-Wl,--no-warn-symbol-ordering",
+    ]
+  }
 }
 
 bin_to_assembly("icudtl_asm") {

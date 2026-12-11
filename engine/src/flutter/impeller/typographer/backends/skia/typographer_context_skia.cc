@@ -4,13 +4,18 @@
 
 #include "impeller/typographer/backends/skia/typographer_context_skia.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 
 #include "flutter/fml/logging.h"
 #include "flutter/fml/trace_event.h"
@@ -44,6 +49,10 @@
 #include "third_party/skia/include/core/SkPaint.h"
 #include "third_party/skia/include/core/SkSize.h"
 #include "third_party/skia/include/core/SkSurface.h"
+#include "third_party/skia/include/core/SkSurfaceProps.h"
+#include "third_party/skia/src/core/SkGlyph.h"        // nogncheck
+#include "third_party/skia/src/core/SkStrike.h"       // nogncheck
+#include "third_party/skia/src/core/SkStrikeSpec.h"   // nogncheck
 
 namespace impeller {
 
@@ -72,22 +81,6 @@ SkPaint::Join ToSkiaJoin(Join join) {
       return SkPaint::Join::kBevel_Join;
   }
   FML_UNREACHABLE();
-}
-
-bool HasLightGlyphs(const GlyphAtlas& atlas,
-                    const std::vector<FontGlyphPair>& new_pairs,
-                    size_t start_index,
-                    size_t end_index) {
-  if (atlas.GetType() != GlyphAtlas::Type::kAlphaBitmap) {
-    return false;
-  }
-  for (size_t i = start_index; i < end_index; i++) {
-    if (new_pairs[i].glyph.properties.tone_or_color ==
-        GlyphProperties::kLightTone) {
-      return true;
-    }
-  }
-  return false;
 }
 
 // Create an A8 bitmap from an color bitmap.
@@ -329,6 +322,60 @@ static void DrawGlyph(SkCanvas* canvas,
   canvas->restore();
 }
 
+/// @brief Pre-rasterized A8 glyph mask from a single unified SkStrike pass.
+struct PreparedAtlasGlyph {
+  sk_sp<SkStrike> strike;
+  const SkGlyph* glyph = nullptr;
+  SkPoint rounding_half_freq = {0, 0};
+  bool is_direct_a8 = false;
+};
+
+static void BlitDirectA8Glyph(uint8_t* dst,
+                              int32_t dst_w,
+                              int32_t dst_h,
+                              size_t dst_row_bytes,
+                              const SkGlyph* g,
+                              SkScalar draw_x,
+                              SkScalar draw_y,
+                              SkPoint half_freq) {
+  if (!g || g->isEmpty() || !g->image()) {
+    return;
+  }
+  int dst_x0 = static_cast<int>(std::floor(draw_x + half_freq.x())) + g->left();
+  int dst_y0 = static_cast<int>(std::floor(draw_y + half_freq.y())) + g->top();
+  int src_x0 = 0;
+  int src_y0 = 0;
+  int copy_w = g->width();
+  int copy_h = g->height();
+  if (dst_x0 < 0) {
+    src_x0 = -dst_x0;
+    copy_w += dst_x0;
+    dst_x0 = 0;
+  }
+  if (dst_y0 < 0) {
+    src_y0 = -dst_y0;
+    copy_h += dst_y0;
+    dst_y0 = 0;
+  }
+  if (dst_x0 + copy_w > dst_w) {
+    copy_w = dst_w - dst_x0;
+  }
+  if (dst_y0 + copy_h > dst_h) {
+    copy_h = dst_h - dst_y0;
+  }
+  if (copy_w <= 0 || copy_h <= 0) {
+    return;
+  }
+  const uint8_t* src_base = static_cast<const uint8_t*>(g->image());
+  const size_t src_stride = g->rowBytes();
+  for (int y = 0; y < copy_h; ++y) {
+    std::memcpy(
+        dst + static_cast<size_t>(dst_y0 + y) * dst_row_bytes + dst_x0,
+        src_base + static_cast<size_t>(src_y0 + y) * src_stride + src_x0,
+        static_cast<size_t>(copy_w));
+  }
+}
+
 /// @brief Batch render to a single surface.
 ///
 /// This is only safe for use when updating a fresh texture.
@@ -341,29 +388,29 @@ static absl::Status BulkUpdateAtlasBitmap(
     HostBuffer& data_host_buffer,
     const std::shared_ptr<Texture>& texture,
     const std::vector<FontGlyphPair>& new_pairs,
+    const std::vector<PreparedAtlasGlyph>& prepared_glyphs,
     size_t start_index,
     size_t end_index) {
   TRACE_EVENT0("impeller", __FUNCTION__);
 
-  bool has_light_glyphs =
-      HasLightGlyphs(atlas, new_pairs, start_index, end_index);
+  // Tight dirty-rect + single-strike direct zero-copy A8 blit into HostBuffer.
+  const ISize tex_size = texture->GetSize();
+  int64_t min_x = tex_size.width;
+  int64_t min_y = tex_size.height;
+  int64_t max_x = 0;
+  int64_t max_y = 0;
 
-  SkBitmap bitmap;
-  bitmap.setInfo(TypographerContextSkia::GetImageInfo(
-      atlas, Size(texture->GetSize()), has_light_glyphs));
-  if (!bitmap.tryAllocPixels()) {
-    return absl::ResourceExhaustedError(
-        "Failed to allocate pixels for glyph atlas bitmap");
-  }
-
-  auto surface = SkSurfaces::WrapPixels(bitmap.pixmap());
-  if (!surface) {
-    return absl::InternalError("Failed to create surface for glyph atlas");
-  }
-  auto canvas = surface->getCanvas();
-  if (!canvas) {
-    return absl::InternalError("Failed to get canvas for glyph atlas");
-  }
+  struct GlyphEntry {
+    size_t pair_index;
+    const FontGlyphPair* pair;
+    Rect pos;
+    Rect bounds;
+    bool is_light_alpha;
+    bool is_direct_a8;
+  };
+  std::vector<GlyphEntry> entries;
+  entries.reserve(end_index - start_index);
+  bool all_direct_a8 = (atlas.GetType() == GlyphAtlas::Type::kAlphaBitmap);
 
   for (size_t i = start_index; i < end_index; i++) {
     const FontGlyphPair& pair = new_pairs[i];
@@ -377,32 +424,284 @@ static absl::Status BulkUpdateAtlasBitmap(
     if (size.IsEmpty()) {
       continue;
     }
+    int64_t left = std::max<int64_t>(0, static_cast<int64_t>(std::floor(pos.GetLeft())) - 1);
+    int64_t top = std::max<int64_t>(0, static_cast<int64_t>(std::floor(pos.GetTop())) - 1);
+    int64_t right = std::min<int64_t>(tex_size.width, static_cast<int64_t>(std::ceil(pos.GetRight())) + 1);
+    int64_t bottom = std::min<int64_t>(tex_size.height, static_cast<int64_t>(std::ceil(pos.GetBottom())) + 1);
+    min_x = std::min(min_x, left);
+    min_y = std::min(min_y, top);
+    max_x = std::max(max_x, right);
+    max_y = std::max(max_y, bottom);
 
-    DrawGlyph(canvas, SkPoint::Make(pos.GetLeft(), pos.GetTop()),
-              pair.scaled_font, pair.glyph, bounds, pair.glyph.properties);
+    bool is_light_alpha =
+        (atlas.GetType() == GlyphAtlas::Type::kAlphaBitmap) &&
+        (pair.glyph.properties.tone_or_color == GlyphProperties::kLightTone);
+    bool direct =
+        (atlas.GetType() == GlyphAtlas::Type::kAlphaBitmap) &&
+        i < prepared_glyphs.size() && prepared_glyphs[i].is_direct_a8 &&
+        std::floor(pos.GetLeft()) == pos.GetLeft() &&
+        std::floor(pos.GetTop()) == pos.GetTop() &&
+        std::floor(bounds.GetLeft()) == bounds.GetLeft() &&
+        std::floor(bounds.GetTop()) == bounds.GetTop();
+    if (!direct) {
+      all_direct_a8 = false;
+    }
+    entries.push_back(
+        GlyphEntry{i, &pair, pos, bounds, is_light_alpha, direct});
   }
 
-  if (has_light_glyphs) {
-    absl::StatusOr<SkBitmap> a8_bitmap = ToA8Bitmap(bitmap);
-    if (!a8_bitmap.ok()) {
-      return a8_bitmap.status();
+  if (entries.empty() || max_x <= min_x || max_y <= min_y) {
+    if (!blit_pass->ConvertTextureToShaderRead(texture)) {
+      return absl::InternalError(
+          "Failed to transition glyph atlas texture to shader read");
     }
-    bitmap = std::move(a8_bitmap).value();
+    return absl::OkStatus();
+  }
+
+  const IRect upload_rect = IRect::MakeLTRB(min_x, min_y, max_x, max_y);
+  const int32_t upload_w = static_cast<int32_t>(upload_rect.GetWidth());
+  const int32_t upload_h = static_cast<int32_t>(upload_rect.GetHeight());
+  const Size upload_size(static_cast<Scalar>(upload_w),
+                         static_cast<Scalar>(upload_h));
+  const size_t bpp = BytesPerPixelForPixelFormat(
+      atlas.GetTexture()->GetTextureDescriptor().format);
+  const size_t row_bytes = static_cast<size_t>(upload_w) * bpp;
+  const size_t upload_bytes = static_cast<size_t>(upload_h) * row_bytes;
+
+  // Fast path: all glyphs have pre-rasterized A8 masks from the unified
+  // CollectNewGlyphs SkStrike pass. Write directly into the staging HostBuffer
+  // with pure sequential memset + memcpy (zero SkBitmap, zero SkCanvas, zero
+  // SkRasterPipelineBlitter, zero extra HostBuffer memmove).
+  if (all_direct_a8 && bpp == 1u) {
+    BufferView buffer_view = data_host_buffer.Emplace(
+        upload_bytes, data_host_buffer.GetMinimumUniformAlignment(),
+        [&](uint8_t* dst) {
+          std::memset(dst, 0, upload_bytes);
+          for (const auto& entry : entries) {
+            const PreparedAtlasGlyph& prep = prepared_glyphs[entry.pair_index];
+            Point sub =
+                SubpixelPositionToPoint(entry.pair->glyph.subpixel_offset);
+            SkScalar draw_x = entry.pos.GetLeft() - static_cast<Scalar>(min_x) -
+                              entry.bounds.GetLeft() + sub.x;
+            SkScalar draw_y = entry.pos.GetTop() - static_cast<Scalar>(min_y) -
+                              entry.bounds.GetTop() + sub.y;
+            BlitDirectA8Glyph(dst, upload_w, upload_h, row_bytes, prep.glyph,
+                              draw_x, draw_y, prep.rounding_half_freq);
+          }
+        });
+    if (!blit_pass->AddCopy(std::move(buffer_view),  //
+                            texture,                 //
+                            upload_rect)) {
+      return absl::InternalError("Failed to encode glyph atlas upload");
+    }
+    return absl::OkStatus();
+  }
+
+  // Always allocate the native atlas pixel format (A8 for kAlphaBitmap,
+  // RGBA_8888 for kColorBitmap) sized strictly to upload_rect.
+  SkBitmap bitmap;
+  bitmap.setInfo(TypographerContextSkia::GetImageInfo(
+                     atlas, upload_size, /*support_light_glyphs=*/false),
+                 row_bytes);
+  if (!bitmap.tryAllocPixels()) {
+    return absl::ResourceExhaustedError(
+        "Failed to allocate pixels for glyph atlas bitmap");
+  }
+  std::memset(bitmap.getPixels(), 0, upload_bytes);
+
+  auto surface = SkSurfaces::WrapPixels(bitmap.pixmap());
+  if (!surface) {
+    return absl::InternalError("Failed to create surface for glyph atlas");
+  }
+  auto canvas = surface->getCanvas();
+  if (!canvas) {
+    return absl::InternalError("Failed to get canvas for glyph atlas");
+  }
+
+  // Group remaining non-direct glyphs by (ScaledFont, GlyphProperties).
+  struct DrawItem {
+    SkGlyphID glyph_id;
+    SkPoint position;
+  };
+  struct DrawBatch {
+    ScaledFont scaled_font;
+    GlyphProperties properties;
+    std::vector<DrawItem> items;
+  };
+  std::vector<DrawBatch> batches;
+  std::vector<const GlyphEntry*> light_entries;
+
+  for (const auto& entry : entries) {
+    if (entry.is_direct_a8 && bpp == 1u) {
+      const PreparedAtlasGlyph& prep = prepared_glyphs[entry.pair_index];
+      Point sub = SubpixelPositionToPoint(entry.pair->glyph.subpixel_offset);
+      SkScalar draw_x = entry.pos.GetLeft() - static_cast<Scalar>(min_x) -
+                        entry.bounds.GetLeft() + sub.x;
+      SkScalar draw_y = entry.pos.GetTop() - static_cast<Scalar>(min_y) -
+                        entry.bounds.GetTop() + sub.y;
+      BlitDirectA8Glyph(static_cast<uint8_t*>(bitmap.getPixels()), upload_w,
+                        upload_h, row_bytes, prep.glyph, draw_x, draw_y,
+                        prep.rounding_half_freq);
+      continue;
+    }
+    if (entry.is_light_alpha) {
+      light_entries.push_back(&entry);
+      continue;
+    }
+    const FontGlyphPair& pair = *entry.pair;
+    Point subpixel_offset = SubpixelPositionToPoint(pair.glyph.subpixel_offset);
+    SkPoint draw_pos = SkPoint::Make(
+        entry.pos.GetLeft() - static_cast<Scalar>(min_x) -
+            entry.bounds.GetLeft() + subpixel_offset.x,
+        entry.pos.GetTop() - static_cast<Scalar>(min_y) -
+            entry.bounds.GetTop() + subpixel_offset.y);
+
+    DrawBatch* target = nullptr;
+    for (auto& batch : batches) {
+      if (ScaledFont::Equal{}(batch.scaled_font, pair.scaled_font) &&
+          GlyphProperties::Equal{}(batch.properties, pair.glyph.properties)) {
+        target = &batch;
+        break;
+      }
+    }
+    if (!target) {
+      batches.push_back(DrawBatch{pair.scaled_font, pair.glyph.properties, {}});
+      target = &batches.back();
+    }
+    target->items.push_back(DrawItem{pair.glyph.glyph.index, draw_pos});
+  }
+
+  std::vector<SkGlyphID> sorted_glyph_ids;
+  std::vector<SkPoint> sorted_positions;
+  for (auto& batch : batches) {
+    // Sort disjoint atlas glyphs by SkGlyphID so subpixel variants (0.0, 0.25,
+    // 0.50, 0.75) hit FreeType's last-outline cache consecutively.
+    std::sort(batch.items.begin(), batch.items.end(),
+              [](const DrawItem& a, const DrawItem& b) {
+                return a.glyph_id < b.glyph_id;
+              });
+    sorted_glyph_ids.clear();
+    sorted_positions.clear();
+    sorted_glyph_ids.reserve(batch.items.size());
+    sorted_positions.reserve(batch.items.size());
+    for (const auto& item : batch.items) {
+      sorted_glyph_ids.push_back(item.glyph_id);
+      sorted_positions.push_back(item.position);
+    }
+    const auto& metrics = batch.scaled_font.font.GetMetrics();
+    SkFont sk_font(
+        TypefaceSkia::Cast(*batch.scaled_font.font.GetTypeface()).GetSkiaTypeface(),
+        metrics.point_size, metrics.scaleX, metrics.skewX);
+    sk_font.setEdging(SkFont::Edging::kAntiAlias);
+    sk_font.setHinting(SkFontHinting::kSlight);
+    sk_font.setEmbolden(metrics.embolden);
+    sk_font.setSubpixel(true);
+    sk_font.setSize(sk_font.getSize() *
+                    static_cast<Scalar>(batch.scaled_font.scale));
+
+    SkColor glyph_color;
+    if (batch.properties.tone_or_color == GlyphProperties::kDarkTone) {
+      glyph_color = SK_ColorBLACK;
+    } else if (batch.properties.tone_or_color == GlyphProperties::kLightTone) {
+      glyph_color = SK_ColorWHITE;
+    } else {
+      FML_DCHECK(std::holds_alternative<Color>(batch.properties.tone_or_color));
+      glyph_color = std::get<Color>(batch.properties.tone_or_color).ToARGB();
+    }
+
+    SkPaint glyph_paint;
+    glyph_paint.setColor(glyph_color);
+    // Destination bitmap is freshly zero-cleared and every packed glyph rect
+    // is disjoint, so kSrcOver produces bit-identical output to kSrc while
+    // hitting Skia's faster kSrcOver A8/RGBA mask blit path.
+    glyph_paint.setBlendMode(SkBlendMode::kSrcOver);
+    if (batch.properties.stroke.has_value()) {
+      const auto& stroke = batch.properties.stroke;
+      glyph_paint.setStroke(true);
+      glyph_paint.setStrokeWidth(stroke->width *
+                                 static_cast<Scalar>(batch.scaled_font.scale));
+      glyph_paint.setStrokeCap(ToSkiaCap(stroke->cap));
+      glyph_paint.setStrokeJoin(ToSkiaJoin(stroke->join));
+      glyph_paint.setStrokeMiter(stroke->miter_limit);
+    }
+
+    canvas->drawGlyphs(sorted_glyph_ids, sorted_positions, SkPoint::Make(0, 0),
+                       sk_font, glyph_paint);
+  }
+
+  // Render light-tone alpha glyphs into a small reusable RGBA_8888 scratch
+  // bitmap so Skia applies light-text gamma/contrast, then copy only each
+  // glyph's alpha channel into the tight A8 atlas bitmap.
+  if (!light_entries.empty()) {
+    std::sort(light_entries.begin(), light_entries.end(),
+              [](const GlyphEntry* a, const GlyphEntry* b) {
+                const auto& fa = a->pair->scaled_font;
+                const auto& fb = b->pair->scaled_font;
+                if (fa.font.GetTypeface().get() != fb.font.GetTypeface().get()) {
+                  return fa.font.GetTypeface().get() < fb.font.GetTypeface().get();
+                }
+                if (fa.font.GetMetrics().point_size != fb.font.GetMetrics().point_size) {
+                  return fa.font.GetMetrics().point_size < fb.font.GetMetrics().point_size;
+                }
+                return a->pair->glyph.glyph.index < b->pair->glyph.glyph.index;
+              });
+    int32_t max_w = 0;
+    int32_t max_h = 0;
+    for (const auto* entry : light_entries) {
+      int32_t w = static_cast<int32_t>(std::ceil(entry->pos.GetWidth())) + 2;
+      int32_t h = static_cast<int32_t>(std::ceil(entry->pos.GetHeight())) + 2;
+      max_w = std::max(max_w, w);
+      max_h = std::max(max_h, h);
+    }
+    SkBitmap scratch;
+    scratch.setInfo(SkImageInfo::Make(max_w, max_h, kRGBA_8888_SkColorType,
+                                      kPremul_SkAlphaType));
+    if (!scratch.tryAllocPixels()) {
+      return absl::ResourceExhaustedError(
+          "Failed to allocate scratch pixels for light glyph");
+    }
+    auto scratch_surface = SkSurfaces::WrapPixels(scratch.pixmap());
+    if (!scratch_surface || !scratch_surface->getCanvas()) {
+      return absl::InternalError(
+          "Failed to create scratch surface for light glyph");
+    }
+    SkCanvas* scratch_canvas = scratch_surface->getCanvas();
+    for (const auto* entry : light_entries) {
+      int32_t gw = static_cast<int32_t>(std::ceil(entry->pos.GetWidth())) + 2;
+      int32_t gh = static_cast<int32_t>(std::ceil(entry->pos.GetHeight())) + 2;
+      // Zero only the sub-rect needed for this glyph.
+      const size_t clear_bytes = static_cast<size_t>(gw) * 4u;
+      for (int32_t y = 0; y < gh; ++y) {
+        std::memset(scratch.getAddr(0, y), 0, clear_bytes);
+      }
+      DrawGlyph(scratch_canvas, SkPoint::Make(1, 1), entry->pair->scaled_font,
+                entry->pair->glyph, entry->bounds,
+                entry->pair->glyph.properties);
+      int64_t dst_x0 = static_cast<int64_t>(std::floor(entry->pos.GetLeft())) - 1 - min_x;
+      int64_t dst_y0 = static_cast<int64_t>(std::floor(entry->pos.GetTop())) - 1 - min_y;
+      int32_t copy_w = std::min<int32_t>(gw, static_cast<int32_t>(upload_rect.GetWidth() - dst_x0));
+      int32_t copy_h = std::min<int32_t>(gh, static_cast<int32_t>(upload_rect.GetHeight() - dst_y0));
+      for (int32_t y = 0; y < copy_h; ++y) {
+        const uint8_t* src_row = static_cast<const uint8_t*>(scratch.getAddr(0, y));
+        uint8_t* dst_row = bitmap.getAddr8(static_cast<int>(dst_x0),
+                                           static_cast<int>(dst_y0 + y));
+        for (int32_t x = 0; x < copy_w; ++x) {
+          dst_row[x] = src_row[x * 4 + 3];
+        }
+      }
+    }
   }
 
   // Writing to a malloc'd buffer and then copying to the staging buffers
   // benchmarks as substantially faster on a number of Android devices.
   BufferView buffer_view = data_host_buffer.Emplace(
       bitmap.getAddr(0, 0),
-      texture->GetSize().Area() *
-          BytesPerPixelForPixelFormat(
-              atlas.GetTexture()->GetTextureDescriptor().format),
+      static_cast<size_t>(upload_rect.GetHeight()) * row_bytes,
       data_host_buffer.GetMinimumUniformAlignment());
 
   if (!blit_pass->AddCopy(std::move(buffer_view),  //
                           texture,                 //
-                          IRect::MakeXYWH(0, 0, texture->GetSize().width,
-                                          texture->GetSize().height))) {
+                          upload_rect)) {
     return absl::InternalError("Failed to encode glyph atlas upload");
   }
   return absl::OkStatus();
@@ -433,9 +732,12 @@ static absl::Status UpdateAtlasBitmap(
     HostBuffer& data_host_buffer,
     const std::shared_ptr<Texture>& texture,
     const std::vector<FontGlyphPair>& new_pairs,
+    const std::vector<PreparedAtlasGlyph>& prepared_glyphs,
     size_t start_index,
     size_t end_index) {
   TRACE_EVENT0("impeller", __FUNCTION__);
+  const size_t bpp = BytesPerPixelForPixelFormat(
+      atlas.GetTexture()->GetTextureDescriptor().format);
 
   for (size_t i = start_index; i < end_index; i++) {
     const FontGlyphPair& pair = new_pairs[i];
@@ -454,6 +756,37 @@ static absl::Status UpdateAtlasBitmap(
     // on each side.
     size.width += 2;
     size.height += 2;
+
+    if (atlas.GetType() == GlyphAtlas::Type::kAlphaBitmap && bpp == 1u &&
+        i < prepared_glyphs.size() && prepared_glyphs[i].is_direct_a8 &&
+        std::floor(bounds.GetLeft()) == bounds.GetLeft() &&
+        std::floor(bounds.GetTop()) == bounds.GetTop()) {
+      const int32_t gw = static_cast<int32_t>(size.width);
+      const int32_t gh = static_cast<int32_t>(size.height);
+      const size_t gbytes = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+      const PreparedAtlasGlyph& prep = prepared_glyphs[i];
+      Point sub = SubpixelPositionToPoint(pair.glyph.subpixel_offset);
+      SkScalar draw_x = 1.0f - bounds.GetLeft() + sub.x;
+      SkScalar draw_y = 1.0f - bounds.GetTop() + sub.y;
+      BufferView buffer_view = data_host_buffer.Emplace(
+          gbytes, data_host_buffer.GetMinimumUniformAlignment(),
+          [&](uint8_t* dst) {
+            std::memset(dst, 0, gbytes);
+            BlitDirectA8Glyph(dst, gw, gh, static_cast<size_t>(gw), prep.glyph,
+                              draw_x, draw_y, prep.rounding_half_freq);
+          });
+      if (!blit_pass->AddCopy(std::move(buffer_view),
+                              texture,
+                              IRect::MakeXYWH(pos.GetLeft() - 1, pos.GetTop() - 1,
+                                              size.width, size.height),
+                              /*label=*/"",
+                              /*mip_level=*/0,
+                              /*slice=*/0,
+                              /*convert_to_read=*/false)) {
+        return absl::InternalError("Failed to encode glyph upload");
+      }
+      continue;
+    }
 
     SkBitmap bitmap;
     bool is_light_glyph =
@@ -516,62 +849,43 @@ static absl::Status UpdateAtlasBitmap(
   return absl::OkStatus();
 }
 
-static Rect ComputeGlyphSize(const SkFont& font,
-                             const SubpixelGlyph& glyph,
-                             Scalar scale) {
-  SkRect scaled_bounds;
-  SkPaint glyph_paint;
-  if (glyph.properties.stroke.has_value()) {
-    glyph_paint.setStroke(true);
-    glyph_paint.setStrokeWidth(glyph.properties.stroke->width * scale);
-    glyph_paint.setStrokeCap(ToSkiaCap(glyph.properties.stroke->cap));
-    glyph_paint.setStrokeJoin(ToSkiaJoin(glyph.properties.stroke->join));
-    glyph_paint.setStrokeMiter(glyph.properties.stroke->miter_limit);
-  }
-  // Get bounds for a single glyph
-  font.getBounds({&glyph.glyph.index, 1}, {&scaled_bounds, 1}, &glyph_paint);
-
-  // Expand the bounds of glyphs at subpixel offsets by 2 in the x direction.
-  Scalar adjustment = 0.0;
-  if (glyph.subpixel_offset != SubpixelPosition::kSubpixel00) {
-    adjustment = 1.0;
-  }
-  return Rect::MakeLTRB(scaled_bounds.fLeft - adjustment, scaled_bounds.fTop,
-                        scaled_bounds.fRight + adjustment,
-                        scaled_bounds.fBottom);
-};
-
-std::pair<std::vector<FontGlyphPair>, std::vector<Rect>>
-TypographerContextSkia::CollectNewGlyphs(
+static std::tuple<std::vector<FontGlyphPair>,
+                  std::vector<Rect>,
+                  std::vector<PreparedAtlasGlyph>>
+CollectAndPrepareNewGlyphs(
     const std::shared_ptr<GlyphAtlas>& atlas,
-    const std::vector<RenderableText>& renderable_texts) {
+    const std::vector<RenderableText>& renderable_texts,
+    bool prepare_masks) {
   std::vector<FontGlyphPair> new_glyphs;
   std::vector<Rect> glyph_sizes;
+  std::vector<PreparedAtlasGlyph> prepared_glyphs;
+
+  // Batch per unique (ScaledFont, GlyphProperties) across all runs. For A8
+  // non-stroked glyphs, resolve canonical subpixel-0 bounds AND rasterize all
+  // subpixel variants per SkGlyphID in a single locked SkStrike pass so
+  // FT_Load_Glyph runs at most once per unique (FT_Size, SkGlyphID).
+  struct BoundsBatch {
+    ScaledFont scaled_font;
+    GlyphProperties properties;
+    struct PendingItem {
+      size_t new_glyph_index;
+      SkGlyphID glyph_id;
+      SubpixelGlyph subpixel_glyph;
+    };
+    std::vector<PendingItem> items;
+  };
+  std::vector<BoundsBatch> batches;
+
   for (const auto& frame : renderable_texts) {
     Rational rounded_scale = TextFrame::RoundScaledFontSize(
         frame.origin_transform.GetMaxBasisLengthXY());
     for (const auto& run : frame.text_frame->GetRuns()) {
-      auto metrics = run.GetFont().GetMetrics();
-
       ScaledFont scaled_font{.font = run.GetFont(), .scale = rounded_scale};
-
       FontGlyphAtlas* font_glyph_atlas =
           atlas->GetOrCreateFontGlyphAtlas(scaled_font);
       FML_DCHECK(!!font_glyph_atlas);
 
-      SkFont sk_font(
-          TypefaceSkia::Cast(*scaled_font.font.GetTypeface()).GetSkiaTypeface(),
-          metrics.point_size, metrics.scaleX, metrics.skewX);
-      sk_font.setEdging(SkFont::Edging::kAntiAlias);
-      sk_font.setHinting(SkFontHinting::kSlight);
-      sk_font.setEmbolden(metrics.embolden);
-      // Rather than computing the bounds at the requested point size and
-      // scaling up the bounds, we scale up the font size and request the
-      // bounds. This seems to give more accurate bounds information.
-      sk_font.setSize(sk_font.getSize() *
-                      static_cast<Scalar>(scaled_font.scale));
-      sk_font.setSubpixel(true);
-
+      BoundsBatch* batch = nullptr;
       for (const auto& glyph_position : run.GetGlyphPositions()) {
         SubpixelPosition subpixel = TextFrame::ComputeSubpixelPosition(
             glyph_position, scaled_font.font.GetAxisAlignment(),
@@ -582,22 +896,237 @@ TypographerContextSkia::CollectNewGlyphs(
             font_glyph_atlas->FindGlyphBounds(subpixel_glyph);
 
         if (!font_glyph_bounds.has_value()) {
+          if (!batch) {
+            for (auto& existing : batches) {
+              if (ScaledFont::Equal{}(existing.scaled_font, scaled_font) &&
+                  GlyphProperties::Equal{}(existing.properties,
+                                           frame.properties)) {
+                batch = &existing;
+                break;
+              }
+            }
+            if (!batch) {
+              batches.push_back(
+                  BoundsBatch{scaled_font, frame.properties, {}});
+              batch = &batches.back();
+            }
+          }
+
+          size_t new_idx = new_glyphs.size();
           new_glyphs.push_back(FontGlyphPair{scaled_font, subpixel_glyph});
-          auto glyph_bounds = ComputeGlyphSize(
-              sk_font, subpixel_glyph, static_cast<Scalar>(scaled_font.scale));
-          glyph_sizes.push_back(glyph_bounds);
+          glyph_sizes.emplace_back();
+          if (prepare_masks) {
+            prepared_glyphs.emplace_back();
+          }
 
-          auto frame_bounds = FrameBounds{
-              Rect::MakeLTRB(0, 0, 0, 0),  //
-              glyph_bounds,                //
-              /*placeholder=*/true         //
-          };
+          // Insert placeholder immediately so duplicates in later runs are skipped.
+          font_glyph_atlas->AppendGlyph(
+              subpixel_glyph,
+              FrameBounds{Rect::MakeLTRB(0, 0, 0, 0), Rect::MakeLTRB(0, 0, 0, 0),
+                          /*placeholder=*/true});
 
-          font_glyph_atlas->AppendGlyph(subpixel_glyph, frame_bounds);
+          batch->items.push_back(BoundsBatch::PendingItem{
+              new_idx, glyph_position.glyph.index, subpixel_glyph});
         }
       }
     }
   }
+
+  std::vector<SkGlyphID> unique_ids;
+  std::vector<SkRect> unique_bounds;
+  absl::flat_hash_map<SkGlyphID, size_t> id_to_unique_idx;
+  for (auto& batch : batches) {
+    if (batch.items.empty()) {
+      continue;
+    }
+    const auto& metrics = batch.scaled_font.font.GetMetrics();
+    SkFont sk_font(
+        TypefaceSkia::Cast(*batch.scaled_font.font.GetTypeface()).GetSkiaTypeface(),
+        metrics.point_size, metrics.scaleX, metrics.skewX);
+    sk_font.setEdging(SkFont::Edging::kAntiAlias);
+    sk_font.setHinting(SkFontHinting::kSlight);
+    sk_font.setEmbolden(metrics.embolden);
+    sk_font.setSize(sk_font.getSize() *
+                    static_cast<Scalar>(batch.scaled_font.scale));
+    sk_font.setSubpixel(true);
+
+    SkColor glyph_color = SK_ColorBLACK;
+    if (batch.properties.tone_or_color == GlyphProperties::kDarkTone) {
+      glyph_color = SK_ColorBLACK;
+    } else if (batch.properties.tone_or_color == GlyphProperties::kLightTone) {
+      glyph_color = SK_ColorWHITE;
+    } else {
+      glyph_color = std::get<Color>(batch.properties.tone_or_color).ToARGB();
+    }
+
+    SkPaint glyph_paint;
+    glyph_paint.setColor(glyph_color);
+    glyph_paint.setBlendMode(SkBlendMode::kSrcOver);
+    if (batch.properties.stroke.has_value()) {
+      glyph_paint.setStroke(true);
+      glyph_paint.setStrokeWidth(batch.properties.stroke->width *
+                                 static_cast<Scalar>(batch.scaled_font.scale));
+      glyph_paint.setStrokeCap(ToSkiaCap(batch.properties.stroke->cap));
+      glyph_paint.setStrokeJoin(ToSkiaJoin(batch.properties.stroke->join));
+      glyph_paint.setStrokeMiter(batch.properties.stroke->miter_limit);
+    }
+
+    FontGlyphAtlas* font_glyph_atlas =
+        atlas->GetOrCreateFontGlyphAtlas(batch.scaled_font);
+    FML_DCHECK(!!font_glyph_atlas);
+
+    const bool use_direct_strike =
+        prepare_masks &&
+        atlas->GetType() == GlyphAtlas::Type::kAlphaBitmap &&
+        !batch.properties.stroke.has_value() &&
+        !SkStrikeSpec::ShouldDrawAsPath(glyph_paint, sk_font, SkMatrix::I());
+
+    if (use_direct_strike) {
+      // Sort by (glyph_id, subpixel_offset) so kSubpixel00 comes first and all
+      // subpixel variants of each glyph_id execute consecutively while the
+      // FreeType outline is hot in FaceRec::fLastOutline (1x FT_Load_Glyph).
+      std::sort(batch.items.begin(), batch.items.end(),
+                [](const BoundsBatch::PendingItem& a,
+                   const BoundsBatch::PendingItem& b) {
+                  if (a.glyph_id != b.glyph_id) {
+                    return a.glyph_id < b.glyph_id;
+                  }
+                  return static_cast<uint8_t>(a.subpixel_glyph.subpixel_offset) <
+                         static_cast<uint8_t>(b.subpixel_glyph.subpixel_offset);
+                });
+
+      SkStrikeSpec strike_spec = SkStrikeSpec::MakeMask(
+          sk_font, glyph_paint, SkSurfaceProps(),
+          SkScalerContextFlags::kFakeGammaAndBoostContrast, SkMatrix::I());
+      sk_sp<SkStrike> strike = strike_spec.findOrCreateStrike();
+      const SkIPoint ignore_mask =
+          strike->roundingSpec().ignorePositionFieldMask;
+      const SkPoint half_freq = strike->roundingSpec().halfAxisSampleFreq;
+
+      strike->lock();
+      size_t idx = 0;
+      while (idx < batch.items.size()) {
+        const SkGlyphID gid = batch.items[idx].glyph_id;
+        size_t group_end = idx + 1;
+        while (group_end < batch.items.size() &&
+               batch.items[group_end].glyph_id == gid) {
+          ++group_end;
+        }
+
+        // Canonical subpixel-(0,0) bounds matching SkFont::getBounds.
+        SkRect sb = SkRect::MakeEmpty();
+        bool have_sub0_direct = false;
+        const SkGlyph* sub0_glyph = nullptr;
+        if (batch.items[idx].subpixel_glyph.subpixel_offset ==
+            SubpixelPosition::kSubpixel00) {
+          SkGlyphDigest d0 = strike->digestFor(skglyph::kDirectMaskCPU,
+                                               SkPackedGlyphID(gid));
+          const SkGlyph* g0 = strike->glyph(d0);
+          sb = g0->rect();
+          if (d0.actionFor(skglyph::kDirectMaskCPU) ==
+                  skglyph::GlyphAction::kAccept &&
+              g0->maskFormat() == SkMask::kA8_Format &&
+              g0->image() != nullptr && !g0->isEmpty()) {
+            have_sub0_direct = true;
+            sub0_glyph = g0;
+          }
+        } else {
+          SkGlyphDigest d0 =
+              strike->digestFor(skglyph::kDirectMask, SkPackedGlyphID(gid));
+          const SkGlyph* g0 = strike->glyph(d0);
+          sb = g0->rect();
+        }
+
+        for (size_t k = idx; k < group_end; ++k) {
+          const auto& item = batch.items[k];
+          Scalar adjustment =
+              (item.subpixel_glyph.subpixel_offset !=
+               SubpixelPosition::kSubpixel00)
+                  ? 1.0f
+                  : 0.0f;
+          Rect glyph_bounds = Rect::MakeLTRB(
+              sb.fLeft - adjustment, sb.fTop, sb.fRight + adjustment,
+              sb.fBottom);
+          glyph_sizes[item.new_glyph_index] = glyph_bounds;
+          font_glyph_atlas->AppendGlyph(
+              item.subpixel_glyph,
+              FrameBounds{Rect::MakeLTRB(0, 0, 0, 0), glyph_bounds,
+                          /*placeholder=*/true});
+
+          if (sb.isEmpty()) {
+            continue;
+          }
+          if (item.subpixel_glyph.subpixel_offset ==
+              SubpixelPosition::kSubpixel00) {
+            if (have_sub0_direct) {
+              prepared_glyphs[item.new_glyph_index] = PreparedAtlasGlyph{
+                  strike, sub0_glyph, half_freq, /*is_direct_a8=*/true};
+            }
+          } else {
+            Point sub =
+                SubpixelPositionToPoint(item.subpixel_glyph.subpixel_offset);
+            SkPoint mapped_sub =
+                SkPoint::Make(sub.x + half_freq.x(), sub.y + half_freq.y());
+            SkPackedGlyphID packed_id{gid, mapped_sub, ignore_mask};
+            SkGlyphDigest d =
+                strike->digestFor(skglyph::kDirectMaskCPU, packed_id);
+            if (d.actionFor(skglyph::kDirectMaskCPU) ==
+                skglyph::GlyphAction::kAccept) {
+              const SkGlyph* g = strike->glyph(d);
+              if (g->maskFormat() == SkMask::kA8_Format &&
+                  g->image() != nullptr && !g->isEmpty()) {
+                prepared_glyphs[item.new_glyph_index] = PreparedAtlasGlyph{
+                    strike, g, half_freq, /*is_direct_a8=*/true};
+              }
+            }
+          }
+        }
+        idx = group_end;
+      }
+      strike->unlock();
+      continue;
+    }
+
+    // Fallback bounds path for color bitmap / stroked / path-sized glyphs.
+    unique_ids.clear();
+    id_to_unique_idx.clear();
+    for (const auto& item : batch.items) {
+      auto [it, inserted] =
+          id_to_unique_idx.try_emplace(item.glyph_id, unique_ids.size());
+      if (inserted) {
+        unique_ids.push_back(item.glyph_id);
+      }
+    }
+    unique_bounds.resize(unique_ids.size());
+    sk_font.getBounds(unique_ids, unique_bounds, &glyph_paint);
+
+    for (const auto& item : batch.items) {
+      const SkRect& sb = unique_bounds[id_to_unique_idx[item.glyph_id]];
+      Scalar adjustment =
+          (item.subpixel_glyph.subpixel_offset != SubpixelPosition::kSubpixel00)
+              ? 1.0f
+              : 0.0f;
+      Rect glyph_bounds = Rect::MakeLTRB(
+          sb.fLeft - adjustment, sb.fTop, sb.fRight + adjustment, sb.fBottom);
+      glyph_sizes[item.new_glyph_index] = glyph_bounds;
+      font_glyph_atlas->AppendGlyph(
+          item.subpixel_glyph,
+          FrameBounds{Rect::MakeLTRB(0, 0, 0, 0), glyph_bounds,
+                      /*placeholder=*/true});
+    }
+  }
+
+  return {std::move(new_glyphs), std::move(glyph_sizes),
+          std::move(prepared_glyphs)};
+}
+
+std::pair<std::vector<FontGlyphPair>, std::vector<Rect>>
+TypographerContextSkia::CollectNewGlyphs(
+    const std::shared_ptr<GlyphAtlas>& atlas,
+    const std::vector<RenderableText>& renderable_texts) {
+  auto [new_glyphs, glyph_sizes, _] =
+      CollectAndPrepareNewGlyphs(atlas, renderable_texts,
+                                 /*prepare_masks=*/false);
   return {std::move(new_glyphs), std::move(glyph_sizes)};
 }
 
@@ -623,8 +1152,9 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
   //         with the current atlas and reuse if possible. For each new font and
   //         glyph pair, compute the glyph size at scale.
   // ---------------------------------------------------------------------------
-  auto [new_glyphs, glyph_sizes] =
-      CollectNewGlyphs(last_atlas, renderable_texts);
+  auto [new_glyphs, glyph_sizes, prepared_glyphs] =
+      CollectAndPrepareNewGlyphs(last_atlas, renderable_texts,
+                                 /*prepare_masks=*/true);
   if (new_glyphs.size() == 0) {
     return last_atlas;
   }
@@ -669,7 +1199,7 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
     // ---------------------------------------------------------------------------
     absl::Status status = UpdateAtlasBitmap(
         *last_atlas, blit_pass, data_host_buffer, last_atlas->GetTexture(),
-        new_glyphs, 0, first_missing_index);
+        new_glyphs, prepared_glyphs, 0, first_missing_index);
     if (!status.ok()) {
       VALIDATION_LOG << "Failed to update glyph atlas: " << status.message();
       ResetAtlasContext(atlas_context, type,
@@ -711,16 +1241,19 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
   // and 2) is missing a GLES 2.0 implementation and cap check.
   bool blit_old_atlas = true;
   std::shared_ptr<GlyphAtlas> new_atlas = last_atlas;
-  if (atlas_context->GetAtlasSize().height >= max_texture_height ||
-      context.GetBackendType() == Context::BackendType::kOpenGLES) {
+  if (last_atlas->GetTexture() &&
+      (atlas_context->GetAtlasSize().height >= max_texture_height ||
+       context.GetBackendType() == Context::BackendType::kOpenGLES)) {
     blit_old_atlas = false;
     new_atlas = std::make_shared<GlyphAtlas>(
         type, /*initial_generation=*/last_atlas->GetAtlasGeneration() + 1);
 
-    auto [update_glyphs, update_sizes] =
-        CollectNewGlyphs(new_atlas, renderable_texts);
+    auto [update_glyphs, update_sizes, update_prepared] =
+        CollectAndPrepareNewGlyphs(new_atlas, renderable_texts,
+                                   /*prepare_masks=*/true);
     new_glyphs = std::move(update_glyphs);
     glyph_sizes = std::move(update_sizes);
+    prepared_glyphs = std::move(update_prepared);
 
     glyph_positions.clear();
     glyph_positions.reserve(new_glyphs.size());
@@ -807,7 +1340,7 @@ std::shared_ptr<GlyphAtlas> TypographerContextSkia::CreateGlyphAtlas(
   // ---------------------------------------------------------------------------
   absl::Status status = BulkUpdateAtlasBitmap(
       *new_atlas, blit_pass, data_host_buffer, new_atlas->GetTexture(),
-      new_glyphs, first_missing_index, new_glyphs.size());
+      new_glyphs, prepared_glyphs, first_missing_index, new_glyphs.size());
   if (!status.ok()) {
     FML_DLOG(ERROR) << "Failed to populate glyph atlas: " << status.message();
     // Glyph positions have already been recorded in |new_atlas|, which may be

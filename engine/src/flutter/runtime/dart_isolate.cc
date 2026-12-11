@@ -4,7 +4,11 @@
 
 #include "flutter/runtime/dart_isolate.h"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -62,7 +66,172 @@ class DartErrorString {
   char* str_ = nullptr;
 };
 
+bool IsolateFlagsEqual(const Dart_IsolateFlags& a, const Dart_IsolateFlags& b) {
+  return a.version == b.version && a.enable_asserts == b.enable_asserts &&
+         a.use_field_guards == b.use_field_guards && a.use_osr == b.use_osr &&
+         a.obfuscate == b.obfuscate &&
+         a.load_vmservice_library == b.load_vmservice_library &&
+         a.modular_aot_mode == b.modular_aot_mode &&
+         a.null_safety == b.null_safety &&
+         a.is_system_isolate == b.is_system_isolate &&
+         a.is_service_isolate == b.is_service_isolate &&
+         a.is_kernel_isolate == b.is_kernel_isolate &&
+         a.snapshot_is_dontneed_safe == b.snapshot_is_dontneed_safe &&
+         a.branch_coverage == b.branch_coverage && a.coverage == b.coverage &&
+         a.dwarf_stack_traces == b.dwarf_stack_traces &&
+         a.code_comments == b.code_comments;
+}
+
+struct PrewarmedRootIsolate {
+  Dart_Isolate vm_isolate = nullptr;
+  std::shared_ptr<DartIsolateGroupData>* group_slot = nullptr;
+  std::shared_ptr<DartIsolate>* isolate_slot = nullptr;
+  std::unique_ptr<DartVMRef> vm_ref;
+};
+
+struct PrewarmState {
+  // 0 = idle, 1 = creating, 2 = ready, 3 = done/claimed.
+  std::atomic<int> fast_status{0};
+  std::mutex mutex;
+  std::condition_variable cv;
+  Dart_Isolate vm_isolate = nullptr;
+  std::shared_ptr<DartIsolateGroupData>* group_slot = nullptr;
+  std::shared_ptr<DartIsolate>* isolate_slot = nullptr;
+  const uint8_t* data_mapping = nullptr;
+  const uint8_t* instr_mapping = nullptr;
+  Dart_IsolateFlags flags{};
+  std::unique_ptr<DartVMRef> vm_ref;
+};
+
+PrewarmState& GetPrewarmState() {
+  static PrewarmState* state = new PrewarmState();
+  return *state;
+}
+
+PrewarmedRootIsolate TakePrewarmedRootIsolate(const uint8_t* data_mapping,
+                                              const uint8_t* instr_mapping,
+                                              const Dart_IsolateFlags* flags) {
+  PrewarmState& state = GetPrewarmState();
+  const int fast = state.fast_status.load(std::memory_order_acquire);
+  if (fast == 0 || fast == 3) {
+    return {};
+  }
+  std::unique_lock<std::mutex> lock(state.mutex);
+  state.cv.wait(lock, [&state]() {
+    return state.fast_status.load(std::memory_order_acquire) != 1;
+  });
+  if (state.fast_status.load(std::memory_order_acquire) == 2 &&
+      state.vm_isolate != nullptr && state.data_mapping == data_mapping &&
+      state.instr_mapping == instr_mapping && flags != nullptr &&
+      IsolateFlagsEqual(state.flags, *flags)) {
+    PrewarmedRootIsolate out;
+    out.vm_isolate = state.vm_isolate;
+    out.group_slot = state.group_slot;
+    out.isolate_slot = state.isolate_slot;
+    out.vm_ref = std::move(state.vm_ref);
+    state.vm_isolate = nullptr;
+    state.group_slot = nullptr;
+    state.isolate_slot = nullptr;
+    state.fast_status.store(3, std::memory_order_release);
+    lock.unlock();
+    state.cv.notify_all();
+    return out;
+  }
+  return {};
+}
+
 }  // anonymous namespace
+
+static void InitDartFFIForIsolateGroup();
+
+void DartIsolate::PrewarmRootIsolate(DartVMRef vm_ref) {
+  PrewarmState& state = GetPrewarmState();
+  int expected = 0;
+  if (!state.fast_status.compare_exchange_strong(expected, 1,
+                                                 std::memory_order_acq_rel)) {
+    return;
+  }
+
+  auto finish_empty = [&state]() {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.fast_status.store(3, std::memory_order_release);
+    state.cv.notify_all();
+  };
+
+  if (!Dart_IsPrecompiledRuntime() || !vm_ref) {
+    finish_empty();
+    return;
+  }
+
+  std::shared_ptr<const DartVMData> vm_data = vm_ref.GetVMData();
+  if (!vm_data) {
+    finish_empty();
+    return;
+  }
+  fml::RefPtr<const DartSnapshot> snapshot = vm_data->GetIsolateSnapshot();
+  if (!snapshot || !snapshot->IsValidForAOT()) {
+    finish_empty();
+    return;
+  }
+
+  Flags isolate_flags;
+  isolate_flags.SetNullSafetyEnabled(snapshot->IsNullSafetyEnabled(nullptr));
+  isolate_flags.SetIsDontNeedSafe(snapshot->IsDontNeedSafe());
+  Dart_IsolateFlags raw_flags = isolate_flags.Get();
+
+  auto* group_slot = new std::shared_ptr<DartIsolateGroupData>();
+  auto* isolate_slot = new std::shared_ptr<DartIsolate>();
+  DartErrorString error;
+  Dart_Isolate vm_isolate = nullptr;
+  {
+    TRACE_EVENT0("flutter", "DartIsolate::PrewarmRootIsolate");
+    vm_isolate = Dart_CreateIsolateGroup(
+        "main.dart", "main", snapshot->GetDataMapping(),
+        snapshot->GetInstructionsMapping(), &raw_flags, group_slot,
+        isolate_slot, error.error());
+  }
+
+  if (vm_isolate == nullptr) {
+    delete group_slot;
+    delete isolate_slot;
+    finish_empty();
+    return;
+  }
+
+  // Exit so the UI/platform thread can cleanly adopt and enter the isolate.
+  Dart_ExitIsolate();
+
+  std::unique_lock<std::mutex> lock(state.mutex);
+  state.vm_isolate = vm_isolate;
+  state.group_slot = group_slot;
+  state.isolate_slot = isolate_slot;
+  state.data_mapping = snapshot->GetDataMapping();
+  state.instr_mapping = snapshot->GetInstructionsMapping();
+  state.flags = raw_flags;
+  state.vm_ref = std::make_unique<DartVMRef>(std::move(vm_ref));
+  state.fast_status.store(2, std::memory_order_release);
+  state.cv.notify_all();
+
+  // Auto-reclaim after 5s if this process never creates a FlutterEngine
+  // (e.g., background BroadcastReceiver / WorkManager process).
+  state.cv.wait_for(lock, std::chrono::seconds(5), [&state]() {
+    return state.fast_status.load(std::memory_order_acquire) != 2;
+  });
+
+  if (state.fast_status.load(std::memory_order_acquire) == 2 &&
+      state.vm_isolate != nullptr) {
+    Dart_Isolate unclaimed = state.vm_isolate;
+    std::unique_ptr<DartVMRef> unclaimed_vm = std::move(state.vm_ref);
+    state.vm_isolate = nullptr;
+    state.group_slot = nullptr;
+    state.isolate_slot = nullptr;
+    state.fast_status.store(3, std::memory_order_release);
+    lock.unlock();
+    Dart_EnterIsolate(unclaimed);
+    Dart_ShutdownIsolate();
+    unclaimed_vm.reset();
+  }
+}
 
 DartIsolate::Flags::Flags() : Flags(nullptr) {}
 
@@ -274,9 +443,39 @@ std::weak_ptr<DartIsolate> DartIsolate::CreateRootIsolate(
     };
   }
 
-  vm_isolate = CreateDartIsolateGroup(std::move(isolate_group_data),
-                                      std::move(isolate_data), &isolate_flags,
-                                      error.error(), isolate_maker);
+  PrewarmedRootIsolate adopted;
+  if (!spawning_isolate && isolate_group_data &&
+      (*isolate_group_data)->GetIsolateSnapshot()) {
+    adopted = TakePrewarmedRootIsolate(
+        (*isolate_group_data)->GetIsolateSnapshot()->GetDataMapping(),
+        (*isolate_group_data)->GetIsolateSnapshot()->GetInstructionsMapping(),
+        &isolate_flags);
+  }
+
+  if (adopted.vm_isolate != nullptr) {
+    TRACE_EVENT0("flutter", "DartIsolate::AdoptPrewarmedRootIsolate");
+    *adopted.group_slot = std::move(*isolate_group_data);
+    *adopted.isolate_slot = std::move(*isolate_data);
+    Dart_EnterIsolate(adopted.vm_isolate);
+    bool success = false;
+    {
+      std::shared_ptr<DartIsolate> embedder_isolate(*adopted.isolate_slot);
+      InitDartFFIForIsolateGroup();
+      success = InitializeIsolate(embedder_isolate, adopted.vm_isolate,
+                                  error.error());
+    }
+    if (!success) {
+      Dart_ShutdownIsolate();
+      vm_isolate = nullptr;
+    } else {
+      Dart_ExitIsolate();
+      vm_isolate = adopted.vm_isolate;
+    }
+  } else {
+    vm_isolate = CreateDartIsolateGroup(std::move(isolate_group_data),
+                                        std::move(isolate_data), &isolate_flags,
+                                        error.error(), isolate_maker);
+  }
 
   if (error) {
     FML_LOG(ERROR) << "CreateRootIsolate failed: " << error.str();
@@ -1467,7 +1666,7 @@ void DartIsolate::DartIsolateShutdownCallback(
   // If the isolate initialization failed there will be nothing to do.
   // This can happen e.g. during a [DartIsolateInitializeCallback] invocation
   // that fails to initialize the VM-created isolate.
-  if (isolate_data == nullptr) {
+  if (isolate_data == nullptr || *isolate_data == nullptr) {
     return;
   }
 

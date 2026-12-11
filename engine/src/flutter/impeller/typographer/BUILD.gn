@@ -40,6 +40,13 @@ impeller_component("typographer") {
     "//flutter/fml",
     "//flutter/skia",
   ]
+
+  if (is_android && !is_debug && is_clang) {
+    cflags = [
+      "-O2",
+      "-mno-outline",
+    ]
+  }
 }
 
 impeller_component("typographer_unittests") {
