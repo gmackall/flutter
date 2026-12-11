@@ -912,6 +912,8 @@ class Engine final : public RuntimeDelegate {
   ///
   bool BeginScheduledFrameNow();
 
+  void FlushDeferredPrewarmFrameRequest();
+
   // |RuntimeDelegate|
   void OnAllViewsRendered() override;
 

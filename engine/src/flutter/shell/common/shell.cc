@@ -999,6 +999,7 @@ void Shell::OnPlatformViewCreated(std::unique_ptr<Surface> surface) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  prewarmed_surface_->requested.store(false, std::memory_order_release);
   surface_frame_state_ = SurfaceFrameState::kAwaitingFrame;
 
   // Prevent any request to change the thread configuration for raster and
@@ -1094,6 +1095,7 @@ void Shell::OnPlatformViewCreatedDeferred(
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  prewarmed_surface_->requested.store(false, std::memory_order_release);
   surface_frame_state_ = SurfaceFrameState::kAwaitingFrame;
 
   // `platform_view` and `waiting_for_first_frame_` outlive both the raster task
@@ -1216,11 +1218,13 @@ void Shell::OnPlatformViewCreatedWithPrewarmedSurface(
   FML_DCHECK(platform_view);
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetRasterTaskRunner(),
-      fml::MakeCopyable([&waiting_for_first_frame = waiting_for_first_frame_,
+      fml::MakeCopyable([this, &waiting_for_first_frame = waiting_for_first_frame_,
                          &surface_frame_state = surface_frame_state_,
                          rasterizer = rasterizer_->GetWeakPtr(),
                          state = prewarmed_surface_,
                          engine = engine_->GetWeakPtr(),
+                         raster_task_runner =
+                             task_runners_.GetRasterTaskRunner(),
                          ui_task_runner = task_runners_.GetUITaskRunner(),
                          io_task_runner = task_runners_.GetIOTaskRunner(),
                          io_manager = io_manager_->GetWeakPtr(), platform_view,
@@ -1259,6 +1263,26 @@ void Shell::OnPlatformViewCreatedWithPrewarmedSurface(
                 surface_frame_state.compare_exchange_strong(
                     awaiting, SurfaceFrameState::kFrameSubmitted);
                 rasterizer->FireNextFrameCallbackIfPresent();
+                if (!first_frame_rasterized_ && UnreportedFramesCount() > 0) {
+                  first_frame_rasterized_ = true;
+                  // Flush deferred first-frame timings after a brief hop so the
+                  // platform Looper delivers reportDrawFinished() ahead of
+                  // post-first-frame Dart work (e.g., shader precompilation).
+                  raster_task_runner->PostDelayedTask(
+                      [self = weak_factory_gpu_->GetWeakPtr()]() {
+                        if (self && self->UnreportedFramesCount() > 0) {
+                          self->ReportTimings();
+                        }
+                      },
+                      fml::TimeDelta::FromMilliseconds(2));
+                }
+                // Replay any frame request deferred while the prewarmed frame
+                // was awaiting attachment (e.g., animations or post-F1 layout).
+                ui_task_runner->PostTask([engine]() {
+                  if (engine) {
+                    engine->FlushDeferredPrewarmFrameRequest();
+                  }
+                });
                 return;
               }
               case PlatformView::PrewarmedSurfaceAttachResult::kAttached:
@@ -1302,6 +1326,11 @@ void Shell::OnPlatformViewDestroyed() {
 
   surface_frame_state_ = SurfaceFrameState::kNoSurface;
   prewarmed_surface_->requested.store(false, std::memory_order_release);
+  task_runners_.GetUITaskRunner()->PostTask([engine = engine_->GetWeakPtr()]() {
+    if (engine) {
+      engine->FlushDeferredPrewarmFrameRequest();
+    }
+  });
 
   // Prevent any request to change the thread configuration for raster and
   // platform queues while the platform view is being destroyed.
@@ -1459,6 +1488,9 @@ void Shell::OnPlatformViewSetViewportMetrics(int64_t view_id,
           engine->SetViewportMetrics(view_id, metrics);
         }
         prewarmed_surface->ui_applied_generation = metrics_gen;
+        if (engine) {
+          engine->FlushDeferredPrewarmFrameRequest();
+        }
         if (prewarmed_surface->requested.load(std::memory_order_acquire)) {
           // A frame that was rendered to the prewarmed surface was laid out
           // for the previous viewport metrics, so it must not be shown once
@@ -1773,6 +1805,21 @@ bool Shell::ShouldCommitOutOfBandFrame() const {
   }
   return surface_frame_state_.load(std::memory_order_acquire) ==
          SurfaceFrameState::kAwaitingFrame;
+}
+
+// |Animator::Delegate|
+bool Shell::ShouldDeferFrameRequestWhilePrewarming() const {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
+
+  if (!prewarmed_surface_->requested.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const uint64_t expected_metrics_gen =
+      prewarmed_surface_->metrics_generation.load(std::memory_order_acquire);
+  return expected_metrics_gen > 0 &&
+         prewarmed_surface_->committed_generation.load(
+             std::memory_order_acquire) == expected_metrics_gen;
 }
 
 // |Animator::Delegate|
@@ -2194,10 +2241,17 @@ void Shell::OnFrameRasterized(const FrameTiming& timing) {
   // require a latency of no more than 100ms. Hence we lower that 1-second
   // threshold to 100ms because performance overhead isn't that critical in
   // those cases.
-  if (!first_frame_rasterized_ || UnreportedFramesCount() >= 100) {
-    first_frame_rasterized_ = true;
+  // While rendering to an unattached prewarmed surface, hold the immediate
+  // first-frame timing flush until `OnPlatformViewCreatedWithPrewarmedSurface`
+  // presents the surface so post-first-frame Dart work does not preempt
+  // `onFirstFrame()` or `reportDrawFinished()`.
+  if ((!first_frame_rasterized_ && !prewarmed_surface_->active) ||
+      UnreportedFramesCount() >= 100) {
+    if (!first_frame_rasterized_) {
+      first_frame_rasterized_ = true;
+    }
     ReportTimings();
-  } else if (!frame_timings_report_scheduled_) {
+  } else if (!prewarmed_surface_->active && !frame_timings_report_scheduled_) {
 #if FLUTTER_RELEASE
     constexpr int kBatchTimeInMilliseconds = 1000;
 #else

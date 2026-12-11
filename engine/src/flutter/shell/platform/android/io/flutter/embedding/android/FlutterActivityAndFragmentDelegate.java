@@ -119,6 +119,10 @@ import java.util.List;
           isFlutterUiDisplayed = true;
           isFirstFrameRendered = true;
           rememberViewportMetrics();
+          final PlatformPlugin plugin = platformPlugin;
+          if (plugin != null) {
+            new Handler(Looper.getMainLooper()).post(plugin::flushPendingTaskDescription);
+          }
         }
 
         @Override
@@ -244,6 +248,13 @@ import java.util.List;
     // `Activity` reference. See https://github.com/flutter/flutter/issues/164945.
     final Activity hostActivity = host.getActivity();
     platformPlugin = host.providePlatformPlugin(hostActivity, flutterEngine);
+    final FlutterRenderer renderer = flutterEngine != null ? flutterEngine.getRenderer() : null;
+    if (platformPlugin != null
+        && !isFirstFrameRendered
+        && renderer != null
+        && !renderer.isDisplayingFlutterUi()) {
+      platformPlugin.setDeferTaskDescriptionUntilFirstFrame(true);
+    }
     sensitiveContentPlugin = host.provideSensitiveContentPlugin(hostActivity, flutterEngine);
 
     host.configureFlutterEngine(flutterEngine);

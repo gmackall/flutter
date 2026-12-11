@@ -519,6 +519,10 @@ bool Engine::BeginScheduledFrameNow() {
   return animator_->BeginScheduledFrameNow();
 }
 
+void Engine::FlushDeferredPrewarmFrameRequest() {
+  animator_->FlushDeferredPrewarmFrameRequest();
+}
+
 void Engine::OnAllViewsRendered() {
   animator_->OnAllViewsRendered();
 }

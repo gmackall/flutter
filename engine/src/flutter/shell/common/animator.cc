@@ -110,6 +110,8 @@ void Animator::BeginFrame(
 
   frame_scheduled_ = false;
   regenerate_layer_trees_ = false;
+  deferred_prewarm_frame_request_ = false;
+  deferred_prewarm_regenerate_layer_trees_ = false;
   pending_frame_semaphore_.Signal();
 
   if (!producer_continuation_) {
@@ -266,6 +268,12 @@ void Animator::DrawLastLayerTrees(
 }
 
 void Animator::RequestFrame(bool regenerate_layer_trees) {
+  if (delegate_.ShouldDeferFrameRequestWhilePrewarming()) {
+    deferred_prewarm_frame_request_ = true;
+    deferred_prewarm_regenerate_layer_trees_ |= regenerate_layer_trees;
+    return;
+  }
+
   if (regenerate_layer_trees && !regenerate_layer_trees_) {
     // This event will be closed by BeginFrame. BeginFrame will only be called
     // if regenerating the layer trees. If a frame has been requested to update
@@ -299,6 +307,17 @@ bool Animator::BeginScheduledFrameNow() {
     return false;
   }
   return waiter_->FireCallbackNow();
+}
+
+void Animator::FlushDeferredPrewarmFrameRequest() {
+  FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
+  if (!deferred_prewarm_frame_request_) {
+    return;
+  }
+  const bool regenerate = deferred_prewarm_regenerate_layer_trees_;
+  deferred_prewarm_frame_request_ = false;
+  deferred_prewarm_regenerate_layer_trees_ = false;
+  RequestFrame(regenerate);
 }
 
 void Animator::AwaitVSync() {

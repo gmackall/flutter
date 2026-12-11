@@ -782,6 +782,9 @@ class Shell final : public PlatformView::Delegate,
   bool ShouldCommitOutOfBandFrame() const override;
 
   // |Animator::Delegate|
+  bool ShouldDeferFrameRequestWhilePrewarming() const override;
+
+  // |Animator::Delegate|
   void OnAnimatorDraw(std::shared_ptr<FramePipeline> pipeline) override;
 
   // |Animator::Delegate|
