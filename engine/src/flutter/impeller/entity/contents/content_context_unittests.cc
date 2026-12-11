@@ -137,5 +137,31 @@ TEST_F(ContentContextTest, WarmDefaultPipelinesIgnoresInvalidContext) {
   ContentContext::WarmDefaultPipelines(*context_);
 }
 
+TEST(ContentContextOptionsTest,
+     UsesInputAttachmentsAppliesToPipelineDescriptor) {
+  ContentContextOptions opts;
+  opts.sample_count = SampleCount::kCount4;
+  opts.blend_mode = BlendMode::kSrcOver;
+  opts.color_attachment_pixel_format = PixelFormat::kR8G8B8A8UNormInt;
+  opts.has_depth_stencil_attachments = false;
+  opts.uses_input_attachments = false;
+
+  const uint64_t key_without = opts.ToKey();
+  PipelineDescriptor desc_without;
+  desc_without.SetColorAttachmentDescriptor(0u, {});
+  opts.ApplyToPipelineDescriptor(desc_without);
+  EXPECT_FALSE(desc_without.UsesInputAttachments());
+
+  opts.uses_input_attachments = true;
+  const uint64_t key_with = opts.ToKey();
+  EXPECT_NE(key_with, key_without);
+
+  PipelineDescriptor desc_with;
+  desc_with.SetColorAttachmentDescriptor(0u, {});
+  opts.ApplyToPipelineDescriptor(desc_with);
+  EXPECT_TRUE(desc_with.UsesInputAttachments());
+  EXPECT_FALSE(desc_with.IsEqual(desc_without));
+}
+
 }  // namespace testing
 }  // namespace impeller

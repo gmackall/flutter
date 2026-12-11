@@ -90,5 +90,34 @@ TEST(RenderPassVK, SetViewportPropagatesAllUserSuppliedFields) {
   EXPECT_FLOAT_EQ(vp.maxDepth, 0.75f);
 }
 
+TEST(RenderPassVK, OffscreenTargetsDisableInputAttachmentsByDefault) {
+  std::shared_ptr<ContextVK> context = MockVulkanContextBuilder().Build();
+  RenderTargetAllocator allocator(context->GetResourceAllocator());
+  RenderTarget msaa_target = allocator.CreateOffscreenMSAA(*context, {16, 16},
+                                                           /*mip_count=*/1);
+  EXPECT_FALSE(msaa_target.GetEnableInputAttachments());
+
+  RenderTarget single_target = allocator.CreateOffscreen(*context, {16, 16},
+                                                         /*mip_count=*/1);
+  EXPECT_FALSE(single_target.GetEnableInputAttachments());
+
+  auto cmd_buffer_a = context->CreateCommandBuffer();
+  auto pass_no_fbf = cmd_buffer_a->CreateRenderPass(msaa_target);
+  ASSERT_TRUE(pass_no_fbf && pass_no_fbf->IsValid());
+  auto functions = GetMockVulkanFunctions(context->GetDevice());
+  const size_t creates_after_no_fbf = std::count(
+      functions->begin(), functions->end(), "vkCreateRenderPass");
+
+  // Re-using the same target with input attachments enabled must create a
+  // distinct VkRenderPass rather than reusing the non-FBF cached entry.
+  msaa_target.SetEnableInputAttachments(true);
+  auto cmd_buffer_b = context->CreateCommandBuffer();
+  auto pass_fbf = cmd_buffer_b->CreateRenderPass(msaa_target);
+  ASSERT_TRUE(pass_fbf && pass_fbf->IsValid());
+  const size_t creates_after_fbf = std::count(
+      functions->begin(), functions->end(), "vkCreateRenderPass");
+  EXPECT_EQ(creates_after_fbf, creates_after_no_fbf + 1u);
+}
+
 }  // namespace testing
 }  // namespace impeller
