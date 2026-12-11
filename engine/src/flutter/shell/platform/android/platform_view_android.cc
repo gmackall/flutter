@@ -486,22 +486,20 @@ sk_sp<GrDirectContext> PlatformViewAndroid::CreateResourceContext() const {
   if (!android_surface_) {
     return nullptr;
   }
-  const bool made_current = android_surface_->ResourceContextMakeCurrent();
-  if (made_current) {
-    // The default pipelines are warmed here, on the IO thread while the shell
-    // sets up its IO subsystem, rather than from |SetupImpellerContext|,
-    // because their compile jobs are posted to the IO thread:
-    //
-    //  * They queue reactor operations that only run once the IO thread's
-    //    resource context is current. Queued before then, nothing guarantees
-    //    they ever run, and the raster thread waits on the pipelines forever.
-    //  * They are posted to the shell's shutdown-safe IO task runner, whose
-    //    tasks wait for the shell to be set up before running. Queued ahead of
-    //    the shell's IO setup, they keep the IO thread from ever setting up, so
-    //    the shell never gets set up.
-    android_context_->StartWarmingDefaultPipelines(
-        task_runners_.GetRasterTaskRunner());
+  const bool is_impeller = android_context_->GetImpellerContext() != nullptr;
+  if (is_impeller) {
+    if (impeller_resource_context_initialized_.exchange(true)) {
+      return nullptr;
+    }
+    const bool made_current = android_surface_->ResourceContextMakeCurrent();
+    if (made_current) {
+      android_context_->StartWarmingDefaultPipelines(
+          task_runners_.GetRasterTaskRunner());
+    }
+    // Impeller does not use Skia's Ganesh GrDirectContext for image uploads.
+    return nullptr;
   }
+  const bool made_current = android_surface_->ResourceContextMakeCurrent();
 #if !SLIMPELLER
   sk_sp<GrDirectContext> resource_context;
   if (made_current) {
@@ -522,6 +520,7 @@ sk_sp<GrDirectContext> PlatformViewAndroid::CreateResourceContext() const {
 
 // |PlatformView|
 void PlatformViewAndroid::ReleaseResourceContext() const {
+  impeller_resource_context_initialized_.store(false);
   if (android_surface_) {
     android_surface_->ResourceContextClearCurrent();
   }

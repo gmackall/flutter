@@ -5,6 +5,7 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_PIPELINE_COMPILE_QUEUE_GLES_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_PIPELINE_COMPILE_QUEUE_GLES_H_
 
+#include <functional>
 #include <memory>
 
 #include "flutter/fml/task_runner.h"
@@ -61,7 +62,8 @@ class PipelineCompileQueueGLES final
 
   static std::shared_ptr<PipelineCompileQueueGLES> Create(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-      size_t max_active_jobs = kDefaultMaxActiveJobs);
+      size_t max_active_jobs = kDefaultMaxActiveJobs,
+      std::function<void()> on_idle = nullptr);
 
   ~PipelineCompileQueueGLES();
 
@@ -113,7 +115,8 @@ class PipelineCompileQueueGLES final
 
   PipelineCompileQueueGLES(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-      size_t max_active_jobs);
+      size_t max_active_jobs,
+      std::function<void()> on_idle);
 
   /// Posts a task to the worker that calls `Run`.
   void ScheduleRun();
@@ -145,6 +148,7 @@ class PipelineCompileQueueGLES final
 
   std::shared_ptr<fml::BasicTaskRunner> worker_task_runner_;
   const size_t max_active_jobs_;
+  std::function<void()> on_idle_;
   Mutex mutex_;
   ConditionVariable active_job_removed_;
   /// Jobs that have not been started, oldest first.

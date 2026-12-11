@@ -5,6 +5,9 @@
 #ifndef FLUTTER_IMPELLER_TOOLKIT_EGL_SURFACE_H_
 #define FLUTTER_IMPELLER_TOOLKIT_EGL_SURFACE_H_
 
+#include <cstdint>
+#include <utility>
+
 #include "impeller/toolkit/egl/egl.h"
 
 namespace impeller {
@@ -28,6 +31,12 @@ class Surface {
   /// @return     Get the handle to the underlying surface.
   ///
   const EGLSurface& GetHandle() const;
+
+  //----------------------------------------------------------------------------
+  /// @return     The current (width, height) of the EGL surface, or (0, 0) on
+  ///             query failure.
+  ///
+  std::pair<int32_t, int32_t> GetSize() const;
 
   //----------------------------------------------------------------------------
   /// @brief      Present the surface. For an offscreen pixel buffer surface,
