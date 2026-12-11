@@ -162,6 +162,9 @@ void Animator::EndFrame() {
       layer_tree_task_list.push_back(std::move(layer_tree_task));
     }
     layer_trees_tasks_.clear();
+    if (!producer_continuation_ && delegate_.ShouldCommitOutOfBandFrame()) {
+      producer_continuation_ = layer_tree_pipeline_->Produce();
+    }
     PipelineProduceResult result = producer_continuation_.Complete(
         std::make_unique<FrameItem>(std::move(layer_tree_task_list),
                                     std::move(frame_timings_recorder_)));
