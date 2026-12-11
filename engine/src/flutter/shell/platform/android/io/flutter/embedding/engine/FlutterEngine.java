@@ -407,6 +407,7 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     // an existing shell.
     if (!flutterJNI.isAttached()) {
       attachToJni();
+      FlutterLoader.prewarmHardwareBufferAllocator();
     }
 
     this.renderer = new FlutterRenderer(flutterJNI);
