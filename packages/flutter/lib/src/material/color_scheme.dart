@@ -1966,6 +1966,22 @@ class ColorScheme with Diagnosticable {
     return (abgr & exceptRMask & exceptBMask) | (b << 16) | r;
   }
 
+  static final Map<(int, DynamicSchemeVariant), DynamicScheme> _sharedPaletteSchemeCache =
+      <(int, DynamicSchemeVariant), DynamicScheme>{};
+
+  static bool _canSharePalettesAcrossBrightness(DynamicSchemeVariant schemeVariant) {
+    return switch (schemeVariant) {
+      DynamicSchemeVariant.tonalSpot ||
+      DynamicSchemeVariant.monochrome ||
+      DynamicSchemeVariant.neutral ||
+      DynamicSchemeVariant.vibrant ||
+      DynamicSchemeVariant.expressive ||
+      DynamicSchemeVariant.rainbow ||
+      DynamicSchemeVariant.fruitSalad => true,
+      DynamicSchemeVariant.fidelity || DynamicSchemeVariant.content => false,
+    };
+  }
+
   static DynamicScheme _buildDynamicScheme(
     Brightness brightness,
     Color seedColor,
@@ -1977,13 +1993,74 @@ class ColorScheme with Diagnosticable {
       'contrastLevel must be between -1.0 and 1.0 inclusive.',
     );
     final isDark = brightness == Brightness.dark;
+    if (_canSharePalettesAcrossBrightness(schemeVariant)) {
+      final (int, DynamicSchemeVariant) key = (seedColor.value, schemeVariant);
+      final DynamicScheme? cached = _sharedPaletteSchemeCache[key];
+      if (cached != null) {
+        if (cached.isDark == isDark && cached.contrastLevel == contrastLevel) {
+          return cached;
+        }
+        return DynamicScheme(
+          sourceColorHct: cached.sourceColorHct,
+          variant: cached.variant,
+          contrastLevel: contrastLevel,
+          isDark: isDark,
+          primaryPalette: cached.primaryPalette,
+          secondaryPalette: cached.secondaryPalette,
+          tertiaryPalette: cached.tertiaryPalette,
+          neutralPalette: cached.neutralPalette,
+          neutralVariantPalette: cached.neutralVariantPalette,
+          errorPalette: cached.errorPalette,
+        );
+      }
+      final Hct sourceColor = Hct.fromInt(seedColor.value);
+      final DynamicScheme scheme = switch (schemeVariant) {
+        DynamicSchemeVariant.tonalSpot => SchemeTonalSpot(
+          sourceColorHct: sourceColor,
+          isDark: isDark,
+          contrastLevel: contrastLevel,
+        ),
+        DynamicSchemeVariant.monochrome => SchemeMonochrome(
+          sourceColorHct: sourceColor,
+          isDark: isDark,
+          contrastLevel: contrastLevel,
+        ),
+        DynamicSchemeVariant.neutral => SchemeNeutral(
+          sourceColorHct: sourceColor,
+          isDark: isDark,
+          contrastLevel: contrastLevel,
+        ),
+        DynamicSchemeVariant.vibrant => SchemeVibrant(
+          sourceColorHct: sourceColor,
+          isDark: isDark,
+          contrastLevel: contrastLevel,
+        ),
+        DynamicSchemeVariant.expressive => SchemeExpressive(
+          sourceColorHct: sourceColor,
+          isDark: isDark,
+          contrastLevel: contrastLevel,
+        ),
+        DynamicSchemeVariant.rainbow => SchemeRainbow(
+          sourceColorHct: sourceColor,
+          isDark: isDark,
+          contrastLevel: contrastLevel,
+        ),
+        DynamicSchemeVariant.fruitSalad => SchemeFruitSalad(
+          sourceColorHct: sourceColor,
+          isDark: isDark,
+          contrastLevel: contrastLevel,
+        ),
+        DynamicSchemeVariant.fidelity || DynamicSchemeVariant.content =>
+          throw StateError('Unreachable'),
+      };
+      if (_sharedPaletteSchemeCache.length >= 8) {
+        _sharedPaletteSchemeCache.clear();
+      }
+      _sharedPaletteSchemeCache[key] = scheme;
+      return scheme;
+    }
     final Hct sourceColor = Hct.fromInt(seedColor.value);
     return switch (schemeVariant) {
-      DynamicSchemeVariant.tonalSpot => SchemeTonalSpot(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
       DynamicSchemeVariant.fidelity => SchemeFidelity(
         sourceColorHct: sourceColor,
         isDark: isDark,
@@ -1994,36 +2071,7 @@ class ColorScheme with Diagnosticable {
         isDark: isDark,
         contrastLevel: contrastLevel,
       ),
-      DynamicSchemeVariant.monochrome => SchemeMonochrome(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.neutral => SchemeNeutral(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.vibrant => SchemeVibrant(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.expressive => SchemeExpressive(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.rainbow => SchemeRainbow(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.fruitSalad => SchemeFruitSalad(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
+      _ => throw StateError('Unreachable'),
     };
   }
 
