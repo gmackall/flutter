@@ -18,13 +18,15 @@ AndroidExternalViewEmbedderWrapper::AndroidExternalViewEmbedderWrapper(
     const AndroidContext& android_context,
     std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
     std::shared_ptr<AndroidSurfaceFactory> surface_factory,
-    const TaskRunners& task_runners)
+    const TaskRunners& task_runners,
+    std::shared_ptr<DetachedRenderingState> detached_rendering)
     : ExternalViewEmbedder(),
       meets_hcpp_criteria_(meets_hcpp_criteria),
       android_context_(android_context),
       task_runners_(task_runners),
       jni_facade_(std::move(jni_facade)),
-      surface_factory_(std::move(surface_factory)) {}
+      surface_factory_(std::move(surface_factory)),
+      detached_rendering_(std::move(detached_rendering)) {}
 
 void AndroidExternalViewEmbedderWrapper::EnsureInitialized() {
   if (non_hcpp_view_embedder_ || hcpp_view_embedder_) {
@@ -35,7 +37,8 @@ void AndroidExternalViewEmbedderWrapper::EnsureInitialized() {
       impeller::ContextVK::Cast(*android_context_.GetImpellerContext())
           .GetShouldEnableSurfaceControlSwapchain()) {
     hcpp_view_embedder_ = std::make_unique<AndroidExternalViewEmbedder2>(
-        android_context_, jni_facade_, surface_factory_, task_runners_);
+        android_context_, jni_facade_, surface_factory_, task_runners_,
+        detached_rendering_);
   } else {
     non_hcpp_view_embedder_ = std::make_unique<AndroidExternalViewEmbedder>(
         android_context_, jni_facade_, surface_factory_, task_runners_);

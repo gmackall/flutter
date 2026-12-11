@@ -270,6 +270,15 @@ static void SurfaceCreated(JNIEnv* env,
   ANDROID_SHELL_HOLDER->GetPlatformView()->NotifyCreated(std::move(window));
 }
 
+static void PrewarmSurface(JNIEnv* env,
+                           jobject jcaller,
+                           jlong shell_holder,
+                           jint width,
+                           jint height) {
+  ANDROID_SHELL_HOLDER->GetPlatformView()->PrewarmSurface(
+      DlISize(width, height));
+}
+
 static void SurfaceWindowChanged(JNIEnv* env,
                                  jobject jcaller,
                                  jlong shell_holder,
@@ -607,6 +616,14 @@ static void ScheduleFrame(JNIEnv* env, jobject jcaller, jlong shell_holder) {
   ANDROID_SHELL_HOLDER->GetPlatformView()->ScheduleFrame();
 }
 
+static jboolean EnsureFrameSubmitted(JNIEnv* env,
+                                     jobject jcaller,
+                                     jlong shell_holder) {
+  return ANDROID_SHELL_HOLDER->GetPlatformView()->EnsureFrameSubmitted()
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
 static void InvokePlatformMessageResponseCallback(JNIEnv* env,
                                                   jobject jcaller,
                                                   jlong shell_holder,
@@ -824,6 +841,11 @@ bool RegisterApi(JNIEnv* env) {
           .fnPtr = reinterpret_cast<void*>(&SurfaceCreated),
       },
       {
+          .name = "nativePrewarmSurface",
+          .signature = "(JII)V",
+          .fnPtr = reinterpret_cast<void*>(&PrewarmSurface),
+      },
+      {
           .name = "nativeSurfaceWindowChanged",
           .signature = "(JLandroid/view/Surface;)V",
           .fnPtr = reinterpret_cast<void*>(&SurfaceWindowChanged),
@@ -889,6 +911,11 @@ bool RegisterApi(JNIEnv* env) {
           .name = "nativeScheduleFrame",
           .signature = "(J)V",
           .fnPtr = reinterpret_cast<void*>(&ScheduleFrame),
+      },
+      {
+          .name = "nativeEnsureFrameSubmitted",
+          .signature = "(J)Z",
+          .fnPtr = reinterpret_cast<void*>(&EnsureFrameSubmitted),
       },
       {
           .name = "nativeUnregisterTexture",

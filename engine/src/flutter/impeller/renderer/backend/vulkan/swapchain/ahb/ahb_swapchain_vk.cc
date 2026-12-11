@@ -22,11 +22,13 @@ AHBSwapchainVK::AHBSwapchainVK(
     const std::shared_ptr<android::SurfaceControl>& surface_control,
     const CreateTransactionCB& cb,
     const ISize& size,
-    bool enable_msaa)
+    bool enable_msaa,
+    bool detached)
     : context_(context),
       surface_control_(surface_control),
       enable_msaa_(enable_msaa),
-      cb_(cb) {
+      cb_(cb),
+      detached_(detached) {
   UpdateSurfaceSize(size);
 }
 
@@ -70,13 +72,52 @@ void AHBSwapchainVK::UpdateSurfaceSize(const ISize& size) {
                                          surface_control_,  //
                                          cb_,               //
                                          size,              //
-                                         enable_msaa_       //
+                                         enable_msaa_,      //
+                                         detached_          //
   );
   if (!impl || !impl->IsValid()) {
     VALIDATION_LOG << "Could not resize swapchain to size: " << size;
     return;
   }
   impl_ = std::move(impl);
+}
+
+// |SwapchainVK|
+bool AHBSwapchainVK::IsDetached() const {
+  return detached_;
+}
+
+// |SwapchainVK|
+ISize AHBSwapchainVK::GetDetachedSize() const {
+  return impl_ ? impl_->GetSize() : ISize{};
+}
+
+// |SwapchainVK|
+SwapchainVK::AttachResult AHBSwapchainVK::AttachWindow(
+    ANativeWindow* window,
+    bool present_detached_drawable) {
+  if (!detached_ || !IsValid() || !window) {
+    return AttachResult::kFailed;
+  }
+  TRACE_EVENT0("impeller", "AHBSwapchainVK::AttachWindow");
+  auto surface_control = std::shared_ptr<android::SurfaceControl>(
+      android::SurfaceControl::Create(window, "ImpellerSurface"));
+  if (!surface_control || !surface_control->IsValid()) {
+    return AttachResult::kFailed;
+  }
+  surface_control_ = std::move(surface_control);
+  detached_ = false;
+  return impl_->AttachSurfaceControl(surface_control_,
+                                     present_detached_drawable)
+             ? AttachResult::kAttachedAndPresented
+             : AttachResult::kAttached;
+}
+
+// |SwapchainVK|
+void AHBSwapchainVK::DiscardDetachedDrawable() {
+  if (impl_) {
+    impl_->DiscardPendingPresent();
+  }
 }
 
 }  // namespace impeller

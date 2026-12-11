@@ -522,11 +522,57 @@ class Shell final : public PlatformView::Delegate,
 
   bool first_frame_rasterized_ = false;
 
+  // The state of the surface that the rasterizer renders to before the
+  // platform view is created. See |OnPlatformViewPrewarmSurface|.
+  struct PrewarmedSurfaceState {
+    // Whether the platform view asked for a prewarmed surface and has not been
+    // created since. Written on the platform thread, read on the UI thread.
+    std::atomic<bool> requested = false;
+    // Monotonic generation incremented synchronously on the platform thread in
+    // OnPlatformViewSetViewportMetrics.
+    std::atomic<uint64_t> metrics_generation = 0;
+    // Latest metrics_generation applied on the UI thread (UI-thread only).
+    uint64_t ui_applied_generation = 0;
+    // metrics_generation for which a frame was committed on the UI thread while
+    // `requested` was true.
+    std::atomic<uint64_t> committed_generation = 0;
+    // Set to true on the raster thread after `rasterizer->Setup(prewarmed)`
+    // succeeds, and cleared when consumed or abandoned.
+    std::atomic<bool> setup_succeeded = false;
+    // The following are only accessed on the raster thread.
+    //
+    // Whether the rasterizer is rendering to the prewarmed surface.
+    bool active = false;
+    // The number of frames rendered to the prewarmed surface.
+    size_t frame_count = 0;
+    PlatformView::PrewarmedSurface surface;
+  };
+  const std::shared_ptr<PrewarmedSurfaceState> prewarmed_surface_ =
+      std::make_shared<PrewarmedSurfaceState>();
+
   // True if a first frame has not yet been rendered.
   //
   // This is read and written lock-free on the raster thread, and read under
   // waiting_for_first_frame_mutex_ in AddFirstFrameCallback.
   std::atomic<bool> waiting_for_first_frame_ = true;
+
+  // Tracks whether a frame has been submitted for rasterization since the
+  // platform view's rendering surface was created.
+  //
+  // Written on the platform thread when the surface is created or destroyed
+  // and on the UI thread when a frame is committed to the pipeline.
+  //
+  // With a dedicated UI thread, a frame committed while the surface is being
+  // created can be recorded as submitted even though the rasterizer drops it
+  // for lack of a surface. Creating the surface schedules another frame, so
+  // this only makes `kFrameSubmitted` early by that one frame.
+  enum class SurfaceFrameState {
+    kNoSurface,
+    kAwaitingFrame,
+    kFrameSubmitted,
+  };
+  std::atomic<SurfaceFrameState> surface_frame_state_ =
+      SurfaceFrameState::kNoSurface;
 
   std::mutex waiting_for_first_frame_mutex_;
   // Guarded by waiting_for_first_frame_mutex_.
@@ -623,10 +669,23 @@ class Shell final : public PlatformView::Delegate,
       PlatformView::SurfaceFactory surface_factory) override;
 
   // |PlatformView::Delegate|
+  void OnPlatformViewPrewarmSurface(
+      PlatformView::PrewarmedSurface surface) override;
+
+  // |PlatformView::Delegate|
+  void OnPlatformViewCreatedWithPrewarmedSurface(
+      PlatformView::PrewarmedSurfaceAttacher attacher,
+      PlatformView::SurfaceFactory surface_factory,
+      bool prewarmed_size_matches = true) override;
+
+  // |PlatformView::Delegate|
   void OnPlatformViewDestroyed() override;
 
   // |PlatformView::Delegate|
   void OnPlatformViewScheduleFrame() override;
+
+  // |PlatformView::Delegate|
+  bool OnPlatformViewEnsureFrameSubmitted() override;
 
   // |PlatformView::Delegate|
   void OnPlatformViewAddView(int64_t view_id,

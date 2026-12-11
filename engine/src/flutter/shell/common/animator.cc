@@ -290,6 +290,14 @@ void Animator::RequestFrame(bool regenerate_layer_trees) {
       });
 }
 
+bool Animator::BeginScheduledFrameNow() {
+  FML_DCHECK(task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread());
+  if (!frame_scheduled_) {
+    return false;
+  }
+  return waiter_->FireCallbackNow();
+}
+
 void Animator::AwaitVSync() {
   waiter_->AsyncWaitForVsync(
       [self = weak_factory_.GetWeakPtr()](

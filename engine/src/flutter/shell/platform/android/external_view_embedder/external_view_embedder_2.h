@@ -8,6 +8,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include "flutter/shell/platform/android/detached_rendering_state.h"
 #include "flutter/common/task_runners.h"
 #include "flutter/flow/embedded_views.h"
 #include "flutter/shell/platform/android/context/android_context.h"
@@ -37,7 +38,8 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
       const AndroidContext& android_context,
       std::shared_ptr<PlatformViewAndroidJNI> jni_facade,
       std::shared_ptr<AndroidSurfaceFactory> surface_factory,
-      const TaskRunners& task_runners);
+      const TaskRunners& task_runners,
+      std::shared_ptr<DetachedRenderingState> detached_rendering = nullptr);
 
   // |ExternalViewEmbedder|
   void PrerollCompositeEmbeddedView(
@@ -113,6 +115,10 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
 
   // The task runners.
   const TaskRunners task_runners_;
+
+  // Whether frames are being rendered before the native window exists. May be
+  // null.
+  const std::shared_ptr<DetachedRenderingState> detached_rendering_;
 
   enum class OverlayLayerState {
     kHidden,
