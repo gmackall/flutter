@@ -619,5 +619,27 @@ TEST(ContextVKTest, IdleWaiterWaitsForQueueSubmit) {
   EXPECT_TRUE(wait_idle_called);
 }
 
+TEST(ContextVKTest, PrewarmTransferPipelinesRecordsCopyOnce) {
+  const std::shared_ptr<ContextVK> context = MockVulkanContextBuilder().Build();
+  ASSERT_NE(context, nullptr);
+
+  context->PrewarmTransferPipelinesIfNeeded();
+  auto functions = GetMockVulkanFunctions(context->GetDevice());
+  const size_t copies_after_first = std::count(
+      functions->begin(), functions->end(), "vkCmdCopyBufferToImage");
+  EXPECT_GE(copies_after_first, 2u);
+  // Prewarm must record into a local throwaway command buffer without
+  // submitting to any VkQueue (so it never contends on queue_mutex_ or
+  // allocates GPU work).
+  EXPECT_EQ(std::count(functions->begin(), functions->end(), "vkQueueSubmit"),
+            0);
+
+  // Second invocation must be a no-op via std::call_once.
+  context->PrewarmTransferPipelinesIfNeeded();
+  const size_t copies_after_second = std::count(
+      functions->begin(), functions->end(), "vkCmdCopyBufferToImage");
+  EXPECT_EQ(copies_after_first, copies_after_second);
+}
+
 }  // namespace testing
 }  // namespace impeller
