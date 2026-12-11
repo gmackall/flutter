@@ -365,7 +365,9 @@ AndroidContextDynamicImpeller::TryGetEarlyRuntimeStageBackend(
 void AndroidContextDynamicImpeller::PrewarmImpellerContext(
     int api_level,
     const AndroidContext::ContextSettings& settings,
-    fml::RefPtr<fml::TaskRunner> prewarm_io_task_runner) {
+    fml::RefPtr<fml::TaskRunner> prewarm_io_task_runner,
+    std::function<fml::RefPtr<fml::TaskRunner>()>
+        lazy_io_task_runner_provider) {
   PrewarmState& state = GetPrewarmState();
   {
     std::scoped_lock lock(state.mutex);
@@ -378,7 +380,9 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
   }
 
   std::thread([api_level, settings,
-               prewarm_io_task_runner = std::move(prewarm_io_task_runner)]() {
+               prewarm_io_task_runner = std::move(prewarm_io_task_runner),
+               lazy_io_task_runner_provider =
+                   std::move(lazy_io_task_runner_provider)]() mutable {
     fml::Thread::SetCurrentThreadName(fml::Thread::ThreadConfig(
         "impeller-prewarm", fml::Thread::ThreadPriority::kRaster));
     fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
@@ -411,6 +415,10 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
     if (!vk_ctx) {
       TRACE_EVENT0("flutter", "PrewarmGLImpellerContext");
       auto display = std::make_unique<impeller::egl::Display>();
+      if (display && display->IsValid() && !prewarm_io_task_runner &&
+          lazy_io_task_runner_provider) {
+        prewarm_io_task_runner = lazy_io_task_runner_provider();
+      }
       if (display && display->IsValid() && prewarm_io_task_runner) {
         swappable_io_runner =
             std::make_shared<SwappableBasicTaskRunner>(prewarm_io_task_runner);

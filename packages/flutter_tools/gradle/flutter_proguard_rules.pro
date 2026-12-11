@@ -12,3 +12,7 @@
 # See https://github.com/flutter/flutter/issues/154580.
 -if class * implements io.flutter.embedding.engine.plugins.FlutterPlugin
 -keep,allowshrinking,allowobfuscation class <1>
+
+# Keep Flutter's startup pre-warm initializers instantiated via manifest reflection.
+-keep class io.flutter.embedding.engine.loader.FlutterStartupInitializer { <init>(); }
+-keep class io.flutter.embedding.engine.loader.FlutterStartupInitProvider { <init>(); }

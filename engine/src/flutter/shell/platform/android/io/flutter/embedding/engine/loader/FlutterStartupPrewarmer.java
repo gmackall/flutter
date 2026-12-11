@@ -16,6 +16,7 @@ import android.content.res.AssetManager;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Process;
+import android.os.UserManager;
 import android.provider.Settings;
 import android.text.format.DateFormat;
 import android.view.Display;
@@ -108,12 +109,19 @@ public final class FlutterStartupPrewarmer {
    * multiple times; skips if tests have installed a custom {@link FlutterInjector}.
    */
   public static void onApplicationAttach(@NonNull Context context) {
-    if (FlutterInjector.isInstanceOverridden() || !started.compareAndSet(false, true)) {
+    if (FlutterInjector.isInstanceOverridden()) {
       return;
     }
     final Context appContext =
         context.getApplicationContext() != null ? context.getApplicationContext() : context;
     if (Build.VERSION.SDK_INT >= API_LEVELS.API_28 && !Api28Impl.isMainProcess(appContext)) {
+      return;
+    }
+    // Skip pre-warming during Direct Boot while credential-encrypted storage is locked.
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_24 && !Api24Impl.isUserUnlocked(appContext)) {
+      return;
+    }
+    if (!started.compareAndSet(false, true)) {
       return;
     }
     prewarmedAppContext = appContext;
@@ -345,6 +353,18 @@ public final class FlutterStartupPrewarmer {
           nativeSpellCheckServiceDefined);
     } catch (Throwable throwable) {
       return null;
+    }
+  }
+
+  @RequiresApi(API_LEVELS.API_24)
+  private static class Api24Impl {
+    static boolean isUserUnlocked(@NonNull Context context) {
+      if (context.isDeviceProtectedStorage()) {
+        return false;
+      }
+      final UserManager userManager =
+          (UserManager) context.getSystemService(Context.USER_SERVICE);
+      return userManager == null || userManager.isUserUnlocked();
     }
   }
 

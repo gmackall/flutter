@@ -305,6 +305,7 @@ class FlutterPlugin : Plugin<Project> {
         // the source of truth for HCPP; see addTasksForEnableHcppManifest for why injecting
         // into the library manifest would break host builds that explicitly opt out.
         FlutterPluginUtils.addTasksForEnableHcppManifest(projectToAddTasksTo)
+        FlutterPluginUtils.addTasksForStartupPrewarmManifest(projectToAddTasksTo)
 
         val targetPlatforms: List<String> =
             FlutterPluginUtils.getTargetPlatforms(projectToAddTasksTo)
