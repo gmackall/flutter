@@ -128,6 +128,27 @@ class PipelineLibrary : public std::enable_shared_from_this<PipelineLibrary> {
   ///
   virtual void PerformEagerly(const PipelineDescriptor& descriptor);
 
+  //----------------------------------------------------------------------------
+  /// @brief      Marks subsequent async `GetPipeline` requests on the calling
+  ///             thread as low priority (e.g. Wave 2 warm-up shaders that are
+  ///             rarely needed for Frame 1). Backends that do not distinguish
+  ///             warm-up waves ignore this hint.
+  ///
+  virtual void SetAsyncCompileLowPriority(bool low_priority);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Pauses or unpauses background compilation of low-priority
+  ///             pipelines while keeping high-priority Wave 1 compilation and
+  ///             on-demand `PerformEagerly` active.
+  ///
+  virtual void SetLowPriorityCompilesPaused(bool paused);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Permanently releases any paused low-priority pipeline
+  ///             compiles so they drain eagerly in the background.
+  ///
+  virtual void ReleaseLowPriorityCompiles();
+
  protected:
   PipelineLibrary();
 

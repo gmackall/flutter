@@ -6,12 +6,15 @@
 #define FLUTTER_SHELL_PLATFORM_ANDROID_ANDROID_SURFACE_GL_IMPELLER_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include "flutter/fml/macros.h"
 #include "flutter/impeller/renderer/context.h"
+#include "flutter/impeller/renderer/surface.h"
 #include "flutter/shell/gpu/gpu_surface_gl_delegate.h"
+#include "flutter/shell/platform/android/ahb_swapchain_gles.h"
 #include "flutter/shell/platform/android/android_context_gl_impeller.h"
 #include "flutter/shell/platform/android/surface/android_native_window.h"
 #include "flutter/shell/platform/android/surface/android_surface.h"
@@ -91,6 +94,20 @@ class AndroidSurfaceGLImpeller final : public GPUSurfaceGLDelegate,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
 
   // |AndroidSurface|
+  bool PrepareDetachedRendering(
+      const DlISize& size,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
+
+  // |AndroidSurface|
+  void DiscardDetachedFrame() override;
+
+  // |AndroidSurface|
+  AttachResult AttachNativeWindow(
+      fml::RefPtr<AndroidNativeWindow> window,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+      bool present_detached_frame) override;
+
+  // |AndroidSurface|
   std::unique_ptr<Surface> CreateSnapshotSurface() override;
 
   // |AndroidSurface|
@@ -121,10 +138,15 @@ class AndroidSurfaceGLImpeller final : public GPUSurfaceGLDelegate,
   std::shared_ptr<AndroidContextGLImpeller> android_context_;
   std::unique_ptr<impeller::egl::Surface> onscreen_surface_;
   std::unique_ptr<impeller::egl::Surface> offscreen_surface_;
+  std::unique_ptr<AHBSwapchainGLES> ahb_swapchain_;
   fml::RefPtr<AndroidNativeWindow> native_window_;
+  DlISize onscreen_size_;
 
   bool is_valid_ = false;
   std::optional<bool> should_clear_context_between_frames_;
+
+  std::optional<std::unique_ptr<impeller::Surface>> AcquireSwapchainSurface(
+      const DlISize& size);
 
   bool OnGLContextMakeCurrent();
 

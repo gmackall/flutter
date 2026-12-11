@@ -32,7 +32,10 @@ class AndroidContextGLImpeller : public AndroidContext {
   bool ResourceContextClearCurrent();
   std::unique_ptr<impeller::egl::Surface> CreateOffscreenSurface();
   bool OnscreenContextMakeCurrent(impeller::egl::Surface* onscreen_surface);
+  bool OnscreenContextMakeCurrentSurfaceless();
+  bool OnscreenContextSupportsSurfaceless() const;
   bool OnscreenContextClearCurrent();
+  EGLDisplay GetEGLDisplayHandle() const;
   std::unique_ptr<impeller::egl::Surface> CreateOnscreenSurface(
       EGLNativeWindowType window);
 
@@ -46,6 +49,7 @@ class AndroidContextGLImpeller : public AndroidContext {
   std::unique_ptr<impeller::egl::Context> onscreen_context_;
   std::unique_ptr<impeller::egl::Context> offscreen_context_;
   bool is_valid_ = false;
+  bool onscreen_supports_surfaceless_ = false;
   std::shared_ptr<fml::BasicTaskRunner> io_task_runner_;
 
   FML_DISALLOW_COPY_AND_ASSIGN(AndroidContextGLImpeller);

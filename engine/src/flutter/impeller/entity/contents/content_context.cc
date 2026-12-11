@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "flutter/display_list/image/dl_image.h"
+#include "flutter/fml/closure.h"
 #include "fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/core/formats.h"
@@ -604,7 +605,34 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
     // how many scenes use them.
     pipelines->solid_fill.CreateDefault(context, options_opaque_trianglestrip);
     pipelines->texture.CreateDefault(context, options_trianglestrip);
-    pipelines->fast_gradient.CreateDefault(context, options_triangle);
+    pipelines->rrect_blur.CreateDefault(context, options_trianglestrip);
+    /// Setup default clip pipeline ahead of gradients since Material 3 apps
+    /// commonly clip cards, chips, and rounded rects on the very first frame.
+    auto clip_pipeline_descriptor =
+        ClipPipeline::Builder::MakeDefaultPipelineDescriptor(context);
+    if (!clip_pipeline_descriptor.has_value()) {
+      return nullptr;
+    }
+    const auto clip_options = ContentContextOptions{
+        .sample_count = pass_sample_count,
+        .blend_mode = BlendMode::kDst,
+        .depth_compare = CompareFunction::kGreaterEqual,
+        .stencil_mode =
+            ContentContextOptions::StencilMode::kCoverCompareInverted,
+        .primitive_type = PrimitiveType::kTriangleStrip,
+        .color_attachment_pixel_format = default_color_format,
+        .depth_write_enabled = true};
+    clip_options.ApplyToPipelineDescriptor(*clip_pipeline_descriptor);
+    auto clip_color_attachments =
+        clip_pipeline_descriptor->GetColorAttachmentDescriptors();
+    for (auto& color_attachment : clip_color_attachments) {
+      color_attachment.second.write_mask = ColorWriteMaskBits::kNone;
+    }
+    clip_pipeline_descriptor->SetColorAttachmentDescriptors(
+        std::move(clip_color_attachments));
+    pipelines->clip.SetDefault(
+        *context.GetPipelineLibrary(), clip_options,
+        std::make_unique<ClipPipeline>(context, clip_pipeline_descriptor));
     pipelines->circle.CreateDefault(context, options_trianglestrip);
     if (context.GetFlags().use_sdfs) {
       if (context.GetCapabilities()->SupportsSSBO()) {
@@ -614,6 +642,22 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
       }
       pipelines->complex_rse.CreateDefault(context, options_trianglestrip);
     }
+
+    // Wave 2 (low-priority): gradients, blurs, blends, and filters are rarely
+    // needed on Frame 1. On backends with a 2-wave compile queue (OpenGLES),
+    // holding these until Frame 1 Present() avoids starving Frame 1 CPU cores
+    // while still warming every default pipeline eagerly right after Frame 1.
+    auto pipeline_library = context.GetPipelineLibrary();
+    if (pipeline_library) {
+      pipeline_library->SetAsyncCompileLowPriority(true);
+    }
+    fml::ScopedCleanupClosure reset_compile_priority([pipeline_library]() {
+      if (pipeline_library) {
+        pipeline_library->SetAsyncCompileLowPriority(false);
+      }
+    });
+
+    pipelines->fast_gradient.CreateDefault(context, options_triangle);
 
     if (context.GetCapabilities()->SupportsSSBO()) {
       pipelines->linear_gradient_ssbo_fill.CreateDefault(context,
@@ -662,42 +706,10 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
                                                    options_trianglestrip);
     }
 
-    /// Setup default clip pipeline.
-    auto clip_pipeline_descriptor =
-        ClipPipeline::Builder::MakeDefaultPipelineDescriptor(context);
-    if (!clip_pipeline_descriptor.has_value()) {
-      return nullptr;
-    }
-    // Clips blend with `kDst` so that they never change the color, see
-    // `ClipContents::Render`. Every intersect clip that uses the stencil
-    // buffer, such as one to a rounded rectangle or a path, ends with this
-    // draw, which writes depth outside the clip shape.
-    const auto clip_options = ContentContextOptions{
-        .sample_count = pass_sample_count,
-        .blend_mode = BlendMode::kDst,
-        .depth_compare = CompareFunction::kGreaterEqual,
-        .stencil_mode =
-            ContentContextOptions::StencilMode::kCoverCompareInverted,
-        .primitive_type = PrimitiveType::kTriangleStrip,
-        .color_attachment_pixel_format = default_color_format,
-        .depth_write_enabled = true};
-    clip_options.ApplyToPipelineDescriptor(*clip_pipeline_descriptor);
-    // Disable write to all color attachments.
-    auto clip_color_attachments =
-        clip_pipeline_descriptor->GetColorAttachmentDescriptors();
-    for (auto& color_attachment : clip_color_attachments) {
-      color_attachment.second.write_mask = ColorWriteMaskBits::kNone;
-    }
-    clip_pipeline_descriptor->SetColorAttachmentDescriptors(
-        std::move(clip_color_attachments));
-    pipelines->clip.SetDefault(
-        *context.GetPipelineLibrary(), clip_options,
-        std::make_unique<ClipPipeline>(context, clip_pipeline_descriptor));
     pipelines->texture_downsample.CreateDefault(
         context, options_no_msaa_no_depth_stencil);
     pipelines->texture_downsample_bounded.CreateDefault(
         context, options_no_msaa_no_depth_stencil);
-    pipelines->rrect_blur.CreateDefault(context, options_trianglestrip);
     pipelines->rsuperellipse_blur.CreateDefault(context, options_trianglestrip);
     pipelines->texture_strict_src.CreateDefault(context, options_trianglestrip);
     pipelines->tiled_texture.CreateDefault(context, options_trianglestrip,
@@ -715,7 +727,6 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
     // mode is selected with uniforms, see `SetPorterDuffCoefficients`.
     pipelines->porter_duff_blend.CreateDefault(context, options_trianglestrip,
                                                {supports_decal});
-  }
 
   if (context.GetCapabilities()->SupportsFramebufferFetch()) {
     pipelines->framebuffer_blend_color.CreateDefault(
@@ -835,6 +846,7 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
     pipelines->texture_downsample_gles.CreateDefault(
         context, options_no_msaa_no_depth_stencil);
 #endif  // IMPELLER_ENABLE_OPENGLES
+  }
   }
 
   return pipelines;

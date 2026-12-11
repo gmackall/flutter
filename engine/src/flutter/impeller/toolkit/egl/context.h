@@ -62,6 +62,15 @@ class Context {
   bool MakeCurrent(const Surface& surface) const;
 
   //----------------------------------------------------------------------------
+  /// @brief      Make the context current on the calling thread without a draw
+  ///             or read surface (requires EGL_KHR_surfaceless_context / EGL
+  ///             1.5).
+  ///
+  /// @return     If the context could be made current surfaceless.
+  ///
+  bool MakeCurrentSurfaceless() const;
+
+  //----------------------------------------------------------------------------
   /// @brief      Clear the thread association of this context.
   ///
   /// @return     If the thread association could be cleared.

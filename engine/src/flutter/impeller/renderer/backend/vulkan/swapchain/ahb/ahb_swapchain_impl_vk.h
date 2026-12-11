@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "flutter/fml/closure.h"
 #include "impeller/base/thread.h"
@@ -85,7 +86,8 @@ class AHBSwapchainImplVK final
       std::weak_ptr<android::SurfaceControl> surface_control,
       const CreateTransactionCB& cb,
       const ISize& size,
-      bool enable_msaa);
+      bool enable_msaa,
+      bool detached = false);
 
   ~AHBSwapchainImplVK();
 
@@ -125,6 +127,36 @@ class AHBSwapchainImplVK final
 
   void AddFinalCommandBuffer(std::shared_ptr<CommandBuffer> cmd_buffer);
 
+  //----------------------------------------------------------------------------
+  /// @brief      Attaches the surface control that a detached swapchain
+  ///             presents to. If an image was rendered while the swapchain was
+  ///             detached, the newest one is presented right away.
+  ///
+  ///             Must be called on the thread that acquires and presents
+  ///             drawables.
+  ///
+  /// @param[in]  surface_control  The surface control to present to.
+  /// @param[in]  present_pending  If the newest image that was rendered while
+  ///                              detached should be presented. Otherwise it
+  ///                              is discarded.
+  ///
+  /// @return     If an image that was rendered while detached was presented.
+  ///
+  bool AttachSurfaceControl(
+      std::weak_ptr<android::SurfaceControl> surface_control,
+      bool present_pending);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Discards the image that was rendered while detached and is
+  ///             waiting to be presented, if any.
+  ///
+  void DiscardPendingPresent();
+
+  //----------------------------------------------------------------------------
+  /// @return     If this swapchain has no surface control to present to yet.
+  ///
+  bool IsDetached() const;
+
  private:
   using AutoSemaSignaler = std::shared_ptr<fml::ScopedCleanupClosure>;
 
@@ -149,14 +181,32 @@ class AHBSwapchainImplVK final
   CreateTransactionCB cb_;
   bool is_valid_ = false;
 
+  // The newest image rendered while there was no surface control to present
+  // it to, along with the fence that signals when its rendering is done.
+  struct PendingPresent {
+    std::shared_ptr<AHBTextureSourceVK> texture;
+    fml::UniqueFD present_ready;
+  };
+  // Whether the swapchain was created without a surface control and none has
+  // been attached yet. Only accessed on the presenting thread.
+  bool detached_ = false;
+  std::optional<PendingPresent> pending_present_;
+
   explicit AHBSwapchainImplVK(
       const std::weak_ptr<Context>& context,
       std::weak_ptr<android::SurfaceControl> surface_control,
       const CreateTransactionCB& cb,
       const ISize& size,
-      bool enable_msaa);
+      bool enable_msaa,
+      bool detached);
 
   bool Present(const std::shared_ptr<AHBTextureSourceVK>& texture);
+
+  bool PresentToSurfaceControl(
+      const android::SurfaceControl& control,
+      const std::shared_ptr<AHBTextureSourceVK>& texture,
+      fml::UniqueFD present_ready,
+      android::SurfaceTransaction transaction);
 
   void WaitIdle() const;
 

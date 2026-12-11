@@ -104,6 +104,8 @@ source_set("flutter_shell_native_src") {
   visibility = [ ":*" ]
 
   sources = [
+    "ahb_swapchain_gles.cc",
+    "ahb_swapchain_gles.h",
     "android_context_dynamic_impeller.cc",
     "android_context_dynamic_impeller.h",
     "android_context_gl_impeller.cc",
@@ -270,6 +272,7 @@ android_java_sources = [
   "io/flutter/embedding/android/RenderMode.java",
   "io/flutter/embedding/android/SurfaceHolderCallbackCompat.java",
   "io/flutter/embedding/android/TransparencyMode.java",
+  "io/flutter/embedding/android/ViewportMetricsMemo.java",
   "io/flutter/embedding/android/WindowInfoRepositoryCallbackAdapterWrapper.java",
   "io/flutter/embedding/engine/FlutterEngine.java",
   "io/flutter/embedding/engine/FlutterEngineCache.java",

@@ -174,13 +174,24 @@ AndroidContextGLImpeller::AndroidContextGLImpeller(
     return;
   }
 
-  // Creating the impeller::Context requires a current context, which requires
-  // some surface.
-  auto offscreen_surface =
-      display_->CreatePixelBufferSurface(*offscreen_config, 1u, 1u);
-  if (!offscreen_context->MakeCurrent(*offscreen_surface)) {
-    FML_LOG(ERROR) << "Could not make offscreen context current.";
-    return;
+  // Creating the impeller::Context requires a current context. Prefer making
+  // |onscreen_context| current surfaceless (EGL_KHR_surfaceless_context / EGL
+  // 1.5) so the driver's one-time per-context initialization of the onscreen
+  // context happens here (pre-surface) instead of stalling surfaceCreated,
+  // while |offscreen_context| initializes in parallel on the IO thread.
+  bool created_on_onscreen = false;
+  std::unique_ptr<impeller::egl::Surface> offscreen_surface;
+  if (onscreen_context->MakeCurrentSurfaceless()) {
+    created_on_onscreen = true;
+    onscreen_supports_surfaceless_ = true;
+  } else {
+    offscreen_surface =
+        display_->CreatePixelBufferSurface(*offscreen_config, 1u, 1u);
+    if (!offscreen_surface ||
+        !offscreen_context->MakeCurrent(*offscreen_surface)) {
+      FML_LOG(ERROR) << "Could not make offscreen context current.";
+      return;
+    }
   }
 
   auto impeller_context = CreateImpellerContext(
@@ -191,9 +202,16 @@ AndroidContextGLImpeller::AndroidContextGLImpeller(
     return;
   }
 
-  if (!offscreen_context->ClearCurrent()) {
-    FML_LOG(ERROR) << "Could not clear offscreen context.";
-    return;
+  if (created_on_onscreen) {
+    if (!onscreen_context->ClearCurrent()) {
+      FML_LOG(ERROR) << "Could not clear onscreen context.";
+      return;
+    }
+  } else {
+    if (!offscreen_context->ClearCurrent()) {
+      FML_LOG(ERROR) << "Could not clear offscreen context.";
+      return;
+    }
   }
   // Setup context listeners.
   impeller::egl::Context::LifecycleListener listener =
@@ -258,12 +276,28 @@ bool AndroidContextGLImpeller::OnscreenContextMakeCurrent(
   return onscreen_context_->MakeCurrent(*onscreen_surface);
 }
 
+bool AndroidContextGLImpeller::OnscreenContextMakeCurrentSurfaceless() {
+  if (!onscreen_context_ || !onscreen_supports_surfaceless_) {
+    return false;
+  }
+
+  return onscreen_context_->MakeCurrentSurfaceless();
+}
+
+bool AndroidContextGLImpeller::OnscreenContextSupportsSurfaceless() const {
+  return onscreen_supports_surfaceless_;
+}
+
 bool AndroidContextGLImpeller::OnscreenContextClearCurrent() {
   if (!onscreen_context_) {
     return false;
   }
 
   return onscreen_context_->ClearCurrent();
+}
+
+EGLDisplay AndroidContextGLImpeller::GetEGLDisplayHandle() const {
+  return display_ ? display_->GetHandle() : EGL_NO_DISPLAY;
 }
 
 std::unique_ptr<impeller::egl::Surface>
