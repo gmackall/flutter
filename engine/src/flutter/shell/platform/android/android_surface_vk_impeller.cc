@@ -44,7 +44,9 @@ std::unique_ptr<Surface> AndroidSurfaceVKImpeller::CreateGPUSurface(
     return nullptr;
   }
 
-  if (!native_window_ || !native_window_->IsValid()) {
+  // Frames can be rendered to a detached swapchain before there is a window.
+  const bool has_window = native_window_ && native_window_->IsValid();
+  if (!has_window && detached_swapchain_.expired()) {
     return nullptr;
   }
 
@@ -72,20 +74,10 @@ bool AndroidSurfaceVKImpeller::ResourceContextClearCurrent() {
   return true;
 }
 
-bool AndroidSurfaceVKImpeller::SetNativeWindow(
-    fml::RefPtr<AndroidNativeWindow> window,
+namespace {
+impeller::CreateTransactionCB MakeCreateTransactionCB(
     const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
-  if (window && (native_window_ == window)) {
-    return OnScreenSurfaceResize(window->GetSize());
-  }
-
-  native_window_ = nullptr;
-
-  if (!window || !window->IsValid()) {
-    return false;
-  }
-
-  impeller::CreateTransactionCB cb = [jni_facade = jni_facade]() {
+  return [jni_facade = jni_facade]() {
     FML_CHECK(jni_facade) << "JNI was nullptr";
     std::function<void()> publish_callback;
     ASurfaceTransaction* tx = jni_facade->createTransaction(publish_callback);
@@ -95,6 +87,87 @@ bool AndroidSurfaceVKImpeller::SetNativeWindow(
     return impeller::android::SurfaceTransaction(tx,
                                                  std::move(publish_callback));
   };
+}
+}  // namespace
+
+bool AndroidSurfaceVKImpeller::PrepareDetachedRendering(
+    const DlISize& size,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  if (!IsValid() || native_window_ || size.IsEmpty()) {
+    return false;
+  }
+  auto swapchain = impeller::SwapchainVK::CreateDetached(
+      std::reinterpret_pointer_cast<impeller::Context>(
+          surface_context_vk_->GetParent()),
+      impeller::ISize{size.width, size.height},
+      MakeCreateTransactionCB(jni_facade));
+  if (!swapchain) {
+    return false;
+  }
+  detached_swapchain_ = swapchain;
+  if (!surface_context_vk_->SetSwapchain(std::move(swapchain))) {
+    detached_swapchain_.reset();
+    return false;
+  }
+  return true;
+}
+
+void AndroidSurfaceVKImpeller::DiscardDetachedFrame() {
+  if (auto swapchain = detached_swapchain_.lock()) {
+    swapchain->DiscardDetachedDrawable();
+  }
+}
+
+AndroidSurface::AttachResult AndroidSurfaceVKImpeller::AttachNativeWindow(
+    fml::RefPtr<AndroidNativeWindow> window,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+    bool present_detached_frame) {
+  std::shared_ptr<impeller::SwapchainVK> swapchain = detached_swapchain_.lock();
+  detached_swapchain_.reset();
+  if (!window || !window->IsValid()) {
+    return AttachResult::kFailed;
+  }
+  if (swapchain && swapchain->IsDetached()) {
+    const DlISize window_size = window->GetSize();
+    if (swapchain->GetDetachedSize() ==
+        impeller::ISize{window_size.width, window_size.height}) {
+      switch (swapchain->AttachWindow(window->handle(),
+                                      present_detached_frame)) {
+        case impeller::SwapchainVK::AttachResult::kAttachedAndPresented:
+          native_window_ = std::move(window);
+          return AttachResult::kAttachedAndPresented;
+        case impeller::SwapchainVK::AttachResult::kAttached:
+          native_window_ = std::move(window);
+          return AttachResult::kAttached;
+        case impeller::SwapchainVK::AttachResult::kFailed:
+          break;
+      }
+    }
+  }
+  // The window is not what the detached swapchain was prepared for. Replace
+  // it with a swapchain for the window. The surface that renders to the
+  // swapchain of |surface_context_vk_| is kept.
+  swapchain.reset();
+  return SetNativeWindow(std::move(window), jni_facade)
+             ? AttachResult::kAttached
+             : AttachResult::kFailed;
+}
+
+bool AndroidSurfaceVKImpeller::SetNativeWindow(
+    fml::RefPtr<AndroidNativeWindow> window,
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  if (window && (native_window_ == window)) {
+    return OnScreenSurfaceResize(window->GetSize());
+  }
+
+  native_window_ = nullptr;
+  detached_swapchain_.reset();
+
+  if (!window || !window->IsValid()) {
+    return false;
+  }
+
+  impeller::CreateTransactionCB cb = MakeCreateTransactionCB(jni_facade);
 
   auto swapchain = impeller::SwapchainVK::Create(
       std::reinterpret_pointer_cast<impeller::Context>(

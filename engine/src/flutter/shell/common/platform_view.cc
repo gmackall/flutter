@@ -88,6 +88,17 @@ void PlatformView::NotifyCreatedDeferred(SurfaceFactory surface_factory) {
   delegate_.OnPlatformViewCreatedDeferred(std::move(surface_factory));
 }
 
+void PlatformView::NotifyPrewarmSurface(PrewarmedSurface surface) {
+  delegate_.OnPlatformViewPrewarmSurface(std::move(surface));
+}
+
+void PlatformView::NotifyCreatedWithPrewarmedSurface(
+    PrewarmedSurfaceAttacher attacher,
+    SurfaceFactory surface_factory) {
+  delegate_.OnPlatformViewCreatedWithPrewarmedSurface(
+      std::move(attacher), std::move(surface_factory));
+}
+
 void PlatformView::NotifyDestroyed() {
   delegate_.OnPlatformViewDestroyed();
 }

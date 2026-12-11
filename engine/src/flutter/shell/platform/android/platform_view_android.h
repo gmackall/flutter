@@ -17,6 +17,7 @@
 #include "flutter/shell/common/platform_view.h"
 #include "flutter/shell/common/snapshot_surface_producer.h"
 #include "flutter/shell/platform/android/context/android_context.h"
+#include "flutter/shell/platform/android/detached_rendering_state.h"
 #include "flutter/shell/platform/android/jni/platform_view_android_jni.h"
 #include "flutter/shell/platform/android/platform_message_handler_android.h"
 #include "flutter/shell/platform/android/platform_view_android_delegate/platform_view_android_delegate.h"
@@ -69,6 +70,25 @@ class PlatformViewAndroid final : public PlatformView {
       const std::shared_ptr<flutter::AndroidContext>& android_context);
 
   ~PlatformViewAndroid() override;
+
+  //----------------------------------------------------------------------------
+  /// @brief      Lets the rasterizer set up its rendering resources, and
+  ///             render frames, before the native window is created. The
+  ///             embedding calls this when it can predict the size of the
+  ///             window that it is about to create.
+  ///
+  ///             The frames are rendered to a surface that is not attached to
+  ///             a window. When `NotifyCreated` is called with a window of
+  ///             the predicted size, the newest of them is shown right away,
+  ///             unless the viewport metrics changed after it was rendered.
+  ///
+  ///             This only has an effect before the first native window is
+  ///             created, and if the rendering backend can render without a
+  ///             window.
+  ///
+  /// @param[in]  size  The predicted size of the native window.
+  ///
+  void PrewarmSurface(const DlISize& size);
 
   void NotifyCreated(fml::RefPtr<AndroidNativeWindow> native_window);
 
@@ -151,6 +171,12 @@ class PlatformViewAndroid final : public PlatformView {
   const std::shared_ptr<std::atomic<uint64_t>> surface_generation_ =
       std::make_shared<std::atomic<uint64_t>>(0);
   bool android_meets_hcpp_criteria_ = false;
+  // Whether `PrewarmSurface` asked the shell for a surface that is not attached
+  // to a native window, and no native window has been created since. Only
+  // accessed on the platform thread.
+  bool surface_prewarm_requested_ = false;
+  const std::shared_ptr<DetachedRenderingState> detached_rendering_ =
+      std::make_shared<DetachedRenderingState>();
 
   // |PlatformView|
   void UpdateSemantics(

@@ -59,6 +59,19 @@ class AHBSwapchainVK final : public SwapchainVK {
   void AddFinalCommandBuffer(
       std::shared_ptr<CommandBuffer> cmd_buffer) const override;
 
+  // |SwapchainVK|
+  bool IsDetached() const override;
+
+  // |SwapchainVK|
+  ISize GetDetachedSize() const override;
+
+  // |SwapchainVK|
+  AttachResult AttachWindow(ANativeWindow* window,
+                            bool present_detached_drawable) override;
+
+  // |SwapchainVK|
+  void DiscardDetachedDrawable() override;
+
  private:
   friend class SwapchainVK;
   FML_FRIEND_TEST(android::testing::AndroidAHBSwapchainTest,
@@ -70,6 +83,9 @@ class AHBSwapchainVK final : public SwapchainVK {
   std::shared_ptr<android::SurfaceControl> surface_control_;
   const bool enable_msaa_;
   CreateTransactionCB cb_;
+  // Whether this swapchain was created without a surface control and has not
+  // been attached to a window yet.
+  bool detached_ = false;
   std::shared_ptr<AHBSwapchainImplVK> impl_;
 
   explicit AHBSwapchainVK(
@@ -77,7 +93,8 @@ class AHBSwapchainVK final : public SwapchainVK {
       const std::shared_ptr<android::SurfaceControl>& surface_control,
       const CreateTransactionCB& cb,
       const ISize& size,
-      bool enable_msaa);
+      bool enable_msaa,
+      bool detached = false);
 };
 
 }  // namespace impeller

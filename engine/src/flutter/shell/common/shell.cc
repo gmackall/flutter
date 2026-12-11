@@ -1138,6 +1138,131 @@ void Shell::OnPlatformViewCreatedDeferred(
   OnPlatformViewScheduleFrame();
 }
 
+namespace {
+// The number of frames that are rendered to a prewarmed surface before it is
+// given up on. A platform view is normally created within a few frames of its
+// surface being prewarmed. Without this, an application whose platform view is
+// never created would keep rendering frames that are never shown.
+constexpr size_t kMaxPrewarmedSurfaceFrames = 16u;
+}  // namespace
+
+// |PlatformView::Delegate|
+void Shell::OnPlatformViewPrewarmSurface(
+    PlatformView::PrewarmedSurface surface) {
+  TRACE_EVENT0("flutter", "Shell::OnPlatformViewPrewarmSurface");
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  if (!surface.create) {
+    return;
+  }
+
+  prewarmed_surface_->requested.store(true);
+
+  fml::TaskRunner::RunNowOrPostTask(
+      task_runners_.GetRasterTaskRunner(),
+      fml::MakeCopyable([rasterizer = rasterizer_->GetWeakPtr(),
+                         state = prewarmed_surface_,
+                         surface = std::move(surface)]() mutable {
+        TRACE_EVENT0("flutter", "Shell::OnPlatformViewPrewarmSurface::Raster");
+        if (!rasterizer || rasterizer->HasSurface() || state->active) {
+          return;
+        }
+        std::unique_ptr<Surface> prewarmed = surface.create();
+        if (!prewarmed || !prewarmed->IsValid()) {
+          return;
+        }
+        rasterizer->Setup(std::move(prewarmed));
+        state->active = true;
+        state->frame_count = 0;
+        state->surface = std::move(surface);
+      }));
+}
+
+// |PlatformView::Delegate|
+void Shell::OnPlatformViewCreatedWithPrewarmedSurface(
+    PlatformView::PrewarmedSurfaceAttacher attacher,
+    PlatformView::SurfaceFactory surface_factory) {
+  TRACE_EVENT0("flutter", "Shell::OnPlatformViewCreatedWithPrewarmedSurface");
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  prewarmed_surface_->requested.store(false);
+
+  // See `OnPlatformViewCreatedDeferred` for why it is safe for the raster task
+  // to use `platform_view` and `waiting_for_first_frame_`.
+  auto* platform_view = platform_view_.get();
+  FML_DCHECK(platform_view);
+  fml::TaskRunner::RunNowOrPostTask(
+      task_runners_.GetRasterTaskRunner(),
+      fml::MakeCopyable([&waiting_for_first_frame = waiting_for_first_frame_,
+                         rasterizer = rasterizer_->GetWeakPtr(),
+                         state = prewarmed_surface_,
+                         engine = engine_->GetWeakPtr(),
+                         ui_task_runner = task_runners_.GetUITaskRunner(),
+                         io_task_runner = task_runners_.GetIOTaskRunner(),
+                         io_manager = io_manager_->GetWeakPtr(), platform_view,
+                         attacher = std::move(attacher),
+                         surface_factory =
+                             std::move(surface_factory)]() mutable {
+        TRACE_EVENT0("flutter",
+                     "Shell::OnPlatformViewCreatedWithPrewarmedSurface::Raster");
+        if (!rasterizer) {
+          return;
+        }
+
+        // The frame that draws to the platform view is scheduled from here
+        // rather than from the platform thread, because it is only needed if
+        // the platform view is not already showing a prewarmed frame.
+        auto schedule_frame = [&ui_task_runner, &engine]() {
+          ui_task_runner->PostTask([engine]() {
+            if (engine) {
+              engine->ScheduleFrame();
+            }
+          });
+        };
+
+        if (state->active) {
+          state->active = false;
+          state->surface = {};
+          if (rasterizer->HasSurface()) {
+            switch (attacher()) {
+              case PlatformView::PrewarmedSurfaceAttachResult::
+                  kAttachedAndPresented:
+                // The platform view shows a frame that was rasterized before
+                // it was created. Report it like a frame that is rasterized
+                // after `SetNextFrameCallback`.
+                rasterizer->FireNextFrameCallbackIfPresent();
+                return;
+              case PlatformView::PrewarmedSurfaceAttachResult::kAttached:
+                waiting_for_first_frame.store(true);
+                schedule_frame();
+                return;
+              case PlatformView::PrewarmedSurfaceAttachResult::kFailed:
+                rasterizer->Teardown();
+                break;
+            }
+          }
+        }
+
+        std::unique_ptr<Surface> surface = surface_factory();
+        if (!surface || !surface->IsValid()) {
+          return;
+        }
+        fml::TaskRunner::RunNowOrPostTask(
+            io_task_runner, [io_manager, platform_view]() {
+              if (io_manager && !io_manager->GetResourceContext()) {
+                sk_sp<GrDirectContext> resource_context =
+                    platform_view->CreateResourceContext();
+                io_manager->NotifyResourceContextAvailable(resource_context);
+              }
+            });
+        rasterizer->Setup(std::move(surface));
+        waiting_for_first_frame.store(true);
+        schedule_frame();
+      }));
+}
+
 // |PlatformView::Delegate|
 void Shell::OnPlatformViewDestroyed() {
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewDestroyed");
@@ -1244,9 +1369,24 @@ void Shell::OnPlatformViewSetViewportMetrics(int64_t view_id,
 
   fml::TaskRunner::RunNowAndFlushMessages(
       task_runners_.GetUITaskRunner(),
-      [engine = engine_->GetWeakPtr(), view_id, metrics]() {
+      [engine = engine_->GetWeakPtr(), view_id, metrics,
+       prewarmed_surface = prewarmed_surface_,
+       raster_task_runner = task_runners_.GetRasterTaskRunner()]() {
         if (engine) {
           engine->SetViewportMetrics(view_id, metrics);
+        }
+        if (prewarmed_surface->requested.load()) {
+          // A frame that was rendered to the prewarmed surface was laid out
+          // for the previous viewport metrics, so it must not be shown once
+          // the platform view is created. This is posted from the UI thread
+          // so that it runs after the rasterization of every frame that was
+          // built with the previous viewport metrics.
+          raster_task_runner->PostTask([prewarmed_surface]() {
+            if (prewarmed_surface->active &&
+                prewarmed_surface->surface.discard_frame) {
+              prewarmed_surface->surface.discard_frame();
+            }
+          });
         }
       });
 
@@ -1892,6 +2032,28 @@ void Shell::OnFrameRasterized(const FrameTiming& timing) {
   // independent of the timings report to the Dart side.
   if (settings_.frame_rasterized_callback) {
     settings_.frame_rasterized_callback(timing);
+  }
+
+  if (prewarmed_surface_->active &&
+      ++prewarmed_surface_->frame_count == kMaxPrewarmedSurfaceFrames) {
+    // The platform view has still not been created. Stop rendering frames
+    // that are not shown. This is posted because the rasterizer is in the
+    // middle of drawing to the surface.
+    task_runners_.GetRasterTaskRunner()->PostTask(
+        [rasterizer = rasterizer_->GetWeakPtr(), state = prewarmed_surface_]() {
+          if (!state->active) {
+            return;
+          }
+          state->active = false;
+          PlatformView::PrewarmedSurface surface = std::move(state->surface);
+          state->surface = {};
+          if (rasterizer) {
+            rasterizer->Teardown();
+          }
+          if (surface.abandon) {
+            surface.abandon();
+          }
+        });
   }
 
   if (!needs_report_timings_) {

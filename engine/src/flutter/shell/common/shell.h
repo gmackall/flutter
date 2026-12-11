@@ -522,6 +522,23 @@ class Shell final : public PlatformView::Delegate,
 
   bool first_frame_rasterized_ = false;
 
+  // The state of the surface that the rasterizer renders to before the
+  // platform view is created. See |OnPlatformViewPrewarmSurface|.
+  struct PrewarmedSurfaceState {
+    // Whether the platform view asked for a prewarmed surface and has not been
+    // created since. Written on the platform thread, read on the UI thread.
+    std::atomic<bool> requested = false;
+    // The following are only accessed on the raster thread.
+    //
+    // Whether the rasterizer is rendering to the prewarmed surface.
+    bool active = false;
+    // The number of frames rendered to the prewarmed surface.
+    size_t frame_count = 0;
+    PlatformView::PrewarmedSurface surface;
+  };
+  const std::shared_ptr<PrewarmedSurfaceState> prewarmed_surface_ =
+      std::make_shared<PrewarmedSurfaceState>();
+
   // True if a first frame has not yet been rendered.
   //
   // This is read and written lock-free on the raster thread, and read under
@@ -620,6 +637,15 @@ class Shell final : public PlatformView::Delegate,
 
   // |PlatformView::Delegate|
   void OnPlatformViewCreatedDeferred(
+      PlatformView::SurfaceFactory surface_factory) override;
+
+  // |PlatformView::Delegate|
+  void OnPlatformViewPrewarmSurface(
+      PlatformView::PrewarmedSurface surface) override;
+
+  // |PlatformView::Delegate|
+  void OnPlatformViewCreatedWithPrewarmedSurface(
+      PlatformView::PrewarmedSurfaceAttacher attacher,
       PlatformView::SurfaceFactory surface_factory) override;
 
   // |PlatformView::Delegate|
