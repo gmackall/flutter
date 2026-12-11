@@ -112,12 +112,14 @@ std::unique_ptr<Engine> Engine::Spawn(
     const std::string& initial_route,
     const fml::WeakPtr<IOManager>& io_manager,
     fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate,
-    const std::shared_ptr<fml::SyncSwitch>& gpu_disabled_switch) const {
+    const std::shared_ptr<fml::SyncSwitch>& gpu_disabled_switch,
+    const std::optional<TaskRunners>& task_runners) const {
+  const TaskRunners& child_task_runners = task_runners.value_or(task_runners_);
   auto result = std::make_unique<Engine>(
       /*delegate=*/delegate,
       /*image_decoder_task_runner=*/
       runtime_controller_->GetDartVM()->GetConcurrentWorkerTaskRunner(),
-      /*task_runners=*/task_runners_,
+      /*task_runners=*/child_task_runners,
       /*settings=*/settings,
       /*animator=*/std::move(animator),
       /*io_manager=*/io_manager,
@@ -135,10 +137,15 @@ std::unique_ptr<Engine> Engine::Spawn(
       /*io_manager=*/io_manager,
       /*image_decoder=*/result->GetImageDecoderWeakPtr(),
       /*image_generator_registry=*/result->GetImageGeneratorRegistry(),
-      /*snapshot_delegate=*/std::move(snapshot_delegate));
+      /*snapshot_delegate=*/std::move(snapshot_delegate),
+      /*task_runners=*/child_task_runners);
   result->initial_route_ = initial_route;
   result->asset_manager_ = asset_manager_;
   return result;
+}
+
+void Engine::SetRootIsolateOwnerToCurrentThread() {
+  runtime_controller_->SetRootIsolateOwnerToCurrentThread();
 }
 
 Engine::~Engine() = default;
@@ -345,7 +352,9 @@ bool Engine::SendViewFocusEvent(const ViewFocusEvent& event) {
 void Engine::SetViewportMetrics(int64_t view_id,
                                 const ViewportMetrics& metrics) {
   runtime_controller_->SetViewportMetrics(view_id, metrics);
-  ScheduleFrame();
+  if (runtime_controller_->IsRootIsolateRunning()) {
+    ScheduleFrame();
+  }
 }
 
 void Engine::DispatchPlatformMessage(std::unique_ptr<PlatformMessage> message) {
@@ -384,8 +393,9 @@ bool Engine::HandleLifecyclePlatformMessage(PlatformMessage* message) {
   // Always schedule a frame when the app does become active as per API
   // recommendation
   // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/1622956-applicationdidbecomeactive?language=objc
-  if (state == "AppLifecycleState.resumed" ||
-      state == "AppLifecycleState.inactive") {
+  if ((state == "AppLifecycleState.resumed" ||
+       state == "AppLifecycleState.inactive") &&
+      runtime_controller_->IsRootIsolateRunning()) {
     ScheduleFrame();
   }
   runtime_controller_->SetInitialLifecycleState(state);

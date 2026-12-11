@@ -2016,9 +2016,14 @@ void runWidget(Widget app) {
 
 void _runWidget(Widget app, WidgetsBinding binding, String debugEntryPoint) {
   assert(binding.debugCheckZone(debugEntryPoint));
-  binding
-    ..scheduleAttachRootWidget(app)
-    ..scheduleWarmUpFrame();
+  binding.scheduleAttachRootWidget(app);
+  // Skip the eager warm-up frame when no FlutterView has non-empty viewport
+  // metrics yet (e.g. Android cold start before ViewRootImpl layout): laying
+  // out and painting at 0x0 produces a scene that Engine::Render immediately
+  // discards while stalling the first Choreographer traversal.
+  if (binding.platformDispatcher.views.any((FlutterView view) => !view.physicalSize.isEmpty)) {
+    binding.scheduleWarmUpFrame();
+  }
 }
 
 String _debugDumpAppString() {

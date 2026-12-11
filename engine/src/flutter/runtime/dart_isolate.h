@@ -436,6 +436,7 @@ class DartIsolate : public UIDartState {
   const bool may_insecurely_connect_to_all_domains_;
   const bool is_platform_isolate_;
   const bool is_spawning_in_group_;
+  bool owner_claimed_ = false;
   std::string domain_network_policy_;
   std::shared_ptr<PlatformIsolateManager> platform_isolate_manager_;
 

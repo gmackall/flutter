@@ -5,6 +5,7 @@
 #define FML_USED_ON_EMBEDDER
 
 #include <android/log.h>
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <cstring>
 #include <optional>
@@ -27,6 +28,10 @@
 #include "flutter/shell/platform/android/flutter_main.h"
 #include "impeller/base/validation.h"
 #include "impeller/toolkit/android/proc_table.h"
+#include "third_party/skia/include/core/SkFont.h"
+#include "third_party/skia/include/core/SkFontMetrics.h"
+#include "third_party/skia/include/core/SkFontStyle.h"
+#include "third_party/skia/include/core/SkTypeface.h"
 #include "txt/platform.h"
 
 namespace flutter {
@@ -61,6 +66,16 @@ bool IsVivante() {
   return false;
 }
 #endif  // FML_OS_ANDROID
+
+bool IsAndroidTraceEnabledFast() {
+  using ATraceIsEnabledFn = bool (*)();
+  static auto trace_is_enabled = reinterpret_cast<ATraceIsEnabledFn>(
+      ::dlsym(RTLD_DEFAULT, "ATrace_isEnabled"));
+  if (trace_is_enabled) {
+    return trace_is_enabled();
+  }
+  return impeller::android::GetProcTable().TraceIsEnabled();
+}
 
 }  // anonymous namespace
 
@@ -104,11 +119,21 @@ void FlutterMain::Init(JNIEnv* env,
 
   auto settings = SettingsFromCommandLine(command_line, true);
 
+  // Overlap Dart isolate creation and asset manifest loading with Android
+  // Activity/View setup on the UI thread, then merge onto the platform thread
+  // before main() runs so all user Dart/FFI/JNI code remains main-thread affine.
+  if (!command_line.HasOption(
+          FlagForSwitch(Switch::kMergedPlatformUiThread)) &&
+      !command_line.HasOption(
+          FlagForSwitch(Switch::kDisableMergedPlatformUiThread))) {
+    settings.merged_platform_ui_thread =
+        Settings::MergedPlatformUIThread::kMergeAfterLaunch;
+  }
+
   // Turn systracing on if ATrace_isEnabled is true and the user did not already
   // request systracing
   if (!settings.trace_systrace) {
-    settings.trace_systrace =
-        impeller::android::GetProcTable().TraceIsEnabled();
+    settings.trace_systrace = IsAndroidTraceEnabledFast();
     if (settings.trace_systrace) {
       __android_log_print(
           ANDROID_LOG_INFO, "Flutter",
@@ -236,8 +261,30 @@ void FlutterMain::SetupDartVMServiceUriCallback(JNIEnv* env) {
 }
 
 static void PrefetchDefaultFontManager(JNIEnv* env, jclass jcaller) {
-  // Initialize a singleton owned by Skia.
-  txt::GetDefaultFontManager();
+  // Initialize a singleton owned by Skia and pre-materialize the core default
+  // sans-serif weights (400/500/600/700) + scalable font metrics off the UI
+  // thread so first-frame Material/Android paragraph layout incurs zero
+  // FreeType face-opening or gFTMutex stalls on the main thread.
+  sk_sp<SkFontMgr> font_mgr = txt::GetDefaultFontManager();
+  if (!font_mgr) {
+    return;
+  }
+  constexpr int kPrewarmWeights[] = {
+      SkFontStyle::kNormal_Weight,
+      SkFontStyle::kMedium_Weight,
+      SkFontStyle::kSemiBold_Weight,
+      SkFontStyle::kBold_Weight,
+  };
+  for (int weight : kPrewarmWeights) {
+    sk_sp<SkTypeface> tf = font_mgr->matchFamilyStyle(
+        "sans-serif",
+        SkFontStyle(weight, SkFontStyle::kNormal_Width,
+                    SkFontStyle::kUpright_Slant));
+    if (tf) {
+      SkFontMetrics metrics;
+      SkFont(std::move(tf), 14.0f).getMetrics(&metrics);
+    }
+  }
 }
 
 bool FlutterMain::Register(JNIEnv* env) {
