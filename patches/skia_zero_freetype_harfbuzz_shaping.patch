@@ -1,0 +1,142 @@
+--- a/modules/skshaper/src/SkShaper_harfbuzz.cpp
++++ b/modules/skshaper/src/SkShaper_harfbuzz.cpp
+@@ -208,6 +208,41 @@
+     (HB_VERSION_MAJOR == (x) && HB_VERSION_MINOR >  (y)) || \
+     (HB_VERSION_MAJOR == (x) && HB_VERSION_MINOR == (y) && HB_VERSION_MICRO >= (z))
+ 
++hb_font_funcs_t* skhb_get_ot_fast_font_funcs() {
++    static hb_font_funcs_t* const funcs = [] {
++        // Inherit lock-free OpenType nominal_glyph(s) and glyph_h_advance(s)
++        // directly from the parent hb_ot_font (reading cmap/hmtx/HVAR without
++        // calling FreeType FT_Load_Glyph or allocating throwaway 1x SkStrikes).
++        // Keep skhb_glyph_extents for fallback mark positioning.
++        hb_font_funcs_t* const funcs = hb_font_funcs_create();
++        hb_font_funcs_set_glyph_extents_func(funcs, skhb_glyph_extents, nullptr, nullptr);
++        hb_font_funcs_make_immutable(funcs);
++        return funcs;
++    }();
++    SkASSERT(funcs);
++    return funcs;
++}
++
++static hb_user_data_key_t gOtFastMetricsKey;
++static void* const kOtFastMetricsEligible = reinterpret_cast<void*>(1);
++
++bool can_use_ot_fast_metrics(const SkFont& font, const HBFont& typefaceFont) {
++    // Both kNone and kSlight produce linear (unhinted) horizontal advances in
++    // SkScalerContext_FreeType (linearMetrics = true -> linearHoriAdvance),
++    // matching HarfBuzz's native OpenType hmtx + HVAR reader without invoking
++    // FT_Load_Glyph / af_latin_metrics_init / gvar outline interpolation.
++    const SkFontHinting hinting = font.getHinting();
++    if ((hinting != SkFontHinting::kNone && hinting != SkFontHinting::kSlight) ||
++        !font.isSubpixel() ||
++        font.isEmbolden() ||
++        font.getScaleX() != 1.0f ||
++        font.getSkewX() != 0.0f) {
++        return false;
++    }
++    hb_face_t* face = hb_font_get_face(typefaceFont.get());
++    return face && hb_face_get_user_data(face, &gOtFastMetricsKey) == kOtFastMetricsEligible;
++}
++
+ hb_font_funcs_t* skhb_get_font_funcs() {
+     static hb_font_funcs_t* const funcs = []{
+         // HarfBuzz will use the default (parent) implementation if they aren't set.
+@@ -333,6 +368,23 @@
+         }
+     }
+ 
++    // Mark scalable OpenType/TrueType faces with hmtx+cmap outlines and no
++    // bitmap strikes as eligible for lock-free hb_ot_font shaping when hinting
++    // is off and subpixel positioning is enabled.
++    const bool has_hmtx = typeface.getTableSize(SkSetFourByteTag('h', 'm', 't', 'x')) > 0;
++    const bool has_cmap = typeface.getTableSize(SkSetFourByteTag('c', 'm', 'a', 'p')) > 0;
++    const bool has_outlines = typeface.getTableSize(SkSetFourByteTag('g', 'l', 'y', 'f')) > 0 ||
++                              typeface.getTableSize(SkSetFourByteTag('C', 'F', 'F', ' ')) > 0 ||
++                              typeface.getTableSize(SkSetFourByteTag('C', 'F', 'F', '2')) > 0;
++    const bool has_bitmap_strike =
++        typeface.getTableSize(SkSetFourByteTag('C', 'B', 'D', 'T')) > 0 ||
++        typeface.getTableSize(SkSetFourByteTag('s', 'b', 'i', 'x')) > 0 ||
++        typeface.getTableSize(SkSetFourByteTag('E', 'B', 'D', 'T')) > 0;
++    if (has_hmtx && has_cmap && has_outlines && !has_bitmap_strike) {
++        hb_face_set_user_data(face.get(), &gOtFastMetricsKey, kOtFastMetricsEligible, nullptr, true);
++    }
++
++    hb_font_make_immutable(otFont.get());
+     return otFont;
+ }
+ 
+@@ -346,7 +398,10 @@
+     // Creating a sub font means that non-available functions
+     // are found from the parent.
+     HBFont skFont(hb_font_create_sub_font(typefaceFont.get()));
+-    hb_font_set_funcs(skFont.get(), skhb_get_font_funcs(),
++    hb_font_funcs_t* funcs = can_use_ot_fast_metrics(font, typefaceFont)
++                                 ? skhb_get_ot_fast_font_funcs()
++                                 : skhb_get_font_funcs();
++    hb_font_set_funcs(skFont.get(), funcs,
+                       reinterpret_cast<void *>(new SkFont(font)),
+                       [](void* user_data){ delete reinterpret_cast<SkFont*>(user_data); });
+     int scale = skhb_position(font.getSize());
+@@ -715,7 +770,8 @@
+                     const ScriptRunIterator&,
+                     const FontRunIterator&,
+                     const Feature*, size_t featuresSize,
+-                    float textTracking) const;
++                    float textTracking,
++                    bool computeVisualBounds = true) const;
+ private:
+     const sk_sp<SkFontMgr> fFontMgr; // for fallback
+     HBBuffer               fBuffer;
+@@ -1356,7 +1412,8 @@
+         runs.emplace_back(shape(utf8, utf8Bytes,
+                                 utf8Start, utf8End,
+                                 bidi, language, script, font,
+-                                features, featuresSize, textTracking));
++                                features, featuresSize, textTracking,
++                                /*computeVisualBounds=*/false));
+     }
+ 
+     handler->beginLine();
+@@ -1431,7 +1488,8 @@
+                                   const ScriptRunIterator& script,
+                                   const FontRunIterator& font,
+                                   Feature const * const features, size_t const featuresSize,
+-                                  float const textTracking) const
++                                  float const textTracking,
++                                  bool const computeVisualBounds) const
+ {
+     size_t utf8runLength = utf8End - utf8Start;
+     ShapedRun run(RunHandler::Range(utf8Start - utf8, utf8runLength),
+@@ -1544,13 +1602,16 @@
+                     std::unique_ptr<ShapedGlyph[]>(new ShapedGlyph[len]), len);
+ 
+     // Undo skhb_position with (1.0/(1<<16)) and scale as needed.
+-    AutoSTArray<32, SkGlyphID> glyphIDs(len);
+-    for (unsigned i = 0; i < len; i++) {
+-        glyphIDs[i] = info[i].codepoint;
++    AutoSTArray<32, SkRect> glyphBounds;
++    if (computeVisualBounds) {
++        AutoSTArray<32, SkGlyphID> glyphIDs(len);
++        for (unsigned i = 0; i < len; i++) {
++            glyphIDs[i] = info[i].codepoint;
++        }
++        glyphBounds.reset(len);
++        SkPaint p;
++        run.fFont.getBounds(glyphIDs, glyphBounds, &p);
+     }
+-    AutoSTArray<32, SkRect> glyphBounds(len);
+-    SkPaint p;
+-    run.fFont.getBounds(glyphIDs, glyphBounds, &p);
+ 
+     double SkScalarFromHBPosX = +(1.52587890625e-5) * run.fFont.getScaleX();
+     double SkScalarFromHBPosY = -(1.52587890625e-5);  // HarfBuzz y-up, Skia y-down
+@@ -1568,7 +1629,7 @@
+         glyph.fAdvance.fX = pos[i].x_advance * SkScalarFromHBPosX + trackingAdvance;
+         glyph.fAdvance.fY = pos[i].y_advance * SkScalarFromHBPosY;
+ 
+-        glyph.fHasVisual = !glyphBounds[i].isEmpty(); //!font->currentTypeface()->glyphBoundsAreZero(glyph.fID);
++        glyph.fHasVisual = computeVisualBounds ? !glyphBounds[i].isEmpty() : false;
+ #if SK_HB_VERSION_CHECK(1, 5, 0)
+         glyph.fUnsafeToBreak = info[i].mask & HB_GLYPH_FLAG_UNSAFE_TO_BREAK;
+ #else
