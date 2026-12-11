@@ -446,6 +446,7 @@ void ContextVK::Setup(DeviceSelection selection) {
     VALIDATION_LOG << "Could not create shader library.";
     return;
   }
+  shader_library->PrecompileAllAsync(raster_message_loop_->GetTaskRunner());
 
   //----------------------------------------------------------------------------
   /// Create the fence waiter.
