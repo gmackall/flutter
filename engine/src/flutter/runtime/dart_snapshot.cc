@@ -5,6 +5,20 @@
 #include "flutter/runtime/dart_snapshot.h"
 
 #include <sstream>
+#if defined(OS_ANDROID) || defined(__ANDROID__)
+#include <dlfcn.h>
+#include <elf.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#endif
 
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/native_library.h"
@@ -79,6 +93,13 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
     if (path.empty()) {
       continue;
     }
+    long majflt_before_dlopen = 0;
+#if defined(OS_ANDROID) || defined(__ANDROID__)
+    struct rusage ru_before{};
+    if (getrusage(RUSAGE_THREAD, &ru_before) == 0) {
+      majflt_before_dlopen = ru_before.ru_majflt;
+    }
+#endif
     auto native_library = fml::NativeLibrary::Create(path.c_str());
     if (!native_library) {
       auto directory = fml::paths::GetExecutableDirectoryPath();
@@ -98,6 +119,63 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
     auto symbol_mapping = std::make_unique<const fml::SymbolMapping>(
         native_library, native_library_symbol_name);
     if (symbol_mapping->GetMapping() != nullptr) {
+#if defined(OS_ANDROID) || defined(__ANDROID__)
+      static std::once_flag app_prefetch_once;
+      const void* sym_ptr = symbol_mapping->GetMapping();
+      std::call_once(app_prefetch_once, [sym_ptr, majflt_before_dlopen]() {
+        struct rusage ru_after{};
+        if (getrusage(RUSAGE_THREAD, &ru_after) != 0 ||
+            (ru_after.ru_majflt - majflt_before_dlopen) < 2) {
+          return;
+        }
+        Dl_info dli{};
+        if (!dladdr(sym_ptr, &dli) || !dli.dli_fbase) {
+          return;
+        }
+        const auto base = reinterpret_cast<uintptr_t>(dli.dli_fbase);
+        const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(base);
+        if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+            ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
+          return;
+        }
+        const auto* phdrs =
+            reinterpret_cast<const Elf64_Phdr*>(base + ehdr->e_phoff);
+        const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        struct Range {
+          uintptr_t addr = 0;
+          size_t len = 0;
+        };
+        std::array<Range, 4> ranges{};
+        size_t count = 0;
+        constexpr size_t kMaxSegmentPrefetch = 16 * 1024 * 1024;
+        for (uint16_t i = 0; i < ehdr->e_phnum && count < ranges.size(); ++i) {
+          if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_W) == 0) {
+            uintptr_t raw = base + phdrs[i].p_vaddr;
+            uintptr_t aligned = raw & ~(page_size - 1);
+            size_t len = std::min<size_t>(
+                phdrs[i].p_memsz + (raw - aligned), kMaxSegmentPrefetch);
+            if (len > 0) {
+              ranges[count++] = {aligned, len};
+            }
+          }
+        }
+        if (count > 0) {
+          std::thread([ranges, count]() {
+            prctl(PR_SET_NAME, "flutter-app-ra", 0, 0, 0);
+            TRACE_EVENT0("flutter", "PrefetchLibAppFallback");
+            constexpr size_t kChunkBytes = 128 * 1024;
+            for (size_t i = 0; i < count; ++i) {
+              for (size_t off = 0; off < ranges[i].len; off += kChunkBytes) {
+                const size_t chunk =
+                    std::min(kChunkBytes, ranges[i].len - off);
+                madvise(reinterpret_cast<void*>(ranges[i].addr + off), chunk,
+                        MADV_WILLNEED);
+              }
+            }
+          }).detach();
+        }
+      });
+#endif
       return symbol_mapping;
     }
   }
