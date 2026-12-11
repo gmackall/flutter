@@ -62,8 +62,13 @@ class FakeAnimatorDelegate : public Animator::Delegate {
     return should_commit_out_of_band_frame_;
   }
 
+  bool ShouldDeferFrameRequestWhilePrewarming() const override {
+    return should_defer_frame_request_while_prewarming_;
+  }
+
   bool notify_idle_called_ = false;
   bool should_commit_out_of_band_frame_ = false;
+  bool should_defer_frame_request_while_prewarming_ = false;
   std::function<void()> on_draw_last_layer_trees_;
 };
 
@@ -519,6 +524,38 @@ TEST_F(ShellTest, AnimatorBeginsScheduledFrameNowWithoutVsync) {
   PostTaskSync(task_runners.GetUITaskRunner(), [] {});
 
   PostTaskSync(task_runners.GetUITaskRunner(), [&] { animator.reset(); });
+}
+
+TEST_F(ShellTest, AnimatorDefersFrameRequestWhilePrewarmingAndFlushesOnAttach) {
+  FakeAnimatorDelegate delegate;
+  delegate.should_defer_frame_request_while_prewarming_ = true;
+
+  fml::MessageLoop::EnsureInitializedForCurrentThread();
+  auto task_runner = fml::MessageLoop::GetCurrent().GetTaskRunner();
+  TaskRunners task_runners("test", task_runner, task_runner, task_runner,
+                           task_runner);
+
+  auto vsync_waiter = std::make_unique<CountingVsyncWaiter>(task_runners);
+  const auto* counting_vsync_waiter = vsync_waiter.get();
+  Animator animator(delegate, task_runners, std::move(vsync_waiter));
+
+  // While a prewarmed surface already has a committed frame awaiting window
+  // attachment, RequestFrame must defer instead of arming VSync.
+  animator.RequestFrame(/*regenerate_layer_trees=*/true);
+  EXPECT_EQ(counting_vsync_waiter->await_vsync_call_count(), 0);
+
+  // Flushing while still prewarming keeps the request deferred.
+  animator.FlushDeferredPrewarmFrameRequest();
+  EXPECT_EQ(counting_vsync_waiter->await_vsync_call_count(), 0);
+
+  // Once attachment completes, flushing replays the deferred RequestFrame once.
+  delegate.should_defer_frame_request_while_prewarming_ = false;
+  animator.FlushDeferredPrewarmFrameRequest();
+  EXPECT_EQ(counting_vsync_waiter->await_vsync_call_count(), 1);
+
+  // Subsequent flushes with no new deferred request are no-ops.
+  animator.FlushDeferredPrewarmFrameRequest();
+  EXPECT_EQ(counting_vsync_waiter->await_vsync_call_count(), 1);
 }
 
 }  // namespace testing
