@@ -14,6 +14,7 @@
 #include "impeller/core/formats.h"
 #include "impeller/renderer/backend/vulkan/command_pool_vk.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
+#include "impeller/renderer/shader_function.h"
 #include "impeller/renderer/backend/vulkan/test/mock_vulkan.h"
 #include "vulkan/vulkan_core.h"
 
@@ -617,6 +618,34 @@ TEST(ContextVKTest, IdleWaiterWaitsForQueueSubmit) {
   submitter.join();
   waiter.join();
   EXPECT_TRUE(wait_idle_called);
+}
+
+TEST(ContextVKTest, ShaderLibraryRegistersAndRetrievesFunctionCleanly) {
+  std::shared_ptr<ContextVK> context = MockVulkanContextBuilder().Build();
+  ASSERT_TRUE(context && context->IsValid());
+  auto library = context->GetShaderLibrary();
+  ASSERT_NE(library, nullptr);
+
+  // Valid SPIR-V magic word (0x07230203 little-endian).
+  std::vector<uint8_t> spirv = {0x03, 0x02, 0x23, 0x07, 0x00, 0x00, 0x01, 0x00};
+  bool registered = false;
+  library->RegisterFunction(
+      "custom_test_fragment_main", ShaderStage::kFragment,
+      std::make_shared<fml::DataMapping>(spirv),
+      [&](bool ok) { registered = ok; });
+  EXPECT_TRUE(registered);
+
+  auto fn = library->GetFunction("custom_test_fragment_main",
+                                 ShaderStage::kFragment);
+  ASSERT_NE(fn, nullptr);
+  EXPECT_EQ(fn->GetName(), "custom_test_fragment_main");
+
+  library->UnregisterFunction("custom_test_fragment_main",
+                              ShaderStage::kFragment);
+  EXPECT_EQ(library->GetFunction("custom_test_fragment_main",
+                                 ShaderStage::kFragment),
+            nullptr);
+  context->Shutdown();
 }
 
 }  // namespace testing
