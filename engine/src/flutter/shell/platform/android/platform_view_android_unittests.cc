@@ -499,16 +499,16 @@ TEST_F(DefaultPipelineWarmUpTest,
   FlushRasterThread();
 }
 
-TEST_F(DefaultPipelineWarmUpTest, WarmsDefaultPipelinesOnRasterThreadForGLES) {
+TEST_F(DefaultPipelineWarmUpTest, WarmsDefaultPipelinesImmediatelyForGLES) {
   auto pipeline_library =
       std::make_shared<NiceMock<impeller::testing::MockPipelineLibrary>>();
-  // The pipelines are requested asynchronously on the raster thread.
+  // The pipelines are requested asynchronously right on the calling (IO)
+  // thread without waiting for the raster thread.
   EXPECT_CALL(*pipeline_library, GetPipeline(_, /*async=*/false, _)).Times(0);
   EXPECT_CALL(*pipeline_library, GetPipeline(_, /*async=*/true, _))
       .Times(AtLeast(1))
-      .WillRepeatedly([this](impeller::PipelineDescriptor descriptor,
-                             bool async, bool threadsafe) {
-        EXPECT_TRUE(GetRasterTaskRunner()->RunsTasksOnCurrentThread());
+      .WillRepeatedly([](impeller::PipelineDescriptor descriptor, bool async,
+                         bool threadsafe) {
         return ReturnNullPipeline(std::move(descriptor), async, threadsafe);
       });
   FakeAndroidContext android_context(CreateImpellerContextWithoutGPU(
@@ -516,7 +516,6 @@ TEST_F(DefaultPipelineWarmUpTest, WarmsDefaultPipelinesOnRasterThreadForGLES) {
 
   // Called on this thread, standing in for the IO thread.
   android_context.StartWarmingDefaultPipelines(GetRasterTaskRunner());
-  FlushRasterThread();
 }
 
 // Platform views that share an Android context, such as those of spawned
