@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -49,6 +51,71 @@ void main() {
     await tester.binding.waitUntilFirstFrameRasterized;
     expect(find.text('First frame'), findsOne);
   }, skip: kIsWeb); // [intended] Web doesn't use LiveTestWidgetsFlutterBinding
+
+  testWidgets('Engine frame before runApp warm-up timers flushes attachRootWidget and renders', (
+    WidgetTester tester,
+  ) async {
+    final LiveTestWidgetsFlutterBinding liveBinding = LiveTestWidgetsFlutterBinding.instance;
+    final LiveTestWidgetsFlutterBindingFramePolicy previousPolicy = liveBinding.framePolicy;
+    liveBinding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+    addTearDown(() {
+      liveBinding.framePolicy = previousPolicy;
+    });
+
+    final timers = <VoidCallback>[];
+    var buildCount = 0;
+
+    final timerInterceptor = ZoneSpecification(
+      createTimer:
+          (Zone self, ZoneDelegate parent, Zone zone, Duration duration, void Function() callback) {
+            timers.add(callback);
+            return _DummyTimer();
+          },
+    );
+
+    runZoned<void>(() {
+      runApp(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Builder(
+            builder: (BuildContext context) {
+              buildCount++;
+              return const Center(child: Text('Adopted frame'));
+            },
+          ),
+        ),
+      );
+    }, zoneSpecification: timerInterceptor);
+
+    // runApp queues 3 timers: attachRootWidget, warm-up beginFrame, drawFrame.
+    expect(timers.length, 3);
+    expect(buildCount, 0);
+
+    // Simulate an engine frame (e.g. SFF OnPlatformViewEnsureFrameSubmitted)
+    // arriving before any of the queued runApp timers fire.
+    tester.binding.platformDispatcher.onBeginFrame!(const Duration(milliseconds: 16));
+    tester.binding.platformDispatcher.onDrawFrame!();
+
+    expect(buildCount, 1);
+    expect(find.text('Adopted frame'), findsOne);
+
+    // Firing the stale queued timers afterwards is a safe no-op.
+    for (final VoidCallback timer in timers) {
+      timer();
+    }
+    expect(buildCount, 1);
+  }, skip: kIsWeb);
+}
+
+class _DummyTimer implements Timer {
+  @override
+  void cancel() {}
+
+  @override
+  bool get isActive => false;
+
+  @override
+  int get tick => 0;
 }
 
 class DummyWidget extends StatelessWidget {

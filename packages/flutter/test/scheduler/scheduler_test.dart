@@ -358,6 +358,98 @@ void main() {
 
     assert(!scheduler.hasScheduledFrame);
   });
+
+  test('Engine frame arriving before unstarted warm-up frame adopts it synchronously', () async {
+    expect(scheduler.schedulerPhase, SchedulerPhase.idle);
+    final timers = <VoidCallback>[];
+    var beginCount = 0;
+    var drawCount = 0;
+    scheduler.additionalHandleBeginFrame = () => beginCount++;
+    scheduler.additionalHandleDrawFrame = () => drawCount++;
+    addTearDown(() {
+      scheduler.additionalHandleBeginFrame = null;
+      scheduler.additionalHandleDrawFrame = null;
+      scheduler.handleEventLoopCallback();
+    });
+
+    final timerInterceptor = ZoneSpecification(
+      createTimer:
+          (Zone self, ZoneDelegate parent, Zone zone, Duration duration, void Function() callback) {
+            timers.add(callback);
+            return DummyTimer();
+          },
+    );
+
+    runZoned<void>(scheduler.scheduleWarmUpFrame, zoneSpecification: timerInterceptor);
+    expect(timers.length, 2);
+
+    // Calling scheduleFrame before the warm-up timers start marks a frame as
+    // scheduled without disrupting the queued warm-up frame.
+    scheduler.scheduleFrame();
+    expect(scheduler.hasScheduledFrame, isTrue);
+
+    // Simulate an engine frame arriving before the warm-up timers fire.
+    scheduler.registerFrameCallbacks();
+    SchedulerBinding.instance.platformDispatcher.onBeginFrame!(const Duration(milliseconds: 16));
+    SchedulerBinding.instance.platformDispatcher.onDrawFrame!();
+
+    expect(beginCount, 1);
+    expect(drawCount, 1);
+
+    // The frame requested before the warm-up frame started was deferred, not
+    // dropped: it is requested again once the warm-up frame is done.
+    expect(scheduler.hasScheduledFrame, isTrue);
+
+    // Firing the stale queued warm-up timers afterward is a safe no-op.
+    for (final timer in timers) {
+      timer();
+    }
+    expect(beginCount, 1);
+    expect(drawCount, 1);
+
+    // Consume the deferred frame.
+    SchedulerBinding.instance.platformDispatcher.onBeginFrame!(const Duration(milliseconds: 32));
+    SchedulerBinding.instance.platformDispatcher.onDrawFrame!();
+    expect(beginCount, 2);
+    expect(drawCount, 2);
+    expect(scheduler.hasScheduledFrame, isFalse);
+  });
+
+  test('Frame requested before the warm-up frame starts is deferred until it is done', () async {
+    expect(scheduler.schedulerPhase, SchedulerPhase.idle);
+    final timers = <VoidCallback>[];
+    addTearDown(() {
+      scheduler.handleEventLoopCallback();
+    });
+
+    final timerInterceptor = ZoneSpecification(
+      createTimer:
+          (Zone self, ZoneDelegate parent, Zone zone, Duration duration, void Function() callback) {
+            timers.add(callback);
+            return DummyTimer();
+          },
+    );
+
+    runZoned<void>(scheduler.scheduleWarmUpFrame, zoneSpecification: timerInterceptor);
+    expect(timers.length, 2);
+
+    scheduler.scheduleFrame();
+    expect(scheduler.hasScheduledFrame, isTrue);
+
+    // The warm-up frame begins. Like any frame, it clears the flag.
+    timers[0]();
+    expect(scheduler.hasScheduledFrame, isFalse);
+
+    // Once the warm-up frame is done, the deferred request is issued.
+    timers[1]();
+    expect(scheduler.hasScheduledFrame, isTrue);
+
+    // Consume the deferred frame.
+    scheduler.registerFrameCallbacks();
+    SchedulerBinding.instance.platformDispatcher.onBeginFrame!(const Duration(milliseconds: 16));
+    SchedulerBinding.instance.platformDispatcher.onDrawFrame!();
+    expect(scheduler.hasScheduledFrame, isFalse);
+  });
 }
 
 class DummyTimer implements Timer {
