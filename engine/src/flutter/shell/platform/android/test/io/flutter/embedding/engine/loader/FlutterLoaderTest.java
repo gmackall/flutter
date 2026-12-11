@@ -513,6 +513,96 @@ public class FlutterLoaderTest {
   }
 
   @Test
+  public void itSetsAndroidPerformanceHintsFromMetaData() {
+    testFlagFromMetadataPresent(
+        "io.flutter.embedding.android.EnableAndroidPerformanceHints",
+        false,
+        "--enable-android-performance-hints=false");
+    testFlagFromMetadataPresentInReleaseMode(
+        "io.flutter.embedding.android.EnableAndroidPerformanceHints",
+        false,
+        "--enable-android-performance-hints=false");
+    testFlagFromMetadataPresentInReleaseMode(
+        "io.flutter.embedding.android.EnableAndroidPerformanceHints",
+        true,
+        "--enable-android-performance-hints=true");
+  }
+
+  @Test
+  public void itAllowsCommandLineToOverrideAndroidPerformanceHintsMetaData() {
+    Bundle metaData = new Bundle();
+    metaData.putBoolean("io.flutter.embedding.android.EnableAndroidPerformanceHints", true);
+    assertAndroidPerformanceHintsOverrideOrder(
+        metaData,
+        new String[] {"--enable-android-performance-hints=false"},
+        /*isReleaseMode=*/ false,
+        "--enable-android-performance-hints=true",
+        "--enable-android-performance-hints=false");
+  }
+
+  @Test
+  public void
+      itSetsAndroidPerformanceHintsDisabledCommandLineFlagFromManifestMetadataInReleaseMode() {
+    testMultipleFlagsFromManifestMetadata(
+        "[\"--enable-android-performance-hints=false\"]",
+        new String[] {"--enable-android-performance-hints=false"},
+        true,
+        true);
+  }
+
+  @Test
+  public void
+      itSetsAndroidPerformanceHintsEnabledCommandLineFlagFromManifestMetadataInReleaseMode() {
+    testMultipleFlagsFromManifestMetadata(
+        "[\"--enable-android-performance-hints=true\"]",
+        new String[] {"--enable-android-performance-hints=true"},
+        true,
+        true);
+  }
+
+  @Test
+  public void
+      itAllowsAndroidEngineShellArgsToOverrideAndroidPerformanceHintsMetaDataInReleaseMode() {
+    Bundle metaData = new Bundle();
+    metaData.putBoolean("io.flutter.embedding.android.EnableAndroidPerformanceHints", true);
+    metaData.putString(
+        "io.flutter.app.androidEngineShellArgs", "[\"--enable-android-performance-hints=false\"]");
+    assertAndroidPerformanceHintsOverrideOrder(
+        metaData,
+        /*args=*/ null,
+        /*isReleaseMode=*/ true,
+        "--enable-android-performance-hints=true",
+        "--enable-android-performance-hints=false");
+  }
+
+  private void assertAndroidPerformanceHintsOverrideOrder(
+      Bundle metaData, String[] args, boolean isReleaseMode, String earlierArg, String laterArg) {
+    FlutterJNI mockFlutterJNI = mock(FlutterJNI.class);
+    FlutterLoader flutterLoader = new FlutterLoader(mockFlutterJNI);
+    ctx.getApplicationInfo().metaData = metaData;
+
+    FlutterLoader.Settings settings = new FlutterLoader.Settings();
+    flutterLoader.startInitialization(ctx, settings);
+    flutterLoader.ensureInitializationComplete(ctx, args, isReleaseMode);
+    shadowMainLooper().idle();
+
+    ArgumentCaptor<String[]> shellArgsCaptor = ArgumentCaptor.forClass(String[].class);
+    verify(mockFlutterJNI, times(1))
+        .init(
+            eq(ctx),
+            shellArgsCaptor.capture(),
+            anyString(),
+            anyString(),
+            anyString(),
+            anyLong(),
+            anyInt());
+    List<String> arguments = Arrays.asList(shellArgsCaptor.getValue());
+    assertTrue(arguments.contains(earlierArg));
+    assertTrue(arguments.contains(laterArg));
+    assertTrue(arguments.indexOf(earlierArg) < arguments.indexOf(laterArg));
+  }
+
+  @Test
   public void itSetsShaderInitModeFromMetaData() {
     FlutterJNI mockFlutterJNI = mock(FlutterJNI.class);
     FlutterLoader flutterLoader = new FlutterLoader(mockFlutterJNI);
