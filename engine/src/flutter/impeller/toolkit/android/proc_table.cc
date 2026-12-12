@@ -4,28 +4,9 @@
 
 #include "flutter/impeller/toolkit/android/proc_table.h"
 
-#include <dlfcn.h>
-
 #include "flutter/fml/build_config.h"
-#include "impeller/base/validation.h"
 
 namespace impeller::android {
-
-namespace {
-
-fml::RefPtr<fml::NativeLibrary> OpenAlreadyLoadedOrLoad(const char* name) {
-  // Prefer RTLD_NOLOAD | RTLD_LAZY so already-linked DT_NEEDED system
-  // libraries (libandroid.so, libEGL.so) return their handle immediately
-  // without eager symbol binding.
-  void* handle = ::dlopen(name, RTLD_NOLOAD | RTLD_LAZY);
-  if (handle != nullptr) {
-    return fml::NativeLibrary::CreateWithHandle(handle,
-                                                /*close_handle_when_done=*/true);
-  }
-  return fml::NativeLibrary::Create(name);
-}
-
-}  // namespace
 
 const ProcTable& GetProcTable() {
   static ProcTable gProcTable;
@@ -37,43 +18,19 @@ ProcTable& GetMutableProcTable() {
   return const_cast<ProcTable&>(GetProcTable());
 }
 
-template <class T>
-void ResolveAndroidProc(AndroidProc<T>& proc,
-                        const fml::RefPtr<fml::NativeLibrary>& lib) {
-  if (lib) {
-    proc.proc = lib->ResolveFunction<T*>(proc.proc_name).value_or(nullptr);
-  }
-}
-
 ProcTable::ProcTable() {
-  auto lib_android = OpenAlreadyLoadedOrLoad("libandroid.so");
-  if (!lib_android) {
-    VALIDATION_LOG << "Could not open Android libraries.";
-    return;
-  }
-
-  libraries_.push_back(lib_android);
-
-#define RESOLVE_PROC(proc, api) ResolveAndroidProc(proc, lib_android);
-  FOR_EACH_ANDROID_PROC(RESOLVE_PROC);
-#undef RESOLVE_PROC
-
-  // eglGetNativeClientBufferANDROID lives in libEGL.so; resolve via
-  // RTLD_DEFAULT first (avoiding a separate dlopen when libEGL.so is already
-  // DT_NEEDED) and only open libEGL.so as a fallback.
-  if (!eglGetNativeClientBufferANDROID.IsAvailable()) {
-    eglGetNativeClientBufferANDROID.proc =
-        reinterpret_cast<decltype(eglGetNativeClientBufferANDROID)::
-                             AndroidProcType*>(
-            ::dlsym(RTLD_DEFAULT, eglGetNativeClientBufferANDROID.proc_name));
-  }
-  if (!eglGetNativeClientBufferANDROID.IsAvailable()) {
-    auto lib_egl = OpenAlreadyLoadedOrLoad("libEGL.so");
-    if (lib_egl) {
-      ResolveAndroidProc(eglGetNativeClientBufferANDROID, lib_egl);
-      libraries_.push_back(std::move(lib_egl));
-    }
-  }
+#if defined(__ANDROID__)
+  // Bind libandroid.so symbols directly via strong (<= minSdkVersion) and weak
+  // (> minSdkVersion, via __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__) ELF
+  // imports. Bionic resolves them once during dlopen("libflutter.so"),
+  // eliminating runtime dlopen/dlsym calls and bionic g_dl_mutex stalls.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+#define BIND_PROC(name, api) name.proc = &::name;
+  FOR_EACH_ANDROID_LIB_PROC(BIND_PROC);
+#undef BIND_PROC
+#pragma clang diagnostic pop
 
   if (AChoreographer_postFrameCallback64) {
     AChoreographer_postFrameCallback.Reset();
@@ -86,9 +43,8 @@ ProcTable::ProcTable() {
 #endif  // FML_ARCH_CPU_32_BITS
 
   is_valid_ = true;
+#endif  // defined(__ANDROID__)
 }
-
-ProcTable::~ProcTable() = default;
 
 bool ProcTable::IsValid() const {
   return is_valid_;

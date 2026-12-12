@@ -232,9 +232,7 @@ public class FlutterLoader {
                 // Load libflutter.so FIRST on a high-priority thread so its INIT_ARRAY
                 // constructors finish before ActivityThread.activityStart() calls dlopen(),
                 // preventing bionic g_dl_mutex stalls on the main thread.
-                int prevPriority = Process.THREAD_PRIORITY_DEFAULT;
                 try {
-                  prevPriority = Process.getThreadPriority(Process.myTid());
                   Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
                 } catch (Throwable ignored) {
                 }
@@ -329,22 +327,22 @@ public class FlutterLoader {
                         engineCachesPath,
                         initTimeMillis,
                         Build.VERSION.SDK_INT);
-                    // Launch prewarmEngine asynchronously immediately after FlutterMain::Init
-                    // (before DisplayManager / font manager work) so ThreadHost + Impeller GPU
-                    // context bring-up starts at t~+4ms after Application.attachBaseContext().
-                    executorService.execute(
-                        () -> {
-                          final int prevPrewarmPriority = Process.getThreadPriority(Process.myTid());
-                          try {
-                            Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                            flutterJNI.prewarmEngine(Build.VERSION.SDK_INT);
-                          } finally {
-                            try {
-                              Process.setThreadPriority(prevPrewarmPriority);
-                            } catch (Throwable ignored) {
-                            }
-                          }
-                        });
+                    // Launch prewarmEngine on a dedicated high-priority startup thread so both
+                    // PrewarmThreadHost and the spawned impeller-prewarm thread inherit urgent
+                    // display priority at birth (avoiding nice-0 birth preemption and ensuring
+                    // PrewarmThreadHost starts before AndroidShellHolder runs on main).
+                    Thread prewarmThread =
+                        new Thread(
+                            () -> {
+                              try {
+                                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                              } catch (Throwable ignored) {
+                              }
+                              flutterJNI.prewarmEngine(Build.VERSION.SDK_INT);
+                            },
+                            "flutter-prewarm");
+                    prewarmThread.setPriority(Thread.MAX_PRIORITY);
+                    prewarmThread.start();
                     preInitialized = true;
                   } catch (Throwable throwable) {
                     Log.w(
@@ -388,7 +386,7 @@ public class FlutterLoader {
                     });
 
                 try {
-                  Process.setThreadPriority(prevPriority);
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT);
                 } catch (Throwable ignored) {
                 }
 

@@ -134,8 +134,15 @@ public final class FlutterInjector {
       private int threadId = 0;
 
       public Thread newThread(Runnable command) {
+        int id = threadId++;
         Thread thread = new Thread(command);
-        thread.setName("flutter-worker-" + threadId++);
+        thread.setName("flutter-worker-" + id);
+        // Give the initial cold-start bootstrap worker (FlutterLoader.preloadAsync)
+        // high priority at birth so it is not preempted before running loadLibrary()
+        // and FlutterMain::Init(). preloadAsync() restores DEFAULT priority on exit.
+        if (id == 0) {
+          thread.setPriority(Thread.MAX_PRIORITY);
+        }
         return thread;
       }
     }
