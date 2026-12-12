@@ -17,7 +17,9 @@ namespace flutter {
 
 class APKAssetMapping : public fml::Mapping {
  public:
-  explicit APKAssetMapping(AAsset* asset) : asset_(asset) {}
+  APKAssetMapping(AAsset* asset,
+                  std::shared_ptr<const APKAssetProviderInternal> provider)
+      : provider_(std::move(provider)), asset_(asset) {}
 
   ~APKAssetMapping() override { AAsset_close(asset_); }
 
@@ -30,12 +32,18 @@ class APKAssetMapping : public fml::Mapping {
   bool IsDontNeedSafe() const override { return !AAsset_isAllocated(asset_); }
 
  private:
+  // Declared before asset_ so the backing Java AssetManager global ref is
+  // guaranteed to outlive AAsset_close(asset_) (e.g., if a zero-copy
+  // ImmutableBuffer outlives engine teardown).
+  std::shared_ptr<const APKAssetProviderInternal> provider_;
   AAsset* const asset_;
 
   FML_DISALLOW_COPY_AND_ASSIGN(APKAssetMapping);
 };
 
-class APKAssetProviderImpl : public APKAssetProviderInternal {
+class APKAssetProviderImpl
+    : public APKAssetProviderInternal,
+      public std::enable_shared_from_this<APKAssetProviderImpl> {
  public:
   explicit APKAssetProviderImpl(JNIEnv* env,
                                 jobject jassetManager,
@@ -57,7 +65,7 @@ class APKAssetProviderImpl : public APKAssetProviderInternal {
       return nullptr;
     }
 
-    return std::make_unique<APKAssetMapping>(asset);
+    return std::make_unique<APKAssetMapping>(asset, shared_from_this());
   };
 
  private:

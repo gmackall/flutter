@@ -6,11 +6,15 @@
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_CONTEXT_VK_H_
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 #include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/mapping.h"
+#include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/fml/unique_fd.h"
 #include "impeller/base/backend_cast.h"
 #include "impeller/base/thread.h"
@@ -25,6 +29,7 @@
 #include "impeller/renderer/backend/vulkan/queue_vk.h"
 #include "impeller/renderer/backend/vulkan/sampler_library_vk.h"
 #include "impeller/renderer/backend/vulkan/shader_library_vk.h"
+#include "impeller/renderer/backend/vulkan/shared_object_vk.h"
 #include "impeller/renderer/backend/vulkan/workarounds_vk.h"
 #include "impeller/renderer/capabilities.h"
 #include "impeller/renderer/command_buffer.h"
@@ -50,6 +55,53 @@ class GPUTracerVK;
 class DescriptorPoolRecyclerVK;
 class CommandQueueVK;
 class DescriptorPoolVK;
+class RenderPassBuilderVK;
+
+struct RenderPassKeyVK {
+  std::optional<vk::AttachmentDescription> color0;
+  std::optional<vk::AttachmentDescription> color0_resolve;
+  std::optional<vk::AttachmentDescription> depth_stencil;
+  bool enable_input_attachments = false;
+
+  bool operator==(const RenderPassKeyVK& other) const = default;
+
+  struct Hash {
+    size_t operator()(const RenderPassKeyVK& key) const;
+  };
+};
+
+class RenderPassCacheVK {
+ public:
+  RenderPassCacheVK() = default;
+
+  SharedHandleVK<vk::RenderPass> GetOrCreate(
+      const std::shared_ptr<DeviceHolderVK>& device_holder,
+      const RenderPassBuilderVK& builder,
+      std::string_view debug_label = {});
+
+  void Clear();
+
+ private:
+  struct InFlightEntry {
+    fml::ManualResetWaitableEvent done;
+    SharedHandleVK<vk::RenderPass> pass;
+  };
+
+  using RenderPassCacheMap = std::unordered_map<RenderPassKeyVK,
+                                                SharedHandleVK<vk::RenderPass>,
+                                                RenderPassKeyVK::Hash>;
+  using InFlightMap = std::unordered_map<RenderPassKeyVK,
+                                         std::shared_ptr<InFlightEntry>,
+                                         RenderPassKeyVK::Hash>;
+
+  Mutex mutex_;
+  RenderPassCacheMap cache_ IPLR_GUARDED_BY(mutex_);
+  InFlightMap in_flight_ IPLR_GUARDED_BY(mutex_);
+  bool cleared_ IPLR_GUARDED_BY(mutex_) = false;
+
+  RenderPassCacheVK(const RenderPassCacheVK&) = delete;
+  RenderPassCacheVK& operator=(const RenderPassCacheVK&) = delete;
+};
 
 class IdleWaiterVK : public IdleWaiter {
  public:
@@ -286,6 +338,17 @@ class ContextVK final : public Context,
   // |Context|
   void InitializeCommonlyUsedShadersIfNeeded() const override;
 
+  /// Records a tiny throwaway copyBufferToImage sequence for glyph atlas
+  /// transfer formats (R8 and RGBA8) to pre-compile driver-internal transfer
+  /// shaders (e.g. Mali Valhall LLVM blit shaders) off the raster thread.
+  void PrewarmTransferPipelinesIfNeeded() const;
+
+  /// Returns a cached `vk::RenderPass` matching `builder`'s attachment
+  /// descriptions, deduplicating concurrent creations on first miss.
+  SharedHandleVK<vk::RenderPass> GetOrCreateRenderPass(
+      const RenderPassBuilderVK& builder,
+      std::string_view debug_label = {}) const;
+
   // |Context|
   void DisposeThreadLocalCachedResources() override;
 
@@ -356,6 +419,8 @@ class ContextVK final : public Context,
   };
 
   std::shared_ptr<DeviceHolderImpl> device_holder_;
+  std::shared_ptr<std::once_flag> prewarm_transfer_pipelines_flag_ =
+      std::make_shared<std::once_flag>();
   std::unique_ptr<DriverInfoVK> driver_info_;
   std::unique_ptr<DebugReportVK> debug_report_;
   std::shared_ptr<Allocator> allocator_;
@@ -387,6 +452,10 @@ class ContextVK final : public Context,
   mutable Mutex desc_pool_mutex_;
   mutable DescriptorPoolMap IPLR_GUARDED_BY(desc_pool_mutex_)
       cached_descriptor_pool_;
+  std::shared_ptr<RenderPassCacheVK> render_pass_cache_ =
+      std::make_shared<RenderPassCacheVK>();
+  mutable std::unique_ptr<std::once_flag> init_commonly_used_shaders_flag_ =
+      std::make_unique<std::once_flag>();
   bool should_enable_surface_control_ = false;
   bool should_batch_cmd_buffers_ = false;
   std::vector<std::shared_ptr<CommandBuffer>> pending_command_buffers_;

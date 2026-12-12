@@ -1056,8 +1056,12 @@ class Actions extends StatefulWidget {
 }
 
 class _ActionsState extends State<Actions> {
-  // The set of actions that this Actions widget is current listening to.
-  Set<Action<Intent>>? listenedActions = <Action<Intent>>{};
+  // The set of actions that this Actions widget is currently listening to.
+  // For the common 0/1/2-action cases (e.g., InkWell's ActivateIntent +
+  // ButtonActivateIntent), store them inline without allocating LinkedHashSets.
+  Action<Intent>? _listenedAction0;
+  Action<Intent>? _listenedAction1;
+  Set<Action<Intent>>? listenedActions;
   // Used to tell the marker to rebuild its dependencies when the state of an
   // action in the map changes.
   Object rebuildKey = Object();
@@ -1076,9 +1080,60 @@ class _ActionsState extends State<Actions> {
   }
 
   void _updateActionListeners() {
-    final Set<Action<Intent>> widgetActions = widget.actions.values.toSet();
-    final Set<Action<Intent>> removedActions = listenedActions!.difference(widgetActions);
-    final Set<Action<Intent>> addedActions = widgetActions.difference(listenedActions!);
+    final Map<Type, Action<Intent>> actionMap = widget.actions;
+    final Set<Action<Intent>>? previousSet = listenedActions;
+    final Action<Intent>? prev0 = _listenedAction0;
+    final Action<Intent>? prev1 = _listenedAction1;
+
+    // Fast path for empty/1/2-action maps when no previous Set was allocated.
+    if (previousSet == null && actionMap.length <= 2) {
+      Action<Intent>? next0;
+      Action<Intent>? next1;
+      for (final Action<Intent> action in actionMap.values) {
+        if (next0 == null) {
+          next0 = action;
+        } else if (action != next0) {
+          next1 = action;
+        }
+      }
+      if (prev0 != null && prev0 != next0 && prev0 != next1) {
+        prev0.removeActionListener(_handleActionChanged);
+      }
+      if (prev1 != null && prev1 != next0 && prev1 != next1) {
+        prev1.removeActionListener(_handleActionChanged);
+      }
+      if (next0 != null && next0 != prev0 && next0 != prev1) {
+        next0.addActionListener(_handleActionChanged);
+      }
+      if (next1 != null && next1 != prev0 && next1 != prev1) {
+        next1.addActionListener(_handleActionChanged);
+      }
+      _listenedAction0 = next0;
+      _listenedAction1 = next1;
+      return;
+    }
+
+    final Set<Action<Intent>> widgetActions = actionMap.values.toSet();
+    if (previousSet == null) {
+      if (prev0 != null && !widgetActions.contains(prev0)) {
+        prev0.removeActionListener(_handleActionChanged);
+      }
+      if (prev1 != null && !widgetActions.contains(prev1)) {
+        prev1.removeActionListener(_handleActionChanged);
+      }
+      for (final Action<Intent> action in widgetActions) {
+        if (action != prev0 && action != prev1) {
+          action.addActionListener(_handleActionChanged);
+        }
+      }
+      _listenedAction0 = null;
+      _listenedAction1 = null;
+      listenedActions = widgetActions;
+      return;
+    }
+
+    final Set<Action<Intent>> removedActions = previousSet.difference(widgetActions);
+    final Set<Action<Intent>> addedActions = widgetActions.difference(previousSet);
 
     for (final action in removedActions) {
       action.removeActionListener(_handleActionChanged);
@@ -1098,10 +1153,21 @@ class _ActionsState extends State<Actions> {
   @override
   void dispose() {
     super.dispose();
-    for (final Action<Intent> action in listenedActions!) {
-      action.removeActionListener(_handleActionChanged);
+    if (_listenedAction0 != null) {
+      _listenedAction0!.removeActionListener(_handleActionChanged);
+      _listenedAction0 = null;
     }
-    listenedActions = null;
+    if (_listenedAction1 != null) {
+      _listenedAction1!.removeActionListener(_handleActionChanged);
+      _listenedAction1 = null;
+    }
+    final Set<Action<Intent>>? actions = listenedActions;
+    if (actions != null) {
+      for (final Action<Intent> action in actions) {
+        action.removeActionListener(_handleActionChanged);
+      }
+      listenedActions = null;
+    }
   }
 
   @override

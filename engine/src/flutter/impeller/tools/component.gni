@@ -26,7 +26,11 @@ template("impeller_component") {
     }
 
     target(target_type, target_name) {
-      forward_variables_from(invoker, "*")
+      forward_variables_from(invoker, "*", [ "configs" ])
+
+      if (defined(invoker.configs)) {
+        configs += invoker.configs
+      }
 
       if (!defined(invoker.public_configs)) {
         public_configs = []

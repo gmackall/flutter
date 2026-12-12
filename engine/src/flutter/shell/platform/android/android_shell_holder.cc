@@ -9,8 +9,8 @@
 #include <sys/time.h>
 #include <memory>
 #include <optional>
-
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "common/settings.h"
@@ -46,9 +46,25 @@ static void AndroidPlatformThreadConfigSetter(
       break;
     }
     case fml::Thread::ThreadPriority::kDisplay: {
-      fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
-      if (::setpriority(PRIO_PROCESS, 0, -1) != 0) {
-        FML_LOG(ERROR) << "Failed to set UI task runner priority";
+      // On 2+N topologies (e.g. 2 prime + 6 performance or 2 big + 6 little),
+      // hard-pinning 1.ui onto just 2 cores alongside main, RenderThread, and
+      // 1.raster starves 1.ui during Shell::CreateWithSnapshot and cold-start
+      // Dart init. Only hard-pin 1.ui to kNotEfficiency when >2 non-efficiency
+      // cores exist; otherwise let Android EAS place 1.ui at
+      // THREAD_PRIORITY_DISPLAY (-4) across all cores.
+      const auto eff_count = fml::EfficiencyCoreCount();
+      const auto total_cpus = std::thread::hardware_concurrency();
+      if (!eff_count.has_value() || total_cpus <= eff_count.value() ||
+          (total_cpus - eff_count.value()) > 2u) {
+        fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+      }
+      // Android defines THREAD_PRIORITY_DISPLAY as -4, strictly below kRaster
+      // (-5) and RenderThread (-10) so 1.ui never preempts raster mid-frame
+      // while avoiding priority inversion behind -1/0 worker threads.
+      if (::setpriority(PRIO_PROCESS, 0, -4) != 0) {
+        if (::setpriority(PRIO_PROCESS, 0, -1) != 0) {
+          FML_LOG(ERROR) << "Failed to set UI task runner priority";
+        }
       }
       break;
     }

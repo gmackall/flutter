@@ -617,4 +617,10 @@ void PlatformViewAndroid::SetupImpellerContext() {
   android_surface_->SetupImpellerSurface();
 }
 
+void PlatformViewAndroid::PrewarmImpellerSurface() {
+  if (android_surface_) {
+    android_surface_->PrewarmImpellerSurface();
+  }
+}
+
 }  // namespace flutter

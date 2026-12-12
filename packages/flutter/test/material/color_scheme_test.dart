@@ -1276,6 +1276,249 @@ void main() {
     },
     skip: kIsWeb, // [intended]
   );
+
+  test(
+    'ColorScheme.fromSeed matches DynamicScheme bit-for-bit across all variants, brightnesses, contrast levels, and seeds',
+    () {
+      const List<Color> seeds = <Color>[
+        Color(0xFF000000),
+        Color(0xFFFFFFFF),
+        Color(0xFFFF0000),
+        Color(0xFF00FF00),
+        Color(0xFF0000FF),
+        Color(0xFFFFFF00),
+        Color(0xFF00FFFF),
+        Color(0xFFFF00FF),
+        Color(0xFF808080),
+        Color(0xFF6750A4),
+        Color(0xFF1A73E8),
+        Color(0xFF006D77),
+      ];
+      const List<double> contrasts = <double>[-1.0, -0.5, 0.0, 0.5, 1.0];
+
+      for (final Color seedColor in seeds) {
+        final Hct sourceColor = Hct.fromInt(seedColor.value);
+        for (final DynamicSchemeVariant schemeVariant in DynamicSchemeVariant.values) {
+          for (final Brightness brightness in Brightness.values) {
+            final bool isDark = brightness == Brightness.dark;
+            for (final double contrastLevel in contrasts) {
+              final DynamicScheme expected = switch (schemeVariant) {
+                DynamicSchemeVariant.tonalSpot => SchemeTonalSpot(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.fidelity => SchemeFidelity(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.content => SchemeContent(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.monochrome => SchemeMonochrome(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.neutral => SchemeNeutral(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.vibrant => SchemeVibrant(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.expressive => SchemeExpressive(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.rainbow => SchemeRainbow(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+                DynamicSchemeVariant.fruitSalad => SchemeFruitSalad(
+                  sourceColorHct: sourceColor,
+                  isDark: isDark,
+                  contrastLevel: contrastLevel,
+                ),
+              };
+              final ColorScheme actual = ColorScheme.fromSeed(
+                seedColor: seedColor,
+                brightness: brightness,
+                dynamicSchemeVariant: schemeVariant,
+                contrastLevel: contrastLevel,
+              );
+
+              expect(actual.primary.value, MaterialDynamicColors.primary.getArgb(expected));
+              expect(actual.onPrimary.value, MaterialDynamicColors.onPrimary.getArgb(expected));
+              expect(
+                actual.primaryContainer.value,
+                MaterialDynamicColors.primaryContainer.getArgb(expected),
+              );
+              expect(
+                actual.onPrimaryContainer.value,
+                MaterialDynamicColors.onPrimaryContainer.getArgb(expected),
+              );
+              expect(
+                actual.primaryFixed.value,
+                MaterialDynamicColors.primaryFixed.getArgb(expected),
+              );
+              expect(
+                actual.primaryFixedDim.value,
+                MaterialDynamicColors.primaryFixedDim.getArgb(expected),
+              );
+              expect(
+                actual.onPrimaryFixed.value,
+                MaterialDynamicColors.onPrimaryFixed.getArgb(expected),
+              );
+              expect(
+                actual.onPrimaryFixedVariant.value,
+                MaterialDynamicColors.onPrimaryFixedVariant.getArgb(expected),
+              );
+              expect(actual.secondary.value, MaterialDynamicColors.secondary.getArgb(expected));
+              expect(actual.onSecondary.value, MaterialDynamicColors.onSecondary.getArgb(expected));
+              expect(
+                actual.secondaryContainer.value,
+                MaterialDynamicColors.secondaryContainer.getArgb(expected),
+              );
+              expect(
+                actual.onSecondaryContainer.value,
+                MaterialDynamicColors.onSecondaryContainer.getArgb(expected),
+              );
+              expect(
+                actual.secondaryFixed.value,
+                MaterialDynamicColors.secondaryFixed.getArgb(expected),
+              );
+              expect(
+                actual.secondaryFixedDim.value,
+                MaterialDynamicColors.secondaryFixedDim.getArgb(expected),
+              );
+              expect(
+                actual.onSecondaryFixed.value,
+                MaterialDynamicColors.onSecondaryFixed.getArgb(expected),
+              );
+              expect(
+                actual.onSecondaryFixedVariant.value,
+                MaterialDynamicColors.onSecondaryFixedVariant.getArgb(expected),
+              );
+              expect(actual.tertiary.value, MaterialDynamicColors.tertiary.getArgb(expected));
+              expect(actual.onTertiary.value, MaterialDynamicColors.onTertiary.getArgb(expected));
+              expect(
+                actual.tertiaryContainer.value,
+                MaterialDynamicColors.tertiaryContainer.getArgb(expected),
+              );
+              expect(
+                actual.onTertiaryContainer.value,
+                MaterialDynamicColors.onTertiaryContainer.getArgb(expected),
+              );
+              expect(
+                actual.tertiaryFixed.value,
+                MaterialDynamicColors.tertiaryFixed.getArgb(expected),
+              );
+              expect(
+                actual.tertiaryFixedDim.value,
+                MaterialDynamicColors.tertiaryFixedDim.getArgb(expected),
+              );
+              expect(
+                actual.onTertiaryFixed.value,
+                MaterialDynamicColors.onTertiaryFixed.getArgb(expected),
+              );
+              expect(
+                actual.onTertiaryFixedVariant.value,
+                MaterialDynamicColors.onTertiaryFixedVariant.getArgb(expected),
+              );
+              expect(actual.error.value, MaterialDynamicColors.error.getArgb(expected));
+              expect(actual.onError.value, MaterialDynamicColors.onError.getArgb(expected));
+              expect(
+                actual.errorContainer.value,
+                MaterialDynamicColors.errorContainer.getArgb(expected),
+              );
+              expect(
+                actual.onErrorContainer.value,
+                MaterialDynamicColors.onErrorContainer.getArgb(expected),
+              );
+              expect(actual.outline.value, MaterialDynamicColors.outline.getArgb(expected));
+              expect(
+                actual.outlineVariant.value,
+                MaterialDynamicColors.outlineVariant.getArgb(expected),
+              );
+              expect(actual.surface.value, MaterialDynamicColors.surface.getArgb(expected));
+              expect(actual.surfaceDim.value, MaterialDynamicColors.surfaceDim.getArgb(expected));
+              expect(
+                actual.surfaceBright.value,
+                MaterialDynamicColors.surfaceBright.getArgb(expected),
+              );
+              expect(
+                actual.surfaceContainerLowest.value,
+                MaterialDynamicColors.surfaceContainerLowest.getArgb(expected),
+              );
+              expect(
+                actual.surfaceContainerLow.value,
+                MaterialDynamicColors.surfaceContainerLow.getArgb(expected),
+              );
+              expect(
+                actual.surfaceContainer.value,
+                MaterialDynamicColors.surfaceContainer.getArgb(expected),
+              );
+              expect(
+                actual.surfaceContainerHigh.value,
+                MaterialDynamicColors.surfaceContainerHigh.getArgb(expected),
+              );
+              expect(
+                actual.surfaceContainerHighest.value,
+                MaterialDynamicColors.surfaceContainerHighest.getArgb(expected),
+              );
+              expect(actual.onSurface.value, MaterialDynamicColors.onSurface.getArgb(expected));
+              expect(
+                actual.onSurfaceVariant.value,
+                MaterialDynamicColors.onSurfaceVariant.getArgb(expected),
+              );
+              expect(
+                actual.inverseSurface.value,
+                MaterialDynamicColors.inverseSurface.getArgb(expected),
+              );
+              expect(
+                actual.onInverseSurface.value,
+                MaterialDynamicColors.inverseOnSurface.getArgb(expected),
+              );
+              expect(
+                actual.inversePrimary.value,
+                MaterialDynamicColors.inversePrimary.getArgb(expected),
+              );
+              expect(actual.shadow.value, MaterialDynamicColors.shadow.getArgb(expected));
+              expect(actual.scrim.value, MaterialDynamicColors.scrim.getArgb(expected));
+              expect(actual.surfaceTint.value, MaterialDynamicColors.primary.getArgb(expected));
+              expect(actual.background.value, MaterialDynamicColors.background.getArgb(expected));
+              expect(
+                actual.onBackground.value,
+                MaterialDynamicColors.onBackground.getArgb(expected),
+              );
+              expect(
+                actual.surfaceVariant.value,
+                MaterialDynamicColors.surfaceVariant.getArgb(expected),
+              );
+            }
+          }
+        }
+      }
+
+      // Overriding primary must not alter surfaceTint.
+      final ColorScheme base = ColorScheme.fromSeed(seedColor: const Color(0xFF1A73E8));
+      final ColorScheme overridden = ColorScheme.fromSeed(
+        seedColor: const Color(0xFF1A73E8),
+        primary: const Color(0xFFFF0000),
+      );
+      expect(overridden.primary, const Color(0xFFFF0000));
+      expect(overridden.surfaceTint, base.primary);
+    },
+  );
 }
 
 Future<void> _testFilledButtonColor(

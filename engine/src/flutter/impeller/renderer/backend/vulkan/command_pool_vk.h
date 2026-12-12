@@ -31,6 +31,8 @@ class CommandPoolRecyclerVK;
 /// @see        |CommandPoolRecyclerVK|
 class CommandPoolVK final {
  public:
+  static constexpr size_t kPrewarmCommandBufferCount = 4u;
+
   ~CommandPoolVK();
 
   /// @brief      Creates a resource that manages the life of a command pool.
@@ -152,6 +154,11 @@ class CommandPoolRecyclerVK final
 
   /// @brief      Clears this context's thread-local command pool.
   void Dispose();
+
+  /// @brief      Asynchronously pre-creates up to |pool_count| command pools
+  ///             (each with |buffers_per_pool| primary command buffers) on the
+  ///             context's concurrent worker pool.
+  void PrewarmAsync(size_t pool_count, size_t buffers_per_pool);
 
   // Visible for testing.
   static int GetGlobalPoolCount(const ContextVK& context);

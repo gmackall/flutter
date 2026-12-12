@@ -21,6 +21,26 @@
 
 namespace flutter {
 
+namespace {
+
+sk_sp<SkData> MakeSkDataFromMapping(std::unique_ptr<fml::Mapping> mapping) {
+  if (mapping == nullptr || mapping->GetSize() == 0 ||
+      mapping->GetMapping() == nullptr) {
+    return SkData::MakeEmpty();
+  }
+  const void* bytes = mapping->GetMapping();
+  const size_t size = mapping->GetSize();
+  fml::Mapping* raw_mapping = mapping.release();
+  return SkData::MakeWithProc(
+      bytes, size,
+      [](const void* ptr, void* context) {
+        delete static_cast<fml::Mapping*>(context);
+      },
+      raw_mapping);
+}
+
+}  // namespace
+
 IMPLEMENT_WRAPPERTYPEINFO(ui, ImmutableBuffer);
 
 ImmutableBuffer::~ImmutableBuffer() {}
@@ -108,8 +128,7 @@ Dart_Handle ImmutableBuffer::initFromAsset(Dart_Handle raw_buffer_handle,
         size_t buffer_size = 0;
         if (mapping != nullptr) {
           buffer_size = mapping->GetSize();
-          const void* bytes = static_cast<const void*>(mapping->GetMapping());
-          sk_data = MakeSkDataWithCopy(bytes, buffer_size);
+          sk_data = MakeSkDataFromMapping(std::move(mapping));
         }
         ui_task_runner->PostTask(
             [sk_data = std::move(sk_data), ui_task = ui_task, buffer_size]() {

@@ -328,6 +328,11 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
               runtime_stage_backend.set_value(
                   impeller_context->GetRuntimeStageBackend());
               impeller_context_promise.set_value(impeller_context);
+              // Prewarm surface-independent rendering state (e.g., AiksContext)
+              // strictly after publishing the Impeller context to the IO
+              // subsystem so IO setup proceeds immediately while the raster
+              // thread uses its pre-surface idle window.
+              platform_view_ptr->PrewarmImpellerSurface();
             } else {
               runtime_stage_backend.set_value(
                   impeller::RuntimeStageBackend::kSkSL);

@@ -9,27 +9,29 @@
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/eglext.h>
 #include <android/api-level.h>
+#include <android/choreographer.h>
 #include <android/hardware_buffer.h>
 #include <android/hardware_buffer_jni.h>
+#include <android/native_window.h>
 #include <android/surface_control.h>
+#include <android/surface_control_jni.h>
 #include <android/trace.h>
 
+#include <atomic>
 #include <functional>
-#include <vector>
+#include <utility>
 
 #include "flutter/fml/logging.h"
-#include "flutter/fml/native_library.h"
 
 namespace impeller::android {
 
-ASurfaceTransaction* ASurfaceTransaction_fromJava(JNIEnv* env,
-                                                  jobject transaction);
-
 //------------------------------------------------------------------------------
-/// @brief      The Android procs along with the device API level on which these
-///             will be available. There is no checking of the actual API level
-///             however (because getting the API level is itself only possible
-///             on API levels 29 and above).
+/// @brief      The Android libandroid.so procs along with the device API level
+///             on which these will be available. With
+///             `__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__`, symbols introduced
+///             above minSdkVersion are weak-imported and bound directly by
+///             bionic when loading libflutter.so (resolving to nullptr on older
+///             devices), avoiding runtime dlopen/dlsym and g_dl_mutex stalls.
 ///
 ///             Take care to explicitly check for the availability of these APIs
 ///             at runtime before invoking them.
@@ -39,7 +41,7 @@ ASurfaceTransaction* ASurfaceTransaction_fromJava(JNIEnv* env,
 ///             `HardwareBuffer`, etc..).
 ///
 // clang-format off
-#define FOR_EACH_ANDROID_PROC(INVOKE)                              \
+#define FOR_EACH_ANDROID_LIB_PROC(INVOKE)                          \
   INVOKE(AChoreographer_getInstance, 24)                           \
   _Pragma("GCC diagnostic push")                                   \
   _Pragma("GCC diagnostic ignored \"-Wdeprecated-declarations\"")  \
@@ -70,8 +72,7 @@ ASurfaceTransaction* ASurfaceTransaction_fromJava(JNIEnv* env,
   INVOKE(ASurfaceTransaction_setOnComplete, 29)                    \
   INVOKE(ASurfaceTransactionStats_getPreviousReleaseFenceFd, 29)   \
   INVOKE(ASurfaceTransaction_fromJava, 34)                         \
-  INVOKE(ATrace_isEnabled, 23)                                     \
-  INVOKE(eglGetNativeClientBufferANDROID, 0)
+  INVOKE(ATrace_isEnabled, 23)
 // clang-format on
 
 template <class T>
@@ -97,13 +98,56 @@ struct AndroidProc {
   void Reset() { proc = nullptr; }
 };
 
+// Lazily resolves an EGL extension proc via eglGetProcAddress on first use so
+// Vulkan-only launches never initialize libEGL.so or take bionic's g_dl_mutex.
+template <class T>
+struct LazyAndroidEGLProc {
+  using AndroidProcType = T;
+
+  const char* proc_name = nullptr;
+
+  mutable std::atomic<AndroidProcType*> proc{nullptr};
+  mutable std::atomic<bool> resolved{false};
+
+  AndroidProcType* Resolve() const {
+    if (!resolved.load(std::memory_order_acquire)) {
+      auto* fn = reinterpret_cast<AndroidProcType*>(
+          ::eglGetProcAddress(proc_name));
+      proc.store(fn, std::memory_order_relaxed);
+      resolved.store(true, std::memory_order_release);
+      return fn;
+    }
+    return proc.load(std::memory_order_relaxed);
+  }
+
+  bool IsAvailable() const { return Resolve() != nullptr; }
+
+  explicit operator bool() const { return IsAvailable(); }
+
+  template <class... Args>
+  auto operator()(Args&&... args) const {
+    AndroidProcType* fn = Resolve();
+    FML_DCHECK(fn != nullptr)
+        << "Android EGL method " << proc_name
+        << " is not available on this device. Missing check.";
+    return fn(std::forward<Args>(args)...);
+  }
+
+  void Reset() {
+    proc.store(nullptr, std::memory_order_relaxed);
+    resolved.store(true, std::memory_order_release);
+  }
+};
+
 //------------------------------------------------------------------------------
-/// @brief      The table of Android procs that are resolved dynamically.
+/// @brief      The table of Android procs resolved via weak ELF imports
+///             (libandroid.so) and lazy eglGetProcAddress (libEGL.so).
+///             Trivially destructible to avoid __cxa_atexit registration.
 ///
 struct ProcTable {
   ProcTable();
 
-  ~ProcTable();
+  ~ProcTable() = default;
 
   ProcTable(const ProcTable&) = delete;
 
@@ -126,12 +170,15 @@ struct ProcTable {
   bool TraceIsEnabled() const;
 
 #define DEFINE_PROC(name, api) \
-  AndroidProc<decltype(name)> name = {.proc_name = #name};
-  FOR_EACH_ANDROID_PROC(DEFINE_PROC);
+  AndroidProc<decltype(::name)> name = {.proc_name = #name};
+  FOR_EACH_ANDROID_LIB_PROC(DEFINE_PROC);
 #undef DEFINE_PROC
 
+  LazyAndroidEGLProc<decltype(::eglGetNativeClientBufferANDROID)>
+      eglGetNativeClientBufferANDROID = {
+          .proc_name = "eglGetNativeClientBufferANDROID"};
+
  private:
-  std::vector<fml::RefPtr<fml::NativeLibrary>> libraries_;
   bool is_valid_ = false;
 };
 

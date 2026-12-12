@@ -26,6 +26,7 @@ public final class FlutterInjector {
 
   private static FlutterInjector instance;
   private static boolean accessed;
+  private static boolean overridden;
 
   /**
    * Use {@link FlutterInjector.Builder} to specify members to be injected via the static {@code
@@ -42,6 +43,12 @@ public final class FlutterInjector {
               + "the program");
     }
     instance = injector;
+    overridden = true;
+  }
+
+  /** Returns true if {@link #setInstance(FlutterInjector)} was used to override the injector. */
+  public static boolean isInstanceOverridden() {
+    return overridden;
   }
 
   /**
@@ -64,6 +71,7 @@ public final class FlutterInjector {
   @VisibleForTesting
   public static void reset() {
     accessed = false;
+    overridden = false;
     instance = null;
   }
 

@@ -4792,10 +4792,13 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
     assert(_lifecycleState == _ElementLifecycle.inactive);
     assert(owner != null);
     final bool hadDependencies =
-        (_dependencies?.isNotEmpty ?? false) || _hadUnsatisfiedDependencies;
+        _singleDependency != null ||
+        (_dependencies?.isNotEmpty ?? false) ||
+        _hadUnsatisfiedDependencies;
     _lifecycleState = _ElementLifecycle.active;
     // We unregistered our dependencies in deactivate, but never cleared the list.
     // Since we're going to be reused, let's clear our list now.
+    _singleDependency = null;
     _dependencies?.clear();
     _hadUnsatisfiedDependencies = false;
     _updateInheritance();
@@ -4843,7 +4846,10 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
   /// This method is immediately called after [Element.deactivate], even if that
   /// call throws an exception.
   void _ensureDeactivated() {
-    if (_dependencies case final Set<InheritedElement> dependencies? when dependencies.isNotEmpty) {
+    if (_singleDependency case final InheritedElement singleDependency?) {
+      singleDependency.removeDependent(this);
+    } else if (_dependencies case final Set<InheritedElement> dependencies?
+        when dependencies.isNotEmpty) {
       for (final dependency in dependencies) {
         dependency.removeDependent(this);
       }
@@ -4898,6 +4904,7 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
     // Release resources to reduce the severity of memory leaks caused by
     // defunct, but accidentally retained Elements.
     _widget = null;
+    _singleDependency = null;
     _dependencies = null;
     _lifecycleState = _ElementLifecycle.defunct;
   }
@@ -5077,6 +5084,7 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
   }
 
   PersistentHashMap<Type, InheritedElement>? _inheritedElements;
+  InheritedElement? _singleDependency;
   Set<InheritedElement>? _dependencies;
   bool _hadUnsatisfiedDependencies = false;
 
@@ -5104,12 +5112,22 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
   /// Returns `true` if [dependOnInheritedElement] was previously called with [ancestor].
   @protected
   bool doesDependOnInheritedElement(InheritedElement ancestor) {
-    return _dependencies?.contains(ancestor) ?? false;
+    return identical(_singleDependency, ancestor) || (_dependencies?.contains(ancestor) ?? false);
   }
 
   @override
   InheritedWidget dependOnInheritedElement(InheritedElement ancestor, {Object? aspect}) {
-    (_dependencies ??= HashSet<InheritedElement>()).add(ancestor);
+    final Set<InheritedElement>? dependencies = _dependencies;
+    if (dependencies != null) {
+      dependencies.add(ancestor);
+    } else if (_singleDependency == null || identical(_singleDependency, ancestor)) {
+      _singleDependency = ancestor;
+    } else {
+      _dependencies = HashSet<InheritedElement>()
+        ..add(_singleDependency!)
+        ..add(ancestor);
+      _singleDependency = null;
+    }
     ancestor.updateDependencies(this, aspect);
     return ancestor.widget as InheritedWidget;
   }
@@ -5317,7 +5335,8 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
     );
     _widget?.debugFillProperties(properties);
     properties.add(FlagProperty('dirty', value: dirty, ifTrue: 'dirty'));
-    final Set<InheritedElement>? deps = _dependencies;
+    final Set<InheritedElement>? deps =
+        _dependencies ?? (_singleDependency != null ? <InheritedElement>{_singleDependency!} : null);
     if (deps != null && deps.isNotEmpty) {
       final List<InheritedElement> sortedDependencies = deps.toList()
         ..sort(
@@ -6297,7 +6316,7 @@ class InheritedElement extends ProxyElement {
   /// Creates an element that uses the given widget as its configuration.
   InheritedElement(InheritedWidget super.widget);
 
-  final Map<Element, Object?> _dependents = HashMap<Element, Object?>();
+  Map<Element, Object?>? _dependents;
 
   @override
   void _updateInheritance() {
@@ -6309,7 +6328,7 @@ class InheritedElement extends ProxyElement {
 
   @override
   void debugDeactivated() {
-    assert(_dependents.isEmpty);
+    assert(_dependents == null || _dependents!.isEmpty);
     super.debugDeactivated();
   }
 
@@ -6339,7 +6358,7 @@ class InheritedElement extends ProxyElement {
   ///    to manage dependency values.
   @protected
   Object? getDependencies(Element dependent) {
-    return _dependents[dependent];
+    return _dependents?[dependent];
   }
 
   /// Sets the value returned by [getDependencies] value for [dependent].
@@ -6372,7 +6391,7 @@ class InheritedElement extends ProxyElement {
   ///    to manage dependency values.
   @protected
   void setDependencies(Element dependent, Object? value) {
-    _dependents[dependent] = value;
+    (_dependents ??= HashMap<Element, Object?>())[dependent] = value;
   }
 
   /// Called by [dependOnInheritedWidgetOfExactType] when a new [dependent] is added.
@@ -6433,7 +6452,7 @@ class InheritedElement extends ProxyElement {
   @protected
   @mustCallSuper
   void removeDependent(Element dependent) {
-    _dependents.remove(dependent);
+    _dependents?.remove(dependent);
   }
 
   /// Calls [Element.didChangeDependencies] of all dependent elements, if
@@ -6463,7 +6482,11 @@ class InheritedElement extends ProxyElement {
   @override
   void notifyClients(InheritedWidget oldWidget) {
     assert(_debugCheckOwnerBuildTargetExists('notifyClients'));
-    for (final Element dependent in _dependents.keys) {
+    final Map<Element, Object?>? dependents = _dependents;
+    if (dependents == null || dependents.isEmpty) {
+      return;
+    }
+    for (final Element dependent in dependents.keys) {
       assert(() {
         // check that it really is our descendant
         Element? ancestor = dependent._parent;
@@ -6473,7 +6496,7 @@ class InheritedElement extends ProxyElement {
         return ancestor == this;
       }());
       // check that it really depends on us
-      assert(dependent._dependencies!.contains(this));
+      assert(dependent.doesDependOnInheritedElement(this));
       notifyDependent(oldWidget, dependent);
     }
   }
@@ -6966,7 +6989,53 @@ abstract class RenderObjectElement extends Element {
   void attachRenderObject(Object? newSlot) {
     assert(_ancestorRenderObjectElement == null);
     _slot = newSlot;
-    _ancestorRenderObjectElement = _findAncestorRenderObjectElement();
+    Element? ancestor = _parent;
+    ParentDataElement<ParentData>? firstParentData;
+    List<ParentDataElement<ParentData>>? moreParentData;
+    Set<Type>? debugAncestorTypes;
+    Set<Type>? debugParentDataTypes;
+    List<Type>? debugAncestorCulprits;
+    assert(() {
+      debugAncestorTypes = <Type>{};
+      debugParentDataTypes = <Type>{};
+      debugAncestorCulprits = <Type>[];
+      return true;
+    }());
+    // Walk up the element tree once to locate both the nearest ancestor
+    // RenderObjectElement and any intervening ParentDataElements without
+    // allocating collections in the common 0- or 1-ParentDataElement case.
+    while (ancestor != null && ancestor is! RenderObjectElement) {
+      if (ancestor case final ParentDataElement<ParentData> parentDataElement) {
+        assert(() {
+          if (!debugAncestorTypes!.add(parentDataElement.runtimeType) ||
+              !debugParentDataTypes!.add(parentDataElement.debugParentDataType)) {
+            debugAncestorCulprits!.add(parentDataElement.runtimeType);
+          }
+          return true;
+        }());
+        if (firstParentData == null) {
+          firstParentData = parentDataElement;
+        } else {
+          (moreParentData ??= <ParentDataElement<ParentData>>[firstParentData]).add(
+            parentDataElement,
+          );
+        }
+      }
+      assert(() {
+        if (!ancestor!.debugExpectsRenderObjectForSlot(slot)) {
+          ancestor = null;
+        }
+        return true;
+      }());
+      ancestor = ancestor?._parent;
+    }
+    assert(() {
+      if (ancestor?.debugExpectsRenderObjectForSlot(slot) == false) {
+        ancestor = null;
+      }
+      return true;
+    }());
+    _ancestorRenderObjectElement = ancestor as RenderObjectElement?;
     assert(() {
       if (_ancestorRenderObjectElement == null) {
         FlutterError.reportError(
@@ -6989,10 +7058,23 @@ abstract class RenderObjectElement extends Element {
       return true;
     }());
     _ancestorRenderObjectElement?.insertRenderObjectChild(renderObject, newSlot);
-    final List<ParentDataElement<ParentData>> parentDataElements =
-        _findAncestorParentDataElements();
-    for (final parentDataElement in parentDataElements) {
-      _updateParentData(parentDataElement.widget as ParentDataWidget<ParentData>);
+    if (moreParentData != null) {
+      assert(() {
+        if (_ancestorRenderObjectElement != null) {
+          _debugCheckCompetingAncestors(
+            moreParentData!,
+            debugAncestorTypes!,
+            debugParentDataTypes!,
+            debugAncestorCulprits!,
+          );
+        }
+        return true;
+      }());
+      for (final ParentDataElement<ParentData> parentDataElement in moreParentData) {
+        _updateParentData(parentDataElement.widget as ParentDataWidget<ParentData>);
+      }
+    } else if (firstParentData != null) {
+      _updateParentData(firstParentData.widget as ParentDataWidget<ParentData>);
     }
   }
 

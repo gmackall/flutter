@@ -103,6 +103,9 @@ SharedHandleVK<vk::RenderPass> RenderPassVK::CreateVKRenderPass(
   }
 
   RenderPassBuilderVK builder;
+  builder.SetEnableInputAttachments(
+      context.GetCapabilities()->SupportsFramebufferFetch() &&
+      render_target_.GetEnableInputAttachments());
   render_target_.IterateAllColorAttachments([&](size_t bind_point,
                                                 const ColorAttachment&
                                                     attachment) -> bool {
@@ -134,16 +137,14 @@ SharedHandleVK<vk::RenderPass> RenderPassVK::CreateVKRenderPass(
     );
   }
 
-  auto pass = builder.Build(context.GetDevice());
+  auto pass = context.GetOrCreateRenderPass(builder, debug_label_);
 
   if (!pass) {
     VALIDATION_LOG << "Failed to create render pass for framebuffer.";
     return {};
   }
 
-  context.SetDebugName(pass.get(), debug_label_.c_str());
-
-  return MakeSharedVK(std::move(pass), context.GetDeviceHolder());
+  return pass;
 }
 
 RenderPassVK::RenderPassVK(const std::shared_ptr<const Context>& context,
@@ -173,11 +174,14 @@ RenderPassVK::RenderPassVK(const std::shared_ptr<const Context>& context,
   // attachment set are the same as before.
   const uint32_t cache_mip_level = color0.mip_level;
   const uint32_t cache_slice = color0.slice;
+  const bool enable_input_attachments =
+      vk_context.GetCapabilities()->SupportsFramebufferFetch() &&
+      render_target_.GetEnableInputAttachments();
   TextureVK& frame_data_texture = TextureVK::Cast(
       resolve_image_vk_ ? *resolve_image_vk_ : *color_image_vk_);
   is_swapchain = frame_data_texture.IsSwapchainImage();
   frame_data = frame_data_texture.GetCachedFrameData(
-      sample_count, cache_mip_level, cache_slice);
+      sample_count, cache_mip_level, cache_slice, enable_input_attachments);
 
   const auto& target_size = render_target_.GetRenderTargetSize();
 
@@ -208,7 +212,8 @@ RenderPassVK::RenderPassVK(const std::shared_ptr<const Context>& context,
   frame_data.render_pass = render_pass_;
 
   frame_data_texture.SetCachedFrameData(frame_data, sample_count,
-                                        cache_mip_level, cache_slice);
+                                        cache_mip_level, cache_slice,
+                                        enable_input_attachments);
 
   // If the resolve image exists and has mipmaps, transition mip levels besides
   // the base to shader read only in preparation for mipmap generation.
@@ -364,6 +369,8 @@ void RenderPassVK::SetPipeline(PipelineRef pipeline) {
 
   pipeline_uses_input_attachments_ =
       pipeline_->GetDescriptor().GetVertexDescriptor()->UsesInputAttachments();
+  FML_DCHECK(!pipeline_uses_input_attachments_ ||
+             render_target_.GetEnableInputAttachments());
 
   if (pipeline_uses_input_attachments_) {
     if (bound_image_offset_ >= kMaxBindings) {

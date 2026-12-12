@@ -9,12 +9,16 @@
 #include <vector>
 
 #include "flutter/assets/asset_manager.h"
+#include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/macros.h"
 #include "flutter/fml/memory/ref_ptr.h"
 #include "third_party/tonic/typed_data/typed_list.h"
+#include "txt/asset_font_manager.h"
 #include "txt/font_collection.h"
 
 namespace flutter {
+
+class AssetManagerFontProvider;
 
 class FontCollection {
  public:
@@ -45,6 +49,11 @@ class FontCollection {
   virtual void RegisterFonts(
       const std::shared_ptr<AssetManager>& asset_manager);
 
+  // Schedules parallel background pre-materialization of the most recently
+  // registered asset fonts on |task_runner|.
+  void PrewarmAssetFonts(
+      const std::shared_ptr<fml::ConcurrentTaskRunner>& task_runner);
+
   void RegisterTestFonts();
 
   static void LoadFontFromList(Dart_Handle font_data_handle,
@@ -54,6 +63,9 @@ class FontCollection {
  private:
   std::shared_ptr<txt::FontCollection> collection_;
   sk_sp<txt::DynamicFontManager> dynamic_font_manager_;
+  // Non-owning pointer valid as long as |asset_font_manager_| owns it.
+  sk_sp<txt::AssetFontManager> asset_font_manager_;
+  AssetManagerFontProvider* asset_font_provider_ = nullptr;
 
   FML_DISALLOW_COPY_AND_ASSIGN(FontCollection);
 };

@@ -5,7 +5,6 @@
 #include "flutter/impeller/toolkit/android/proc_table.h"
 
 #include "flutter/fml/build_config.h"
-#include "impeller/base/validation.h"
 
 namespace impeller::android {
 
@@ -19,33 +18,19 @@ ProcTable& GetMutableProcTable() {
   return const_cast<ProcTable&>(GetProcTable());
 }
 
-template <class T>
-void ResolveAndroidProc(
-    AndroidProc<T>& proc,
-    const std::vector<fml::RefPtr<fml::NativeLibrary>>& libs) {
-  for (const auto& lib : libs) {
-    proc.proc = lib->ResolveFunction<T*>(proc.proc_name).value_or(nullptr);
-    if (proc.proc) {
-      break;
-    }
-  }
-}
-
 ProcTable::ProcTable() {
-  auto lib_android = fml::NativeLibrary::Create("libandroid.so");
-  auto lib_egl = fml::NativeLibrary::Create("libEGL.so");
-
-  if (!lib_android || !lib_egl) {
-    VALIDATION_LOG << "Could not open Android libraries.";
-    return;
-  }
-
-  libraries_.push_back(std::move(lib_android));
-  libraries_.push_back(std::move(lib_egl));
-
-#define RESOLVE_PROC(proc, api) ResolveAndroidProc(proc, libraries_);
-  FOR_EACH_ANDROID_PROC(RESOLVE_PROC);
-#undef RESOLVE_PROC
+#if defined(__ANDROID__)
+  // Bind libandroid.so symbols directly via strong (<= minSdkVersion) and weak
+  // (> minSdkVersion, via __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__) ELF
+  // imports. Bionic resolves them once during dlopen("libflutter.so"),
+  // eliminating runtime dlopen/dlsym calls and bionic g_dl_mutex stalls.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+#define BIND_PROC(name, api) name.proc = &::name;
+  FOR_EACH_ANDROID_LIB_PROC(BIND_PROC);
+#undef BIND_PROC
+#pragma clang diagnostic pop
 
   if (AChoreographer_postFrameCallback64) {
     AChoreographer_postFrameCallback.Reset();
@@ -58,9 +43,8 @@ ProcTable::ProcTable() {
 #endif  // FML_ARCH_CPU_32_BITS
 
   is_valid_ = true;
+#endif  // defined(__ANDROID__)
 }
-
-ProcTable::~ProcTable() = default;
 
 bool ProcTable::IsValid() const {
   return is_valid_;

@@ -50,9 +50,14 @@ class AndroidSurfaceVKImpeller : public AndroidSurface {
       fml::RefPtr<AndroidNativeWindow> window,
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override;
 
+  // |AndroidSurface|
+  void PrewarmImpellerSurface() override;
+
  private:
   std::shared_ptr<impeller::SurfaceContextVK> surface_context_vk_;
   fml::RefPtr<AndroidNativeWindow> native_window_;
+  std::shared_ptr<impeller::AiksContext> aiks_context_;
+  impeller::PixelFormat aiks_color_format_ = impeller::PixelFormat::kUnknown;
   bool is_valid_ = false;
 
   FML_DISALLOW_COPY_AND_ASSIGN(AndroidSurfaceVKImpeller);

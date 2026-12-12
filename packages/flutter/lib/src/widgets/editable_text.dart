@@ -2646,6 +2646,7 @@ class EditableTextState extends State<EditableText>
 
   /// The list of native text processing actions provided by the engine.
   final List<ProcessTextAction> _processTextActions = <ProcessTextAction>[];
+  bool _processTextActionsInitialized = false;
 
   /// Whether to create an input connection with the platform for text editing
   /// or not.
@@ -3370,7 +3371,17 @@ class EditableTextState extends State<EditableText>
       autofillHints: widget.autofillHints,
     );
     _appLifecycleListener = AppLifecycleListener(onResume: _onResume);
-    _initProcessTextActions();
+    if (WidgetsBinding.instance.firstFrameRasterized ||
+        widget.focusNode.hasFocus ||
+        widget.autofocus) {
+      _ensureProcessTextActionsInitialized();
+    } else {
+      WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) {
+        if (mounted) {
+          _ensureProcessTextActionsInitialized();
+        }
+      });
+    }
   }
 
   void _onResume() {
@@ -3386,11 +3397,27 @@ class EditableTextState extends State<EditableText>
     FocusManager.instance.removeListener(_resetJustResumed);
   }
 
+  void _ensureProcessTextActionsInitialized() {
+    if (_processTextActionsInitialized || !mounted) {
+      return;
+    }
+    _processTextActionsInitialized = true;
+    _initProcessTextActions();
+  }
+
   /// Query the engine to initialize the list of text processing actions to show
   /// in the text selection toolbar.
   Future<void> _initProcessTextActions() async {
-    _processTextActions.clear();
-    _processTextActions.addAll(await _processTextService.queryTextActions());
+    final List<ProcessTextAction> actions = await _processTextService.queryTextActions();
+    if (!mounted) {
+      return;
+    }
+    _processTextActions
+      ..clear()
+      ..addAll(actions);
+    if (actions.isNotEmpty && (_selectionOverlay?.toolbarIsVisible ?? false)) {
+      setState(() {});
+    }
   }
 
   // Whether `TickerMode.of(context)` is true and animations (like blinking the
@@ -5004,6 +5031,7 @@ class EditableTextState extends State<EditableText>
     _startOrStopCursorTimerIfNeeded();
     _updateOrDisposeSelectionOverlayIfNeeded();
     if (_hasFocus) {
+      _ensureProcessTextActionsInitialized();
       // Listen for changing viewInsets, which indicates keyboard showing up.
       WidgetsBinding.instance.addObserver(this);
       _lastBottomViewInset = View.of(context).viewInsets.bottom;
@@ -5270,6 +5298,7 @@ class EditableTextState extends State<EditableText>
     if (_selectionOverlay!.toolbarIsVisible) {
       return false;
     }
+    _ensureProcessTextActionsInitialized();
     _liveTextInputStatus?.update();
     clipboardStatus.update();
     _selectionOverlay!.showToolbar();

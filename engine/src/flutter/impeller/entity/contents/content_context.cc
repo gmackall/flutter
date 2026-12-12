@@ -323,6 +323,7 @@ void ContentContextOptions::ApplyToPipelineDescriptor(
   }
 
   desc.SetSampleCount(sample_count);
+  desc.SetUsesInputAttachments(uses_input_attachments);
 
   ColorAttachmentDescriptor color0 = *desc.GetColorAttachmentDescriptor(0u);
   // Variants are created from the descriptor of the default variant, so reset
@@ -587,7 +588,8 @@ ContentContext::CreateDefaultPipelines(const Context& context) {
       .blend_mode = BlendMode::kSrc,
       .depth_compare = CompareFunction::kGreaterEqual,
       .primitive_type = PrimitiveType::kTriangleStrip,
-      .color_attachment_pixel_format = default_color_format};
+      .color_attachment_pixel_format = default_color_format,
+      .uses_input_attachments = true};
   const auto supports_decal = static_cast<Scalar>(
       context.GetCapabilities()->SupportsDecalSamplerAddressMode());
 
@@ -940,7 +942,8 @@ absl::StatusOr<RenderTarget> ContentContext::MakeSubpass(
     const SubpassCallback& subpass_callback,
     bool msaa_enabled,
     bool depth_stencil_enabled,
-    int32_t mip_count) const {
+    int32_t mip_count,
+    bool enable_input_attachments) const {
   const std::shared_ptr<Context>& context = GetContext();
   RenderTarget subpass_target;
 
@@ -967,6 +970,7 @@ absl::StatusOr<RenderTarget> ContentContext::MakeSubpass(
         /*mip_count=*/mip_count, label,
         RenderTarget::kDefaultColorAttachmentConfig, depth_stencil_config);
   }
+  subpass_target.SetEnableInputAttachments(enable_input_attachments);
   return MakeSubpass(label, subpass_target, command_buffer, subpass_callback);
 }
 

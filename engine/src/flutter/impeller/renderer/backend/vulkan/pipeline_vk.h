@@ -12,6 +12,7 @@
 #include "impeller/base/thread.h"
 #include "impeller/renderer/backend/vulkan/device_holder_vk.h"
 #include "impeller/renderer/backend/vulkan/sampler_vk.h"
+#include "impeller/renderer/backend/vulkan/shared_object_vk.h"
 #include "impeller/renderer/backend/vulkan/vk.h"
 #include "impeller/renderer/backend/vulkan/yuv_conversion_vk.h"
 #include "impeller/renderer/pipeline.h"
@@ -58,7 +59,7 @@ class PipelineVK final
 
   std::weak_ptr<DeviceHolderVK> device_holder_;
   vk::UniquePipeline pipeline_;
-  vk::UniqueRenderPass render_pass_;
+  SharedHandleVK<vk::RenderPass> render_pass_;
   vk::UniquePipelineLayout layout_;
   vk::UniqueDescriptorSetLayout descriptor_set_layout_;
   std::shared_ptr<SamplerVK> immutable_sampler_;
@@ -72,7 +73,7 @@ class PipelineVK final
              std::weak_ptr<PipelineLibrary> library,
              const PipelineDescriptor& desc,
              vk::UniquePipeline pipeline,
-             vk::UniqueRenderPass render_pass,
+             SharedHandleVK<vk::RenderPass> render_pass,
              vk::UniquePipelineLayout layout,
              vk::UniqueDescriptorSetLayout descriptor_set_layout,
              PipelineKey pipeline_key,

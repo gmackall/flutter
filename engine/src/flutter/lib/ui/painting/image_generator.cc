@@ -4,13 +4,20 @@
 
 #include "flutter/lib/ui/painting/image_generator.h"
 
+#include <mutex>
 #include <utility>
 
 #include "flutter/fml/logging.h"
+#include "third_party/skia/include/codec/SkEncodedImageFormat.h"
 #include "third_party/skia/include/codec/SkEncodedOrigin.h"
 #include "third_party/skia/include/codec/SkPixmapUtils.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkImage.h"
+
+#if defined(SK_CODEC_DECODES_JPEG) && \
+    (defined(__aarch64__) || defined(__arm__)) && !defined(_WIN32)
+extern "C" int jsimd_can_ycc_rgb(void);
+#endif
 
 namespace flutter {
 
@@ -189,6 +196,18 @@ bool BuiltinSkiaCodecImageGenerator::GetPixels(
     }
     temp_pixmap = temp_bitmap.pixmap();
   }
+
+#if defined(SK_CODEC_DECODES_JPEG) && \
+    (defined(__aarch64__) || defined(__arm__)) && !defined(_WIN32)
+  if (codec_->getEncodedFormat() == SkEncodedImageFormat::kJPEG) {
+    // libjpeg-turbo 1.5's ARM/ARM64 init_simd() has a known data race on
+    // static simd_support (resets to 0 before setting JSIMD_ARM_NEON).
+    // Serialize the one-time initialization before concurrent io.worker
+    // threads invoke jpeg_start_decompress().
+    static std::once_flag s_jpeg_simd_init_once;
+    std::call_once(s_jpeg_simd_init_once, [] { (void)jsimd_can_ycc_rgb(); });
+  }
+#endif
 
   SkCodec::Result result = codec_->getPixels(temp_pixmap, &options);
   if (result != SkCodec::kSuccess) {

@@ -10,6 +10,7 @@
 #include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/memory/ref_ptr.h"
+#include "flutter/fml/trace_event.h"
 #include "flutter/impeller/renderer/backend/vulkan/context_vk.h"
 #include "flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h"
 #include "flutter/shell/gpu/gpu_surface_vulkan_impeller.h"
@@ -34,7 +35,28 @@ bool AndroidSurfaceVKImpeller::IsValid() const {
   return is_valid_;
 }
 
+void AndroidSurfaceVKImpeller::PrewarmImpellerSurface() {
+  if (!is_valid_ || !surface_context_vk_ || !surface_context_vk_->IsValid() ||
+      aiks_context_) {
+    return;
+  }
+  TRACE_EVENT0("flutter", "AndroidSurfaceVKImpeller::PrewarmImpellerSurface");
+  const impeller::PixelFormat color_format =
+      surface_context_vk_->GetCapabilities()->GetDefaultColorFormat();
+  auto aiks_context =
+      GPUSurfaceVulkanImpeller::CreateAiksContext(surface_context_vk_);
+  if (aiks_context && aiks_context->IsValid()) {
+    aiks_context_ = std::move(aiks_context);
+    aiks_color_format_ = color_format;
+  }
+}
+
 void AndroidSurfaceVKImpeller::TeardownOnScreenContext() {
+  if (aiks_context_) {
+    aiks_context_->ClearRenderTargetCache();
+    aiks_context_->ClearCachedTextures();
+    aiks_context_->GetContentContext().ResetTransientsBuffers();
+  }
   surface_context_vk_->TeardownSwapchain();
 }
 
@@ -48,8 +70,24 @@ std::unique_ptr<Surface> AndroidSurfaceVKImpeller::CreateGPUSurface(
     return nullptr;
   }
 
+  const impeller::PixelFormat current_color_format =
+      surface_context_vk_->GetCapabilities()->GetDefaultColorFormat();
+  if (aiks_context_ && aiks_color_format_ != current_color_format) {
+    aiks_context_.reset();
+  }
+  if (!aiks_context_) {
+    auto aiks_context =
+        GPUSurfaceVulkanImpeller::CreateAiksContext(surface_context_vk_);
+    if (aiks_context && aiks_context->IsValid()) {
+      aiks_context_ = std::move(aiks_context);
+      aiks_color_format_ = current_color_format;
+    }
+  }
+
   std::unique_ptr<GPUSurfaceVulkanImpeller> gpu_surface =
-      std::make_unique<GPUSurfaceVulkanImpeller>(nullptr, surface_context_vk_);
+      std::make_unique<GPUSurfaceVulkanImpeller>(
+          nullptr, surface_context_vk_, /*render_to_surface=*/true,
+          aiks_context_);
 
   if (!gpu_surface->IsValid()) {
     return nullptr;

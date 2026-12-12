@@ -5,6 +5,7 @@
 #define FML_USED_ON_EMBEDDER
 
 #include <android/log.h>
+#include <android/trace.h>
 #include <sys/system_properties.h>
 #include <cstring>
 #include <optional>
@@ -105,10 +106,10 @@ void FlutterMain::Init(JNIEnv* env,
   auto settings = SettingsFromCommandLine(command_line, true);
 
   // Turn systracing on if ATrace_isEnabled is true and the user did not already
-  // request systracing
+  // request systracing. Call ::ATrace_isEnabled() directly via libandroid.so
+  // (API 23+, minSdk >= 24) rather than waking impeller::android::GetProcTable().
   if (!settings.trace_systrace) {
-    settings.trace_systrace =
-        impeller::android::GetProcTable().TraceIsEnabled();
+    settings.trace_systrace = ::ATrace_isEnabled();
     if (settings.trace_systrace) {
       __android_log_print(
           ANDROID_LOG_INFO, "Flutter",

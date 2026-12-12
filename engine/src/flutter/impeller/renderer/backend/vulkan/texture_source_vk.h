@@ -160,17 +160,20 @@ class TextureSourceVK {
   void SetCachedFrameData(const FramebufferAndRenderPass& data,
                           SampleCount sample_count,
                           uint32_t mip_level = 0u,
-                          uint32_t slice = 0u);
+                          uint32_t slice = 0u,
+                          bool enable_input_attachments = true);
 
   /// Retrieve the cached framebuffer and render pass for the given
-  /// `(sample_count, mip_level, slice)` subresource.
+  /// `(sample_count, mip_level, slice, enable_input_attachments)` subresource.
   ///
   /// An empty `FramebufferAndRenderPass` is returned when no cached entry
   /// exists for that key. Entries are populated lazily on first use and
   /// live for the lifetime of the texture.
-  FramebufferAndRenderPass GetCachedFrameData(SampleCount sample_count,
-                                              uint32_t mip_level = 0u,
-                                              uint32_t slice = 0u) const;
+  FramebufferAndRenderPass GetCachedFrameData(
+      SampleCount sample_count,
+      uint32_t mip_level = 0u,
+      uint32_t slice = 0u,
+      bool enable_input_attachments = true) const;
 
  protected:
   const TextureDescriptor desc_;
@@ -189,6 +192,7 @@ class TextureSourceVK {
     SampleCount sample_count = SampleCount::kCount1;
     uint32_t mip_level = 0;
     uint32_t slice = 0;
+    bool enable_input_attachments = true;
     FramebufferAndRenderPass data;
   };
   // Linear-scanned because N is typically 1 and bounded by

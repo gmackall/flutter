@@ -7,6 +7,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -332,6 +333,67 @@ class ColorScheme with Diagnosticable {
     )
     Color? surfaceVariant,
   }) {
+    assert(
+      contrastLevel >= -1.0 && contrastLevel <= 1.0,
+      'contrastLevel must be between -1.0 and 1.0 inclusive.',
+    );
+
+    if (dynamicSchemeVariant == DynamicSchemeVariant.tonalSpot && contrastLevel == 0.0) {
+      return _fromTonalSpotDefaultContrast(
+        seedArgb: seedColor.value,
+        brightness: brightness,
+        primary: primary,
+        onPrimary: onPrimary,
+        primaryContainer: primaryContainer,
+        onPrimaryContainer: onPrimaryContainer,
+        primaryFixed: primaryFixed,
+        primaryFixedDim: primaryFixedDim,
+        onPrimaryFixed: onPrimaryFixed,
+        onPrimaryFixedVariant: onPrimaryFixedVariant,
+        secondary: secondary,
+        onSecondary: onSecondary,
+        secondaryContainer: secondaryContainer,
+        onSecondaryContainer: onSecondaryContainer,
+        secondaryFixed: secondaryFixed,
+        secondaryFixedDim: secondaryFixedDim,
+        onSecondaryFixed: onSecondaryFixed,
+        onSecondaryFixedVariant: onSecondaryFixedVariant,
+        tertiary: tertiary,
+        onTertiary: onTertiary,
+        tertiaryContainer: tertiaryContainer,
+        onTertiaryContainer: onTertiaryContainer,
+        tertiaryFixed: tertiaryFixed,
+        tertiaryFixedDim: tertiaryFixedDim,
+        onTertiaryFixed: onTertiaryFixed,
+        onTertiaryFixedVariant: onTertiaryFixedVariant,
+        error: error,
+        onError: onError,
+        errorContainer: errorContainer,
+        onErrorContainer: onErrorContainer,
+        outline: outline,
+        outlineVariant: outlineVariant,
+        surface: surface,
+        surfaceDim: surfaceDim,
+        surfaceBright: surfaceBright,
+        surfaceContainerLowest: surfaceContainerLowest,
+        surfaceContainerLow: surfaceContainerLow,
+        surfaceContainer: surfaceContainer,
+        surfaceContainerHigh: surfaceContainerHigh,
+        surfaceContainerHighest: surfaceContainerHighest,
+        onSurface: onSurface,
+        onSurfaceVariant: onSurfaceVariant,
+        inverseSurface: inverseSurface,
+        onInverseSurface: onInverseSurface,
+        inversePrimary: inversePrimary,
+        shadow: shadow,
+        scrim: scrim,
+        surfaceTint: surfaceTint,
+        background: background,
+        onBackground: onBackground,
+        surfaceVariant: surfaceVariant,
+      );
+    }
+
     final DynamicScheme scheme = _buildDynamicScheme(
       brightness,
       seedColor,
@@ -339,85 +401,58 @@ class ColorScheme with Diagnosticable {
       contrastLevel,
     );
 
-    return ColorScheme(
-      primary: primary ?? Color(MaterialDynamicColors.primary.getArgb(scheme)),
-      onPrimary: onPrimary ?? Color(MaterialDynamicColors.onPrimary.getArgb(scheme)),
-      primaryContainer:
-          primaryContainer ?? Color(MaterialDynamicColors.primaryContainer.getArgb(scheme)),
-      onPrimaryContainer:
-          onPrimaryContainer ?? Color(MaterialDynamicColors.onPrimaryContainer.getArgb(scheme)),
-      primaryFixed: primaryFixed ?? Color(MaterialDynamicColors.primaryFixed.getArgb(scheme)),
-      primaryFixedDim:
-          primaryFixedDim ?? Color(MaterialDynamicColors.primaryFixedDim.getArgb(scheme)),
-      onPrimaryFixed: onPrimaryFixed ?? Color(MaterialDynamicColors.onPrimaryFixed.getArgb(scheme)),
-      onPrimaryFixedVariant:
-          onPrimaryFixedVariant ??
-          Color(MaterialDynamicColors.onPrimaryFixedVariant.getArgb(scheme)),
-      secondary: secondary ?? Color(MaterialDynamicColors.secondary.getArgb(scheme)),
-      onSecondary: onSecondary ?? Color(MaterialDynamicColors.onSecondary.getArgb(scheme)),
-      secondaryContainer:
-          secondaryContainer ?? Color(MaterialDynamicColors.secondaryContainer.getArgb(scheme)),
-      onSecondaryContainer:
-          onSecondaryContainer ?? Color(MaterialDynamicColors.onSecondaryContainer.getArgb(scheme)),
-      secondaryFixed: secondaryFixed ?? Color(MaterialDynamicColors.secondaryFixed.getArgb(scheme)),
-      secondaryFixedDim:
-          secondaryFixedDim ?? Color(MaterialDynamicColors.secondaryFixedDim.getArgb(scheme)),
-      onSecondaryFixed:
-          onSecondaryFixed ?? Color(MaterialDynamicColors.onSecondaryFixed.getArgb(scheme)),
-      onSecondaryFixedVariant:
-          onSecondaryFixedVariant ??
-          Color(MaterialDynamicColors.onSecondaryFixedVariant.getArgb(scheme)),
-      tertiary: tertiary ?? Color(MaterialDynamicColors.tertiary.getArgb(scheme)),
-      onTertiary: onTertiary ?? Color(MaterialDynamicColors.onTertiary.getArgb(scheme)),
-      tertiaryContainer:
-          tertiaryContainer ?? Color(MaterialDynamicColors.tertiaryContainer.getArgb(scheme)),
-      onTertiaryContainer:
-          onTertiaryContainer ?? Color(MaterialDynamicColors.onTertiaryContainer.getArgb(scheme)),
-      tertiaryFixed: tertiaryFixed ?? Color(MaterialDynamicColors.tertiaryFixed.getArgb(scheme)),
-      tertiaryFixedDim:
-          tertiaryFixedDim ?? Color(MaterialDynamicColors.tertiaryFixedDim.getArgb(scheme)),
-      onTertiaryFixed:
-          onTertiaryFixed ?? Color(MaterialDynamicColors.onTertiaryFixed.getArgb(scheme)),
-      onTertiaryFixedVariant:
-          onTertiaryFixedVariant ??
-          Color(MaterialDynamicColors.onTertiaryFixedVariant.getArgb(scheme)),
-      error: error ?? Color(MaterialDynamicColors.error.getArgb(scheme)),
-      onError: onError ?? Color(MaterialDynamicColors.onError.getArgb(scheme)),
-      errorContainer: errorContainer ?? Color(MaterialDynamicColors.errorContainer.getArgb(scheme)),
-      onErrorContainer:
-          onErrorContainer ?? Color(MaterialDynamicColors.onErrorContainer.getArgb(scheme)),
-      outline: outline ?? Color(MaterialDynamicColors.outline.getArgb(scheme)),
-      outlineVariant: outlineVariant ?? Color(MaterialDynamicColors.outlineVariant.getArgb(scheme)),
-      surface: surface ?? Color(MaterialDynamicColors.surface.getArgb(scheme)),
-      surfaceDim: surfaceDim ?? Color(MaterialDynamicColors.surfaceDim.getArgb(scheme)),
-      surfaceBright: surfaceBright ?? Color(MaterialDynamicColors.surfaceBright.getArgb(scheme)),
-      surfaceContainerLowest:
-          surfaceContainerLowest ??
-          Color(MaterialDynamicColors.surfaceContainerLowest.getArgb(scheme)),
-      surfaceContainerLow:
-          surfaceContainerLow ?? Color(MaterialDynamicColors.surfaceContainerLow.getArgb(scheme)),
-      surfaceContainer:
-          surfaceContainer ?? Color(MaterialDynamicColors.surfaceContainer.getArgb(scheme)),
-      surfaceContainerHigh:
-          surfaceContainerHigh ?? Color(MaterialDynamicColors.surfaceContainerHigh.getArgb(scheme)),
-      surfaceContainerHighest:
-          surfaceContainerHighest ??
-          Color(MaterialDynamicColors.surfaceContainerHighest.getArgb(scheme)),
-      onSurface: onSurface ?? Color(MaterialDynamicColors.onSurface.getArgb(scheme)),
-      onSurfaceVariant:
-          onSurfaceVariant ?? Color(MaterialDynamicColors.onSurfaceVariant.getArgb(scheme)),
-      inverseSurface: inverseSurface ?? Color(MaterialDynamicColors.inverseSurface.getArgb(scheme)),
-      onInverseSurface:
-          onInverseSurface ?? Color(MaterialDynamicColors.inverseOnSurface.getArgb(scheme)),
-      inversePrimary: inversePrimary ?? Color(MaterialDynamicColors.inversePrimary.getArgb(scheme)),
-      shadow: shadow ?? Color(MaterialDynamicColors.shadow.getArgb(scheme)),
-      scrim: scrim ?? Color(MaterialDynamicColors.scrim.getArgb(scheme)),
-      surfaceTint: surfaceTint ?? Color(MaterialDynamicColors.primary.getArgb(scheme)),
+    return _fromDynamicScheme(
+      scheme: scheme,
       brightness: brightness,
-      // DEPRECATED (newest deprecations at the bottom)
-      background: background ?? Color(MaterialDynamicColors.background.getArgb(scheme)),
-      onBackground: onBackground ?? Color(MaterialDynamicColors.onBackground.getArgb(scheme)),
-      surfaceVariant: surfaceVariant ?? Color(MaterialDynamicColors.surfaceVariant.getArgb(scheme)),
+      primary: primary,
+      onPrimary: onPrimary,
+      primaryContainer: primaryContainer,
+      onPrimaryContainer: onPrimaryContainer,
+      primaryFixed: primaryFixed,
+      primaryFixedDim: primaryFixedDim,
+      onPrimaryFixed: onPrimaryFixed,
+      onPrimaryFixedVariant: onPrimaryFixedVariant,
+      secondary: secondary,
+      onSecondary: onSecondary,
+      secondaryContainer: secondaryContainer,
+      onSecondaryContainer: onSecondaryContainer,
+      secondaryFixed: secondaryFixed,
+      secondaryFixedDim: secondaryFixedDim,
+      onSecondaryFixed: onSecondaryFixed,
+      onSecondaryFixedVariant: onSecondaryFixedVariant,
+      tertiary: tertiary,
+      onTertiary: onTertiary,
+      tertiaryContainer: tertiaryContainer,
+      onTertiaryContainer: onTertiaryContainer,
+      tertiaryFixed: tertiaryFixed,
+      tertiaryFixedDim: tertiaryFixedDim,
+      onTertiaryFixed: onTertiaryFixed,
+      onTertiaryFixedVariant: onTertiaryFixedVariant,
+      error: error,
+      onError: onError,
+      errorContainer: errorContainer,
+      onErrorContainer: onErrorContainer,
+      outline: outline,
+      outlineVariant: outlineVariant,
+      surface: surface,
+      surfaceDim: surfaceDim,
+      surfaceBright: surfaceBright,
+      surfaceContainerLowest: surfaceContainerLowest,
+      surfaceContainerLow: surfaceContainerLow,
+      surfaceContainer: surfaceContainer,
+      surfaceContainerHigh: surfaceContainerHigh,
+      surfaceContainerHighest: surfaceContainerHighest,
+      onSurface: onSurface,
+      onSurfaceVariant: onSurfaceVariant,
+      inverseSurface: inverseSurface,
+      onInverseSurface: onInverseSurface,
+      inversePrimary: inversePrimary,
+      shadow: shadow,
+      scrim: scrim,
+      surfaceTint: surfaceTint,
+      background: background,
+      onBackground: onBackground,
+      surfaceVariant: surfaceVariant,
     );
   }
 
@@ -1791,6 +1826,62 @@ class ColorScheme with Diagnosticable {
     final List<int> scoredResults = Score.score(colorToCount, desired: 1);
     final baseColor = Color(scoredResults.first);
 
+    if (dynamicSchemeVariant == DynamicSchemeVariant.tonalSpot && contrastLevel == 0.0) {
+      return _fromTonalSpotDefaultContrast(
+        seedArgb: baseColor.value,
+        brightness: brightness,
+        primary: primary,
+        onPrimary: onPrimary,
+        primaryContainer: primaryContainer,
+        onPrimaryContainer: onPrimaryContainer,
+        primaryFixed: primaryFixed,
+        primaryFixedDim: primaryFixedDim,
+        onPrimaryFixed: onPrimaryFixed,
+        onPrimaryFixedVariant: onPrimaryFixedVariant,
+        secondary: secondary,
+        onSecondary: onSecondary,
+        secondaryContainer: secondaryContainer,
+        onSecondaryContainer: onSecondaryContainer,
+        secondaryFixed: secondaryFixed,
+        secondaryFixedDim: secondaryFixedDim,
+        onSecondaryFixed: onSecondaryFixed,
+        onSecondaryFixedVariant: onSecondaryFixedVariant,
+        tertiary: tertiary,
+        onTertiary: onTertiary,
+        tertiaryContainer: tertiaryContainer,
+        onTertiaryContainer: onTertiaryContainer,
+        tertiaryFixed: tertiaryFixed,
+        tertiaryFixedDim: tertiaryFixedDim,
+        onTertiaryFixed: onTertiaryFixed,
+        onTertiaryFixedVariant: onTertiaryFixedVariant,
+        error: error,
+        onError: onError,
+        errorContainer: errorContainer,
+        onErrorContainer: onErrorContainer,
+        outline: outline,
+        outlineVariant: outlineVariant,
+        surface: surface,
+        surfaceDim: surfaceDim,
+        surfaceBright: surfaceBright,
+        surfaceContainerLowest: surfaceContainerLowest,
+        surfaceContainerLow: surfaceContainerLow,
+        surfaceContainer: surfaceContainer,
+        surfaceContainerHigh: surfaceContainerHigh,
+        surfaceContainerHighest: surfaceContainerHighest,
+        onSurface: onSurface,
+        onSurfaceVariant: onSurfaceVariant,
+        inverseSurface: inverseSurface,
+        onInverseSurface: onInverseSurface,
+        inversePrimary: inversePrimary,
+        shadow: shadow,
+        scrim: scrim,
+        surfaceTint: surfaceTint,
+        background: background,
+        onBackground: onBackground,
+        surfaceVariant: surfaceVariant,
+      );
+    }
+
     final DynamicScheme scheme = _buildDynamicScheme(
       brightness,
       baseColor,
@@ -1798,8 +1889,252 @@ class ColorScheme with Diagnosticable {
       contrastLevel,
     );
 
+    return _fromDynamicScheme(
+      scheme: scheme,
+      brightness: brightness,
+      primary: primary,
+      onPrimary: onPrimary,
+      primaryContainer: primaryContainer,
+      onPrimaryContainer: onPrimaryContainer,
+      primaryFixed: primaryFixed,
+      primaryFixedDim: primaryFixedDim,
+      onPrimaryFixed: onPrimaryFixed,
+      onPrimaryFixedVariant: onPrimaryFixedVariant,
+      secondary: secondary,
+      onSecondary: onSecondary,
+      secondaryContainer: secondaryContainer,
+      onSecondaryContainer: onSecondaryContainer,
+      secondaryFixed: secondaryFixed,
+      secondaryFixedDim: secondaryFixedDim,
+      onSecondaryFixed: onSecondaryFixed,
+      onSecondaryFixedVariant: onSecondaryFixedVariant,
+      tertiary: tertiary,
+      onTertiary: onTertiary,
+      tertiaryContainer: tertiaryContainer,
+      onTertiaryContainer: onTertiaryContainer,
+      tertiaryFixed: tertiaryFixed,
+      tertiaryFixedDim: tertiaryFixedDim,
+      onTertiaryFixed: onTertiaryFixed,
+      onTertiaryFixedVariant: onTertiaryFixedVariant,
+      error: error,
+      onError: onError,
+      errorContainer: errorContainer,
+      onErrorContainer: onErrorContainer,
+      outline: outline,
+      outlineVariant: outlineVariant,
+      surface: surface,
+      surfaceDim: surfaceDim,
+      surfaceBright: surfaceBright,
+      surfaceContainerLowest: surfaceContainerLowest,
+      surfaceContainerLow: surfaceContainerLow,
+      surfaceContainer: surfaceContainer,
+      surfaceContainerHigh: surfaceContainerHigh,
+      surfaceContainerHighest: surfaceContainerHighest,
+      onSurface: onSurface,
+      onSurfaceVariant: onSurfaceVariant,
+      inverseSurface: inverseSurface,
+      onInverseSurface: onInverseSurface,
+      inversePrimary: inversePrimary,
+      shadow: shadow,
+      scrim: scrim,
+      surfaceTint: surfaceTint,
+      background: background,
+      onBackground: onBackground,
+      surfaceVariant: surfaceVariant,
+    );
+  }
+
+  static ColorScheme _fromTonalSpotDefaultContrast({
+    required int seedArgb,
+    required Brightness brightness,
+    Color? primary,
+    Color? onPrimary,
+    Color? primaryContainer,
+    Color? onPrimaryContainer,
+    Color? primaryFixed,
+    Color? primaryFixedDim,
+    Color? onPrimaryFixed,
+    Color? onPrimaryFixedVariant,
+    Color? secondary,
+    Color? onSecondary,
+    Color? secondaryContainer,
+    Color? onSecondaryContainer,
+    Color? secondaryFixed,
+    Color? secondaryFixedDim,
+    Color? onSecondaryFixed,
+    Color? onSecondaryFixedVariant,
+    Color? tertiary,
+    Color? onTertiary,
+    Color? tertiaryContainer,
+    Color? onTertiaryContainer,
+    Color? tertiaryFixed,
+    Color? tertiaryFixedDim,
+    Color? onTertiaryFixed,
+    Color? onTertiaryFixedVariant,
+    Color? error,
+    Color? onError,
+    Color? errorContainer,
+    Color? onErrorContainer,
+    Color? outline,
+    Color? outlineVariant,
+    Color? surface,
+    Color? surfaceDim,
+    Color? surfaceBright,
+    Color? surfaceContainerLowest,
+    Color? surfaceContainerLow,
+    Color? surfaceContainer,
+    Color? surfaceContainerHigh,
+    Color? surfaceContainerHighest,
+    Color? onSurface,
+    Color? onSurfaceVariant,
+    Color? inverseSurface,
+    Color? onInverseSurface,
+    Color? inversePrimary,
+    Color? shadow,
+    Color? scrim,
+    Color? surfaceTint,
+    Color? background,
+    Color? onBackground,
+    Color? surfaceVariant,
+  }) {
+    final _SeedPaletteBundle bundle = _SeedPaletteBundle.obtain(
+      seedArgb,
+      DynamicSchemeVariant.tonalSpot,
+    );
+    final _CachingTonalPalette pr = bundle.primaryPalette;
+    final _CachingTonalPalette se = bundle.secondaryPalette;
+    final _CachingTonalPalette te = bundle.tertiaryPalette;
+    final _CachingTonalPalette ne = bundle.neutralPalette;
+    final _CachingTonalPalette nv = bundle.neutralVariantPalette;
+    final bool isDark = brightness == Brightness.dark;
+    final Color? computedPrimary = (primary == null || surfaceTint == null)
+        ? Color(pr.get(isDark ? 80 : 40))
+        : null;
+    final Color? computedSurface = (surface == null || background == null)
+        ? Color(ne.get(isDark ? 6 : 98))
+        : null;
+    final Color? computedOnSurface = (onSurface == null || onBackground == null)
+        ? Color(ne.get(isDark ? 90 : 10))
+        : null;
+    // Standard error palette (hue 25.0, chroma 84.0) tones are seed-independent
+    // compile-time constants; avoiding HctSolver on out-of-gamut error tones
+    // saves >50% of remaining tonalSpot solve time.
     return ColorScheme(
-      primary: primary ?? Color(MaterialDynamicColors.primary.getArgb(scheme)),
+      primary: primary ?? computedPrimary!,
+      onPrimary: onPrimary ?? (isDark ? Color(pr.get(20)) : const Color(0xFFFFFFFF)),
+      primaryContainer: primaryContainer ?? Color(pr.get(isDark ? 30 : 90)),
+      onPrimaryContainer: onPrimaryContainer ?? Color(pr.get(isDark ? 90 : 30)),
+      primaryFixed: primaryFixed ?? Color(pr.get(90)),
+      primaryFixedDim: primaryFixedDim ?? Color(pr.get(80)),
+      onPrimaryFixed: onPrimaryFixed ?? Color(pr.get(10)),
+      onPrimaryFixedVariant: onPrimaryFixedVariant ?? Color(pr.get(30)),
+      secondary: secondary ?? Color(se.get(isDark ? 80 : 40)),
+      onSecondary: onSecondary ?? (isDark ? Color(se.get(20)) : const Color(0xFFFFFFFF)),
+      secondaryContainer: secondaryContainer ?? Color(se.get(isDark ? 30 : 90)),
+      onSecondaryContainer: onSecondaryContainer ?? Color(se.get(isDark ? 90 : 30)),
+      secondaryFixed: secondaryFixed ?? Color(se.get(90)),
+      secondaryFixedDim: secondaryFixedDim ?? Color(se.get(80)),
+      onSecondaryFixed: onSecondaryFixed ?? Color(se.get(10)),
+      onSecondaryFixedVariant: onSecondaryFixedVariant ?? Color(se.get(30)),
+      tertiary: tertiary ?? Color(te.get(isDark ? 80 : 40)),
+      onTertiary: onTertiary ?? (isDark ? Color(te.get(20)) : const Color(0xFFFFFFFF)),
+      tertiaryContainer: tertiaryContainer ?? Color(te.get(isDark ? 30 : 90)),
+      onTertiaryContainer: onTertiaryContainer ?? Color(te.get(isDark ? 90 : 30)),
+      tertiaryFixed: tertiaryFixed ?? Color(te.get(90)),
+      tertiaryFixedDim: tertiaryFixedDim ?? Color(te.get(80)),
+      onTertiaryFixed: onTertiaryFixed ?? Color(te.get(10)),
+      onTertiaryFixedVariant: onTertiaryFixedVariant ?? Color(te.get(30)),
+      error: error ?? (isDark ? const Color(0xFFFFB4AB) : const Color(0xFFBA1A1A)),
+      onError: onError ?? (isDark ? const Color(0xFF690005) : const Color(0xFFFFFFFF)),
+      errorContainer:
+          errorContainer ?? (isDark ? const Color(0xFF93000A) : const Color(0xFFFFDAD6)),
+      onErrorContainer:
+          onErrorContainer ?? (isDark ? const Color(0xFFFFDAD6) : const Color(0xFF93000A)),
+      outline: outline ?? Color(nv.get(isDark ? 60 : 50)),
+      outlineVariant: outlineVariant ?? Color(nv.get(isDark ? 30 : 80)),
+      surface: surface ?? computedSurface!,
+      surfaceDim: surfaceDim ?? Color(ne.get(isDark ? 6 : 87)),
+      surfaceBright: surfaceBright ?? Color(ne.get(isDark ? 24 : 98)),
+      surfaceContainerLowest:
+          surfaceContainerLowest ?? (isDark ? Color(ne.get(4)) : const Color(0xFFFFFFFF)),
+      surfaceContainerLow: surfaceContainerLow ?? Color(ne.get(isDark ? 10 : 96)),
+      surfaceContainer: surfaceContainer ?? Color(ne.get(isDark ? 12 : 94)),
+      surfaceContainerHigh: surfaceContainerHigh ?? Color(ne.get(isDark ? 17 : 92)),
+      surfaceContainerHighest: surfaceContainerHighest ?? Color(ne.get(isDark ? 22 : 90)),
+      onSurface: onSurface ?? computedOnSurface!,
+      onSurfaceVariant: onSurfaceVariant ?? Color(nv.get(isDark ? 80 : 30)),
+      inverseSurface: inverseSurface ?? Color(ne.get(isDark ? 90 : 20)),
+      onInverseSurface: onInverseSurface ?? Color(ne.get(isDark ? 20 : 95)),
+      inversePrimary: inversePrimary ?? Color(pr.get(isDark ? 40 : 80)),
+      shadow: shadow ?? const Color(0xFF000000),
+      scrim: scrim ?? const Color(0xFF000000),
+      surfaceTint: surfaceTint ?? computedPrimary!,
+      brightness: brightness,
+      // DEPRECATED (newest deprecations at the bottom)
+      background: background ?? computedSurface!,
+      onBackground: onBackground ?? computedOnSurface!,
+      surfaceVariant: surfaceVariant ?? Color(nv.get(isDark ? 30 : 90)),
+    );
+  }
+
+  static ColorScheme _fromDynamicScheme({
+    required DynamicScheme scheme,
+    required Brightness brightness,
+    Color? primary,
+    Color? onPrimary,
+    Color? primaryContainer,
+    Color? onPrimaryContainer,
+    Color? primaryFixed,
+    Color? primaryFixedDim,
+    Color? onPrimaryFixed,
+    Color? onPrimaryFixedVariant,
+    Color? secondary,
+    Color? onSecondary,
+    Color? secondaryContainer,
+    Color? onSecondaryContainer,
+    Color? secondaryFixed,
+    Color? secondaryFixedDim,
+    Color? onSecondaryFixed,
+    Color? onSecondaryFixedVariant,
+    Color? tertiary,
+    Color? onTertiary,
+    Color? tertiaryContainer,
+    Color? onTertiaryContainer,
+    Color? tertiaryFixed,
+    Color? tertiaryFixedDim,
+    Color? onTertiaryFixed,
+    Color? onTertiaryFixedVariant,
+    Color? error,
+    Color? onError,
+    Color? errorContainer,
+    Color? onErrorContainer,
+    Color? outline,
+    Color? outlineVariant,
+    Color? surface,
+    Color? surfaceDim,
+    Color? surfaceBright,
+    Color? surfaceContainerLowest,
+    Color? surfaceContainerLow,
+    Color? surfaceContainer,
+    Color? surfaceContainerHigh,
+    Color? surfaceContainerHighest,
+    Color? onSurface,
+    Color? onSurfaceVariant,
+    Color? inverseSurface,
+    Color? onInverseSurface,
+    Color? inversePrimary,
+    Color? shadow,
+    Color? scrim,
+    Color? surfaceTint,
+    Color? background,
+    Color? onBackground,
+    Color? surfaceVariant,
+  }) {
+    final Color? computedPrimary = (primary == null || surfaceTint == null)
+        ? Color(MaterialDynamicColors.primary.getArgb(scheme))
+        : null;
+    return ColorScheme(
+      primary: primary ?? computedPrimary!,
       onPrimary: onPrimary ?? Color(MaterialDynamicColors.onPrimary.getArgb(scheme)),
       primaryContainer:
           primaryContainer ?? Color(MaterialDynamicColors.primaryContainer.getArgb(scheme)),
@@ -1871,7 +2206,7 @@ class ColorScheme with Diagnosticable {
       inversePrimary: inversePrimary ?? Color(MaterialDynamicColors.inversePrimary.getArgb(scheme)),
       shadow: shadow ?? Color(MaterialDynamicColors.shadow.getArgb(scheme)),
       scrim: scrim ?? Color(MaterialDynamicColors.scrim.getArgb(scheme)),
-      surfaceTint: surfaceTint ?? Color(MaterialDynamicColors.primary.getArgb(scheme)),
+      surfaceTint: surfaceTint ?? computedPrimary!,
       brightness: brightness,
       // DEPRECATED (newest deprecations at the bottom)
       background: background ?? Color(MaterialDynamicColors.background.getArgb(scheme)),
@@ -1976,59 +2311,363 @@ class ColorScheme with Diagnosticable {
       contrastLevel >= -1.0 && contrastLevel <= 1.0,
       'contrastLevel must be between -1.0 and 1.0 inclusive.',
     );
-    final isDark = brightness == Brightness.dark;
-    final Hct sourceColor = Hct.fromInt(seedColor.value);
-    return switch (schemeVariant) {
-      DynamicSchemeVariant.tonalSpot => SchemeTonalSpot(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.fidelity => SchemeFidelity(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.content => SchemeContent(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.monochrome => SchemeMonochrome(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.neutral => SchemeNeutral(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.vibrant => SchemeVibrant(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.expressive => SchemeExpressive(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.rainbow => SchemeRainbow(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-      DynamicSchemeVariant.fruitSalad => SchemeFruitSalad(
-        sourceColorHct: sourceColor,
-        isDark: isDark,
-        contrastLevel: contrastLevel,
-      ),
-    };
+    final bool isDark = brightness == Brightness.dark;
+    final _SeedPaletteBundle bundle = _SeedPaletteBundle.obtain(seedColor.value, schemeVariant);
+    return DynamicScheme(
+      sourceColorHct: bundle.sourceColor,
+      variant: bundle.variant,
+      isDark: isDark,
+      contrastLevel: contrastLevel,
+      primaryPalette: bundle.primaryPalette,
+      secondaryPalette: bundle.secondaryPalette,
+      tertiaryPalette: bundle.tertiaryPalette,
+      neutralPalette: bundle.neutralPalette,
+      neutralVariantPalette: bundle.neutralVariantPalette,
+      errorPalette: bundle.errorPalette,
+    );
   }
 
   /// The [ThemeData.colorScheme] of the ambient [Theme].
   ///
   /// Equivalent to `Theme.of(context).colorScheme`.
   static ColorScheme of(BuildContext context) => Theme.of(context).colorScheme;
+}
+
+/// A [TonalPalette] implementation for [ColorScheme.fromSeed] that avoids
+/// eagerly running [KeyColor.create] (unused by [ColorScheme] tokens) and
+/// caches [getHct] lookups by tone.
+class _CachingTonalPalette implements TonalPalette {
+  _CachingTonalPalette(this.hue, this.chroma) : _keyColor = null;
+
+  _CachingTonalPalette.fromHct(Hct hct)
+    : hue = hct.hue,
+      chroma = hct.chroma,
+      _keyColor = hct;
+
+  static final Hct _blackHct = Hct.fromInt(0xFF000000);
+  static final Hct _whiteHct = Hct.fromInt(0xFFFFFFFF);
+
+  @override
+  final double hue;
+
+  @override
+  final double chroma;
+
+  final Map<int, int> _intCache = <int, int>{};
+  final Map<double, Hct> _hctCache = <double, Hct>{};
+  Hct? _keyColor;
+
+  @override
+  Hct get keyColor => _keyColor ??= KeyColor(hue, chroma).create();
+
+  @override
+  List<int> get asList => TonalPalette.commonTones.map(get).toList();
+
+  @override
+  int get(int tone) {
+    if (tone <= 0) {
+      return 0xFF000000;
+    }
+    if (tone >= 100) {
+      return 0xFFFFFFFF;
+    }
+    final int? cached = _intCache[tone];
+    if (cached != null) {
+      return cached;
+    }
+    final int argb = chroma < 0.0001
+        ? ColorUtils.argbFromLstar(tone.toDouble())
+        : Hct.from(hue, chroma, tone.toDouble()).toInt();
+    _intCache[tone] = argb;
+    return argb;
+  }
+
+  @override
+  Hct getHct(double tone) {
+    final Hct? cached = _hctCache[tone];
+    if (cached != null) {
+      return cached;
+    }
+    final Hct hct;
+    if (tone < 0.0001) {
+      hct = tone <= 0.0 ? _blackHct : Hct.fromInt(ColorUtils.argbFromLstar(tone));
+    } else if (tone > 99.9999) {
+      hct = tone >= 100.0 ? _whiteHct : Hct.fromInt(ColorUtils.argbFromLstar(tone));
+    } else if (chroma < 0.0001) {
+      hct = Hct.fromInt(ColorUtils.argbFromLstar(tone));
+    } else {
+      hct = Hct.from(hue, chroma, tone);
+    }
+    _hctCache[tone] = hct;
+    return hct;
+  }
+}
+
+/// Cached brightness-independent [TonalPalette] set for a `(seedArgb, variant)`
+/// pair so constructing paired light and dark [ColorScheme.fromSeed] instances
+/// (e.g. `MaterialApp.theme` + `MaterialApp.darkTheme`) reuses the same palettes
+/// and tone caches without re-running `HctSolver`.
+class _SeedPaletteBundle {
+  _SeedPaletteBundle({
+    required this.seedArgb,
+    required this.schemeVariant,
+    required this.sourceColor,
+    required this.variant,
+    required this.primaryPalette,
+    required this.secondaryPalette,
+    required this.tertiaryPalette,
+    required this.neutralPalette,
+    required this.neutralVariantPalette,
+    required this.errorPalette,
+  });
+
+  static const List<double> _vibrantHues = <double>[0, 41, 61, 101, 131, 181, 251, 301, 360];
+  static const List<double> _vibrantSecondaryRotations = <double>[
+    18,
+    15,
+    10,
+    12,
+    15,
+    18,
+    15,
+    12,
+    12,
+  ];
+  static const List<double> _vibrantTertiaryRotations = <double>[
+    35,
+    30,
+    20,
+    25,
+    30,
+    35,
+    30,
+    25,
+    25,
+  ];
+
+  static const List<double> _expressiveHues = <double>[0, 21, 51, 121, 151, 191, 271, 321, 360];
+  static const List<double> _expressiveSecondaryRotations = <double>[
+    45,
+    95,
+    45,
+    20,
+    45,
+    90,
+    45,
+    45,
+    45,
+  ];
+  static const List<double> _expressiveTertiaryRotations = <double>[
+    120,
+    120,
+    20,
+    45,
+    20,
+    15,
+    20,
+    120,
+    120,
+  ];
+
+  // Bounded 2-slot cache (covers paired light/dark schemes and secondary seeds).
+  static _SeedPaletteBundle? _recent0;
+  static _SeedPaletteBundle? _recent1;
+
+  final int seedArgb;
+  final DynamicSchemeVariant schemeVariant;
+  final Hct sourceColor;
+  final Variant variant;
+  final _CachingTonalPalette primaryPalette;
+  final _CachingTonalPalette secondaryPalette;
+  final _CachingTonalPalette tertiaryPalette;
+  final _CachingTonalPalette neutralPalette;
+  final _CachingTonalPalette neutralVariantPalette;
+  final _CachingTonalPalette errorPalette;
+
+  static _SeedPaletteBundle obtain(int seedArgb, DynamicSchemeVariant schemeVariant) {
+    final _SeedPaletteBundle? r0 = _recent0;
+    if (r0 != null && r0.seedArgb == seedArgb && r0.schemeVariant == schemeVariant) {
+      return r0;
+    }
+    final _SeedPaletteBundle? r1 = _recent1;
+    if (r1 != null && r1.seedArgb == seedArgb && r1.schemeVariant == schemeVariant) {
+      _recent1 = r0;
+      _recent0 = r1;
+      return r1;
+    }
+
+    final Hct sourceColor = Hct.fromInt(seedArgb);
+    final double hue = sourceColor.hue;
+    final double chroma = sourceColor.chroma;
+    final _CachingTonalPalette errorPalette = _CachingTonalPalette(25.0, 84.0);
+
+    final _SeedPaletteBundle created;
+    switch (schemeVariant) {
+      case DynamicSchemeVariant.tonalSpot:
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.tonalSpot,
+          primaryPalette: _CachingTonalPalette(hue, 36.0),
+          secondaryPalette: _CachingTonalPalette(hue, 16.0),
+          tertiaryPalette: _CachingTonalPalette(
+            MathUtils.sanitizeDegreesDouble(hue + 60.0),
+            24.0,
+          ),
+          neutralPalette: _CachingTonalPalette(hue, 6.0),
+          neutralVariantPalette: _CachingTonalPalette(hue, 8.0),
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.fidelity:
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.fidelity,
+          primaryPalette: _CachingTonalPalette(hue, chroma),
+          secondaryPalette: _CachingTonalPalette(hue, math.max(chroma - 32.0, chroma * 0.5)),
+          tertiaryPalette: _CachingTonalPalette.fromHct(
+            DislikeAnalyzer.fixIfDisliked(TemperatureCache(sourceColor).complement),
+          ),
+          neutralPalette: _CachingTonalPalette(hue, chroma / 8.0),
+          neutralVariantPalette: _CachingTonalPalette(hue, (chroma / 8.0) + 4.0),
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.content:
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.content,
+          primaryPalette: _CachingTonalPalette(hue, chroma),
+          secondaryPalette: _CachingTonalPalette(hue, math.max(chroma - 32.0, chroma * 0.5)),
+          tertiaryPalette: _CachingTonalPalette.fromHct(
+            DislikeAnalyzer.fixIfDisliked(
+              TemperatureCache(sourceColor).analogous(count: 3, divisions: 6).last,
+            ),
+          ),
+          neutralPalette: _CachingTonalPalette(hue, chroma / 8.0),
+          neutralVariantPalette: _CachingTonalPalette(hue, (chroma / 8.0) + 4.0),
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.monochrome:
+        final _CachingTonalPalette gray = _CachingTonalPalette(hue, 0.0);
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.monochrome,
+          primaryPalette: gray,
+          secondaryPalette: gray,
+          tertiaryPalette: gray,
+          neutralPalette: gray,
+          neutralVariantPalette: gray,
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.neutral:
+        final _CachingTonalPalette neutral = _CachingTonalPalette(hue, 2.0);
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.neutral,
+          primaryPalette: _CachingTonalPalette(hue, 12.0),
+          secondaryPalette: _CachingTonalPalette(hue, 8.0),
+          tertiaryPalette: _CachingTonalPalette(hue, 16.0),
+          neutralPalette: neutral,
+          neutralVariantPalette: neutral,
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.vibrant:
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.vibrant,
+          primaryPalette: _CachingTonalPalette(hue, 200.0),
+          secondaryPalette: _CachingTonalPalette(
+            DynamicScheme.getRotatedHue(sourceColor, _vibrantHues, _vibrantSecondaryRotations),
+            24.0,
+          ),
+          tertiaryPalette: _CachingTonalPalette(
+            DynamicScheme.getRotatedHue(sourceColor, _vibrantHues, _vibrantTertiaryRotations),
+            32.0,
+          ),
+          neutralPalette: _CachingTonalPalette(hue, 10.0),
+          neutralVariantPalette: _CachingTonalPalette(hue, 12.0),
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.expressive:
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.expressive,
+          primaryPalette: _CachingTonalPalette(
+            MathUtils.sanitizeDegreesDouble(hue + 240.0),
+            40.0,
+          ),
+          secondaryPalette: _CachingTonalPalette(
+            DynamicScheme.getRotatedHue(
+              sourceColor,
+              _expressiveHues,
+              _expressiveSecondaryRotations,
+            ),
+            24.0,
+          ),
+          tertiaryPalette: _CachingTonalPalette(
+            DynamicScheme.getRotatedHue(
+              sourceColor,
+              _expressiveHues,
+              _expressiveTertiaryRotations,
+            ),
+            32.0,
+          ),
+          neutralPalette: _CachingTonalPalette(hue + 15.0, 8.0),
+          neutralVariantPalette: _CachingTonalPalette(hue + 15.0, 12.0),
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.rainbow:
+        final _CachingTonalPalette neutral = _CachingTonalPalette(hue, 0.0);
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.rainbow,
+          primaryPalette: _CachingTonalPalette(hue, 48.0),
+          secondaryPalette: _CachingTonalPalette(hue, 16.0),
+          tertiaryPalette: _CachingTonalPalette(
+            MathUtils.sanitizeDegreesDouble(hue + 60.0),
+            24.0,
+          ),
+          neutralPalette: neutral,
+          neutralVariantPalette: neutral,
+          errorPalette: errorPalette,
+        );
+      case DynamicSchemeVariant.fruitSalad:
+        created = _SeedPaletteBundle(
+          seedArgb: seedArgb,
+          schemeVariant: schemeVariant,
+          sourceColor: sourceColor,
+          variant: Variant.fruitSalad,
+          primaryPalette: _CachingTonalPalette(
+            MathUtils.sanitizeDegreesDouble(hue - 50.0),
+            48.0,
+          ),
+          secondaryPalette: _CachingTonalPalette(
+            MathUtils.sanitizeDegreesDouble(hue - 50.0),
+            36.0,
+          ),
+          tertiaryPalette: _CachingTonalPalette(hue, 36.0),
+          neutralPalette: _CachingTonalPalette(hue, 10.0),
+          neutralVariantPalette: _CachingTonalPalette(hue, 16.0),
+          errorPalette: errorPalette,
+        );
+    }
+
+    _recent1 = _recent0;
+    _recent0 = created;
+    return created;
+  }
 }

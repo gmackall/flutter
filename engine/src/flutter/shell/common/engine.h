@@ -1122,6 +1122,7 @@ class Engine final : public RuntimeDelegate {
   const std::unique_ptr<ImageDecoder> image_decoder_;
   ImageGeneratorRegistry image_generator_registry_;
   TaskRunners task_runners_;
+  std::shared_ptr<fml::ConcurrentTaskRunner> concurrent_task_runner_;
   fml::TaskRunnerAffineWeakPtrFactory<Engine>
       weak_factory_;  // Must be the last member.
   FML_DISALLOW_COPY_AND_ASSIGN(Engine);

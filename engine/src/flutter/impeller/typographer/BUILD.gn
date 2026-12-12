@@ -40,6 +40,8 @@ impeller_component("typographer") {
     "//flutter/fml",
     "//flutter/skia",
   ]
+
+  configs = [ "//build/config/compiler:optimize_speed" ]
 }
 
 impeller_component("typographer_unittests") {

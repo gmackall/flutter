@@ -95,7 +95,10 @@ source_set("harfbuzz_sources") {
     "src/hb-unicode.cc",
   ]
 
-  configs += [ ":harfbuzz_flags" ]
+  configs += [
+    ":harfbuzz_flags",
+    "//build/config/compiler:optimize_speed",
+  ]
 
   public_configs = [ ":harfbuzz_config" ]
 
@@ -180,7 +183,10 @@ source_set("harfbuzz_subset") {
     "src/hb-unicode.cc",
   ]
 
-  configs += [ ":harfbuzz_flags" ]
+  configs += [
+    ":harfbuzz_flags",
+    "//build/config/compiler:optimize_speed",
+  ]
 
   public_configs = [ ":harfbuzz_config" ]
 

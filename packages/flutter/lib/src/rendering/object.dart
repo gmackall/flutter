@@ -141,17 +141,17 @@ class PaintingContext extends ClipContext {
       );
       return true;
     }());
-    var childLayer = child._layerHandle.layer as OffsetLayer?;
+    var childLayer = child._layer as OffsetLayer?;
     if (childLayer == null) {
       assert(debugAlsoPaintedParent);
-      assert(child._layerHandle.layer == null);
+      assert(child._layer == null);
 
       // Not using the `layer` setter because the setter asserts that we not
       // replace the layer for repaint boundaries. That assertion does not
       // apply here because this is exactly the place designed to create a
       // layer for repaint boundaries.
       final OffsetLayer layer = child.updateCompositedLayer(oldLayer: null);
-      child._layerHandle.layer = childLayer = layer;
+      child._layer = childLayer = layer;
     } else {
       assert(debugAlsoPaintedParent || childLayer.attached);
       Offset? debugOldOffset;
@@ -171,8 +171,8 @@ class PaintingContext extends ClipContext {
     }
     child._needsCompositedLayerUpdate = false;
 
-    assert(identical(childLayer, child._layerHandle.layer));
-    assert(child._layerHandle.layer is OffsetLayer);
+    assert(identical(childLayer, child._layer));
+    assert(child._layer is OffsetLayer);
     assert(() {
       childLayer!.debugCreator = child.debugCreator ?? child.runtimeType;
       return true;
@@ -183,7 +183,7 @@ class PaintingContext extends ClipContext {
 
     // Double-check that the paint method did not replace the layer (the first
     // check is done in the [layer] setter itself).
-    assert(identical(childLayer, child._layerHandle.layer));
+    assert(identical(childLayer, child._layer));
     childContext.stopRecordingIfNeeded();
   }
 
@@ -201,9 +201,9 @@ class PaintingContext extends ClipContext {
   static void updateLayerProperties(RenderObject child) {
     assert(child.isRepaintBoundary && child._wasRepaintBoundary);
     assert(!child._needsPaint);
-    assert(child._layerHandle.layer != null);
+    assert(child._layer != null);
 
-    final childLayer = child._layerHandle.layer! as OffsetLayer;
+    final childLayer = child._layer! as OffsetLayer;
     Offset? debugOldOffset;
     assert(() {
       debugOldOffset = childLayer.offset;
@@ -260,8 +260,8 @@ class PaintingContext extends ClipContext {
       // If a render object was a repaint boundary but no longer is one, this
       // is where the framework managed layer is automatically disposed.
     } else if (child._wasRepaintBoundary) {
-      assert(child._layerHandle.layer is OffsetLayer);
-      child._layerHandle.layer = null;
+      assert(child._layer is OffsetLayer);
+      child._layer = null;
       child._paintWithContext(this, offset);
     } else {
       child._paintWithContext(this, offset);
@@ -283,12 +283,12 @@ class PaintingContext extends ClipContext {
       assert(() {
         // register the call for RepaintBoundary metrics
         child.debugRegisterRepaintBoundaryPaint();
-        child._layerHandle.layer!.debugCreator = child.debugCreator ?? child;
+        child._layer!.debugCreator = child.debugCreator ?? child;
         return true;
       }());
     }
-    assert(child._layerHandle.layer is OffsetLayer);
-    final childOffsetLayer = child._layerHandle.layer! as OffsetLayer;
+    assert(child._layer is OffsetLayer);
+    final childOffsetLayer = child._layer! as OffsetLayer;
     childOffsetLayer.offset = offset;
     appendLayer(childOffsetLayer);
   }
@@ -1319,9 +1319,9 @@ base class PipelineOwner with DiagnosticableTreeMixin {
 
       // Sort the dirty nodes in reverse order (deepest first).
       for (final node in dirtyNodes..sort((RenderObject a, RenderObject b) => b.depth - a.depth)) {
-        assert(node._layerHandle.layer != null);
+        assert(node._layer != null);
         if ((node._needsPaint || node._needsCompositedLayerUpdate) && node.owner == this) {
-          if (node._layerHandle.layer!.attached) {
+          if (node._layer!.attached) {
             assert(node.isRepaintBoundary);
             if (node._needsPaint) {
               PaintingContext.repaintCompositedChild(node);
@@ -2052,7 +2052,7 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
   void dispose() {
     assert(!_debugDisposed);
     assert(debugMaybeDispatchDisposed(this));
-    _layerHandle.layer = null;
+    _layer = null;
     assert(() {
       // TODO(dnfield): Enable this assert once clients have had a chance to
       // migrate.
@@ -2484,7 +2484,7 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
       _needsCompositingBitsUpdate = false;
       markNeedsCompositingBitsUpdate();
     }
-    if (_needsPaint && _layerHandle.layer != null) {
+    if (_needsPaint && _layer != null) {
       // Don't enter this block if we've never painted at all;
       // scheduleInitialPaint() will handle it
       _needsPaint = false;
@@ -3144,8 +3144,8 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
   /// field.
   @protected
   ContainerLayer? get layer {
-    assert(!isRepaintBoundary || _layerHandle.layer == null || _layerHandle.layer is OffsetLayer);
-    return _layerHandle.layer;
+    assert(!isRepaintBoundary || _layer == null || _layer is OffsetLayer);
+    return _layer;
   }
 
   @protected
@@ -3156,10 +3156,19 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
       'The framework creates and assigns an OffsetLayer to a repaint '
       'boundary automatically.',
     );
-    _layerHandle.layer = newLayer;
+    _layer = newLayer;
   }
 
-  final LayerHandle<ContainerLayer> _layerHandle = LayerHandle<ContainerLayer>();
+  LayerHandle<ContainerLayer>? _layerHandle;
+
+  ContainerLayer? get _layer => _layerHandle?.layer;
+  set _layer(ContainerLayer? newLayer) {
+    if (newLayer == null) {
+      _layerHandle?.layer = null;
+    } else {
+      (_layerHandle ??= LayerHandle<ContainerLayer>()).layer = newLayer;
+    }
+  }
 
   /// In debug mode, the compositing layer that this render object uses to repaint.
   ///
@@ -3171,7 +3180,7 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
   ContainerLayer? get debugLayer {
     ContainerLayer? result;
     assert(() {
-      result = _layerHandle.layer;
+      result = _layer;
       return true;
     }());
     return result;
@@ -3340,7 +3349,7 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
       }());
       // If we always have our own layer, then we can just repaint
       // ourselves without involving any other nodes.
-      assert(_layerHandle.layer is OffsetLayer);
+      assert(_layer is OffsetLayer);
       if (owner != null) {
         owner!._nodesNeedingPaint.add(this);
         owner!.requestVisualUpdate();
@@ -3394,7 +3403,7 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
     if (isRepaintBoundary && _wasRepaintBoundary) {
       // If we always have our own layer, then we can just repaint
       // ourselves without involving any other nodes.
-      assert(_layerHandle.layer != null);
+      assert(_layer != null);
       if (owner != null) {
         owner!._nodesNeedingPaint.add(this);
         owner!.requestVisualUpdate();
@@ -3413,16 +3422,16 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
     assert(attached);
     assert(isRepaintBoundary);
     assert(_needsPaint || _needsCompositedLayerUpdate);
-    assert(_layerHandle.layer != null);
-    assert(!_layerHandle.layer!.attached);
+    assert(_layer != null);
+    assert(!_layer!.attached);
     RenderObject? node = parent;
     while (node != null) {
       if (node.isRepaintBoundary) {
-        if (node._layerHandle.layer == null) {
+        if (node._layer == null) {
           // Looks like the subtree here has never been painted. Let it handle itself.
           break;
         }
-        if (node._layerHandle.layer!.attached) {
+        if (node._layer!.attached) {
           // It's the one that detached us, so it's the one that will decide to repaint us.
           break;
         }
@@ -3444,8 +3453,8 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
     assert(parent == null);
     assert(!owner!._debugDoingPaint);
     assert(isRepaintBoundary);
-    assert(_layerHandle.layer == null);
-    _layerHandle.layer = rootLayer;
+    assert(_layer == null);
+    _layer = rootLayer;
     assert(_needsPaint);
     owner!._nodesNeedingPaint.add(this);
   }
@@ -3462,9 +3471,9 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
     assert(parent == null);
     assert(!owner!._debugDoingPaint);
     assert(isRepaintBoundary);
-    assert(_layerHandle.layer != null); // use scheduleInitialPaint the first time
-    _layerHandle.layer!.detach();
-    _layerHandle.layer = rootLayer;
+    assert(_layer != null); // use scheduleInitialPaint the first time
+    _layer!.detach();
+    _layer = rootLayer;
     markNeedsPaint();
   }
 
@@ -3557,7 +3566,7 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
       _debugDoingThisPaint = true;
       debugLastActivePaint = _debugActivePaint;
       _debugActivePaint = this;
-      assert(!isRepaintBoundary || _layerHandle.layer != null);
+      assert(!isRepaintBoundary || _layer != null);
       return true;
     }());
     _needsPaint = false;
@@ -4080,7 +4089,7 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
     );
     // don't access it via the "layer" getter since that's only valid when we don't need paint
     properties.add(
-      DiagnosticsProperty<ContainerLayer>('layer', _layerHandle.layer, defaultValue: null),
+      DiagnosticsProperty<ContainerLayer>('layer', _layer, defaultValue: null),
     );
     properties.add(
       DiagnosticsProperty<SemanticsNode>('semantics node', debugSemantics, defaultValue: null),

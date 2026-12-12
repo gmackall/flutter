@@ -14,7 +14,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.DisplayMetrics;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -22,6 +25,7 @@ import androidx.annotation.VisibleForTesting;
 import io.flutter.BuildConfig;
 import io.flutter.FlutterInjector;
 import io.flutter.Log;
+import io.flutter.embedding.android.WindowInfoRepositoryCallbackAdapterWrapper;
 import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.flags.FlutterEngineFlags;
 import io.flutter.util.HandlerCompat;
@@ -29,11 +33,15 @@ import io.flutter.util.PathUtils;
 import io.flutter.util.TraceSection;
 import io.flutter.view.VsyncWaiter;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONException;
 
@@ -131,6 +139,10 @@ public class FlutterLoader {
   }
 
   @VisibleForTesting boolean initialized = false;
+  private static final AtomicBoolean preDlopenPrefetchStarted = new AtomicBoolean(false);
+  private static final long COLD_PAGE_CACHE_MIN_MAJOR_FAULTS = 4L;
+  private static final int PRE_DLOPEN_PREFETCH_MAX_BYTES = 4 * 1024 * 1024;
+  private static final int PRE_DLOPEN_PREFETCH_CHUNK_BYTES = 256 * 1024;
   @Nullable private Settings settings;
   private long initStartTimestampMillis;
   private FlutterApplicationInfo flutterApplicationInfo;
@@ -187,6 +199,7 @@ public class FlutterLoader {
       this.settings = settings;
 
       initStartTimestampMillis = SystemClock.uptimeMillis();
+      maybePrefetchLibFlutterBeforeDlopen(appContext);
       flutterApplicationInfo = ApplicationInfoLoader.load(appContext);
 
       final DisplayManager dm =
@@ -346,12 +359,19 @@ public class FlutterLoader {
       // Add engine flags provided by metadata in the application manifest. These settings will take
       // precedent over any defaults set below, but will be overridden if additionally set by the
       // command line.
-      ApplicationInfo applicationInfo =
-          applicationContext
-              .getPackageManager()
-              .getApplicationInfo(
-                  applicationContext.getPackageName(), PackageManager.GET_META_DATA);
-      Bundle applicationMetaData = applicationInfo.metaData;
+      // Reuse application metadata already loaded in startInitialization() to
+      // avoid a redundant PackageManager.getApplicationInfo Binder IPC.
+      Bundle applicationMetaData;
+      if (flutterApplicationInfo != null && flutterApplicationInfo.hasApplicationMetaData) {
+        applicationMetaData = flutterApplicationInfo.applicationMetaData;
+      } else {
+        ApplicationInfo applicationInfo =
+            applicationContext
+                .getPackageManager()
+                .getApplicationInfo(
+                    applicationContext.getPackageName(), PackageManager.GET_META_DATA);
+        applicationMetaData = applicationInfo.metaData;
+      }
       boolean oldGenHeapSizeSet = false;
       boolean isLeakVMSet = false;
 
@@ -575,12 +595,26 @@ public class FlutterLoader {
       }
 
       if (!oldGenHeapSizeSet) {
-        // Default to half of total memory.
-        ActivityManager activityManager =
-            (ActivityManager) applicationContext.getSystemService(Context.ACTIVITY_SERVICE);
-        ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
-        activityManager.getMemoryInfo(memInfo);
-        int oldGenHeapSizeMegaBytes = (int) (memInfo.totalMem / 1e6 / 2);
+        // Default to half of total memory. Read via Os.sysconf() to avoid a
+        // synchronous ActivityManager.getMemoryInfo() Binder IPC on startup.
+        long totalMemBytes = -1;
+        try {
+          long physPages = Os.sysconf(OsConstants._SC_PHYS_PAGES);
+          long pageSize = Os.sysconf(OsConstants._SC_PAGE_SIZE);
+          if (physPages > 0 && pageSize > 0) {
+            totalMemBytes = physPages * pageSize;
+          }
+        } catch (Throwable ignored) {
+          // Fall back to ActivityManager below.
+        }
+        if (totalMemBytes <= 0) {
+          ActivityManager activityManager =
+              (ActivityManager) applicationContext.getSystemService(Context.ACTIVITY_SERVICE);
+          ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
+          activityManager.getMemoryInfo(memInfo);
+          totalMemBytes = memInfo.totalMem;
+        }
+        int oldGenHeapSizeMegaBytes = (int) (totalMemBytes / 1e6 / 2);
         shellArgs.add(
             FlutterEngineFlags.OLD_GEN_HEAP_SIZE.engineArgument + oldGenHeapSizeMegaBytes);
       }
@@ -611,6 +645,7 @@ public class FlutterLoader {
           Build.VERSION.SDK_INT);
 
       initialized = true;
+      WindowInfoRepositoryCallbackAdapterWrapper.preload(applicationContext);
     } catch (Exception e) {
       Log.e(TAG, "Flutter initialization failed.", e);
       throw new RuntimeException(e);
@@ -824,6 +859,200 @@ public class FlutterLoader {
   @NonNull
   private String fullAssetPathFrom(@NonNull String filePath) {
     return flutterApplicationInfo.flutterAssetsDir + File.separator + filePath;
+  }
+
+  private void maybePrefetchLibFlutterBeforeDlopen(@NonNull Context appContext) {
+    if (readProcessMajorFaults() < COLD_PAGE_CACHE_MIN_MAJOR_FAULTS
+        || !preDlopenPrefetchStarted.compareAndSet(false, true)) {
+      return;
+    }
+    executorService.execute(
+        () -> {
+          try (TraceSection e = TraceSection.scoped("FlutterLoader#prefetchLibFlutterPreDlopen")) {
+            prefetchLibFlutterPrefix(appContext);
+          } catch (Throwable ignored) {
+            // Best-effort cold-disk readahead; dlopen succeeds regardless.
+          }
+        });
+  }
+
+  private static long readProcessMajorFaults() {
+    byte[] buf = new byte[512];
+    int len;
+    try (FileInputStream fis = new FileInputStream("/proc/self/stat")) {
+      len = fis.read(buf);
+    } catch (Throwable ignored) {
+      return 0L;
+    }
+    if (len <= 0) {
+      return 0L;
+    }
+    int rparen = -1;
+    for (int i = len - 1; i >= 0; i--) {
+      if (buf[i] == ')') {
+        rparen = i;
+        break;
+      }
+    }
+    if (rparen < 0 || rparen + 2 >= len) {
+      return 0L;
+    }
+    int field = 0;
+    int i = rparen + 2;
+    while (i < len && field < 9) {
+      while (i < len && buf[i] != ' ') {
+        i++;
+      }
+      while (i < len && buf[i] == ' ') {
+        i++;
+      }
+      field++;
+    }
+    if (field != 9 || i >= len) {
+      return 0L;
+    }
+    long val = 0L;
+    while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+      val = val * 10L + (buf[i] - '0');
+      i++;
+    }
+    return val;
+  }
+
+  private static int readLe16(byte[] b, int off) {
+    return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+  }
+
+  private static long readLe32(byte[] b, int off) {
+    return (b[off] & 0xFFL)
+        | ((b[off + 1] & 0xFFL) << 8)
+        | ((b[off + 2] & 0xFFL) << 16)
+        | ((b[off + 3] & 0xFFL) << 24);
+  }
+
+  private static void prefetchLibFlutterPrefix(@NonNull Context appContext) {
+    final ApplicationInfo info = appContext.getApplicationInfo();
+    if (info == null) {
+      return;
+    }
+    if (info.nativeLibraryDir != null) {
+      File extracted = new File(info.nativeLibraryDir, DEFAULT_LIBRARY);
+      if (extracted.isFile()) {
+        try (FileInputStream fis = new FileInputStream(extracted)) {
+          byte[] buf = new byte[PRE_DLOPEN_PREFETCH_CHUNK_BYTES];
+          int remaining = PRE_DLOPEN_PREFETCH_MAX_BYTES;
+          while (remaining > 0) {
+            int n = fis.read(buf, 0, Math.min(buf.length, remaining));
+            if (n <= 0) {
+              break;
+            }
+            remaining -= n;
+          }
+        } catch (IOException ignored) {
+        }
+        return;
+      }
+    }
+
+    final String[] abis =
+        Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
+    if (abis == null || abis.length == 0) {
+      return;
+    }
+    final String primaryEntry = "lib/" + abis[0] + "/" + DEFAULT_LIBRARY;
+
+    List<String> apkPaths = new ArrayList<>();
+    if (info.sourceDir != null && !info.sourceDir.isEmpty()) {
+      apkPaths.add(info.sourceDir);
+    }
+    if (info.splitSourceDirs != null) {
+      Collections.addAll(apkPaths, info.splitSourceDirs);
+    }
+
+    for (String apkPath : apkPaths) {
+      if (prefetchApkEntryPrefix(apkPath, primaryEntry)) {
+        return;
+      }
+    }
+  }
+
+  private static boolean prefetchApkEntryPrefix(@NonNull String apkPath, @NonNull String target) {
+    try (RandomAccessFile raf = new RandomAccessFile(apkPath, "r")) {
+      final long fileSize = raf.length();
+      if (fileSize < 22L) {
+        return false;
+      }
+      long cdSize = 0L;
+      long cdOffset = 0L;
+      boolean foundEocd = false;
+      byte[] eocd = new byte[22];
+      raf.seek(fileSize - 22L);
+      raf.readFully(eocd);
+      if (readLe32(eocd, 0) == 0x06054b50L && readLe16(eocd, 20) == 0) {
+        cdSize = readLe32(eocd, 12);
+        cdOffset = readLe32(eocd, 16);
+        foundEocd = true;
+      }
+      if (!foundEocd
+          || cdSize == 0L
+          || cdSize > 4L * 1024L * 1024L
+          || cdOffset == 0xFFFFFFFFL
+          || cdOffset + cdSize > fileSize) {
+        return false;
+      }
+      byte[] cd = new byte[(int) cdSize];
+      raf.seek(cdOffset);
+      raf.readFully(cd);
+
+      int pos = 0;
+      while (pos + 46 <= cd.length) {
+        if (readLe32(cd, pos) != 0x02014b50L) {
+          break;
+        }
+        int method = readLe16(cd, pos + 10);
+        long compSize = readLe32(cd, pos + 20);
+        int nameLen = readLe16(cd, pos + 28);
+        int extraLen = readLe16(cd, pos + 30);
+        int commentLen = readLe16(cd, pos + 32);
+        long lfhOffset = readLe32(cd, pos + 42);
+        int entryTotal = 46 + nameLen + extraLen + commentLen;
+        if (pos + entryTotal > cd.length) {
+          break;
+        }
+        if (method == 0
+            && compSize > 0L
+            && nameLen == target.length()
+            && target.equals(new String(cd, pos + 46, nameLen, StandardCharsets.UTF_8))
+            && lfhOffset != 0xFFFFFFFFL
+            && lfhOffset + 30L <= fileSize) {
+          byte[] lfh = new byte[30];
+          raf.seek(lfhOffset);
+          raf.readFully(lfh);
+          if (readLe32(lfh, 0) != 0x04034b50L) {
+            return false;
+          }
+          long dataOffset = lfhOffset + 30L + readLe16(lfh, 26) + readLe16(lfh, 28);
+          long toRead = Math.min(compSize, PRE_DLOPEN_PREFETCH_MAX_BYTES);
+          if (dataOffset + toRead > fileSize) {
+            return false;
+          }
+          raf.seek(dataOffset);
+          byte[] buf = new byte[PRE_DLOPEN_PREFETCH_CHUNK_BYTES];
+          long remaining = toRead;
+          while (remaining > 0L) {
+            int n = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
+            if (n <= 0) {
+              break;
+            }
+            remaining -= n;
+          }
+          return true;
+        }
+        pos += entryTotal;
+      }
+    } catch (IOException ignored) {
+    }
+    return false;
   }
 
   public static class Settings {

@@ -11,6 +11,7 @@
 #include "impeller/core/formats.h"
 #include "impeller/core/texture_descriptor.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
+#include "impeller/renderer/backend/vulkan/render_pass_builder_vk.h"
 #include "impeller/renderer/backend/vulkan/test/mock_vulkan.h"
 #include "impeller/renderer/backend/vulkan/texture_vk.h"
 
@@ -91,6 +92,49 @@ TEST(TextureVKTest, SampledViewIsTheFullViewWithoutMips) {
 
   texture_vk.SetMipMapGenerated();
   EXPECT_EQ(texture_vk.GetSampledImageView(), texture_vk.GetImageView());
+}
+
+TEST(TextureVKTest, CachedFrameDataSeparatesInputAttachmentMode) {
+  auto const context = MakeContext(SetAdrenoProperties);
+  auto texture = MakeTexture(context, /*mip_count=*/1u);
+  ASSERT_TRUE(texture);
+  auto& texture_vk = TextureVK::Cast(*texture);
+
+  RenderPassBuilderVK no_fbf_builder;
+  no_fbf_builder.SetEnableInputAttachments(false);
+  no_fbf_builder.SetColorAttachment(0u, PixelFormat::kR8G8B8A8UNormInt,
+                                    SampleCount::kCount1, LoadAction::kClear,
+                                    StoreAction::kStore);
+  auto rp_no_fbf = MakeSharedVK(no_fbf_builder.Build(context->GetDevice()),
+                                context->GetDeviceHolder());
+  ASSERT_NE(rp_no_fbf, nullptr);
+
+  RenderPassBuilderVK fbf_builder;
+  fbf_builder.SetEnableInputAttachments(true);
+  fbf_builder.SetColorAttachment(0u, PixelFormat::kR8G8B8A8UNormInt,
+                                 SampleCount::kCount1, LoadAction::kClear,
+                                 StoreAction::kStore);
+  auto rp_fbf = MakeSharedVK(fbf_builder.Build(context->GetDevice()),
+                             context->GetDeviceHolder());
+  ASSERT_NE(rp_fbf, nullptr);
+  EXPECT_NE(rp_no_fbf.get(), rp_fbf.get());
+
+  texture_vk.SetCachedFrameData({.render_pass = rp_no_fbf},
+                                SampleCount::kCount1, 0u, 0u,
+                                /*enable_input_attachments=*/false);
+  texture_vk.SetCachedFrameData({.render_pass = rp_fbf}, SampleCount::kCount1,
+                                0u, 0u, /*enable_input_attachments=*/true);
+
+  EXPECT_EQ(texture_vk
+                .GetCachedFrameData(SampleCount::kCount1, 0u, 0u,
+                                    /*enable_input_attachments=*/false)
+                .render_pass.get(),
+            rp_no_fbf.get());
+  EXPECT_EQ(texture_vk
+                .GetCachedFrameData(SampleCount::kCount1, 0u, 0u,
+                                    /*enable_input_attachments=*/true)
+                .render_pass.get(),
+            rp_fbf.get());
 }
 
 }  // namespace testing

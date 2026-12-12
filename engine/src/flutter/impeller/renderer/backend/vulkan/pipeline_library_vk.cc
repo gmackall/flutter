@@ -21,12 +21,16 @@ PipelineLibraryVK::PipelineLibraryVK(
     const std::shared_ptr<DeviceHolderVK>& device_holder,
     std::shared_ptr<const Capabilities> caps,
     fml::UniqueFD cache_directory,
-    std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner)
+    std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner,
+    std::shared_ptr<RenderPassCacheVK> render_pass_cache)
     : device_holder_(device_holder),
       pso_cache_(std::make_shared<PipelineCacheVK>(std::move(caps),
                                                    device_holder,
                                                    std::move(cache_directory))),
       worker_task_runner_(std::move(worker_task_runner)),
+      render_pass_cache_(render_pass_cache
+                             ? std::move(render_pass_cache)
+                             : std::make_shared<RenderPassCacheVK>()),
       compile_queue_(PipelineCompileQueueVulkan::Create(worker_task_runner_)) {
   FML_DCHECK(worker_task_runner_);
   if (!pso_cache_->IsValid() || !worker_task_runner_) {
@@ -77,10 +81,18 @@ std::unique_ptr<ComputePipelineVK> PipelineLibraryVK::CreateComputePipeline(
     return nullptr;
   }
 
+  const auto& shader_module =
+      ShaderFunctionVK::Cast(entrypoint.get())->GetModule();
+  if (!shader_module) {
+    VALIDATION_LOG
+        << "Could not lazily create compute shader module for pipeline.";
+    return nullptr;
+  }
+
   vk::PipelineShaderStageCreateInfo info;
   info.setStage(vk::ShaderStageFlagBits::eCompute);
   info.setPName("main");
-  info.setModule(ShaderFunctionVK::Cast(entrypoint.get())->GetModule());
+  info.setModule(shader_module);
   pipeline_info.setStage(info);
 
   //----------------------------------------------------------------------------
@@ -314,6 +326,11 @@ const std::shared_ptr<PipelineCacheVK>& PipelineLibraryVK::GetPSOCache() const {
 const std::shared_ptr<fml::ConcurrentTaskRunner>&
 PipelineLibraryVK::GetWorkerTaskRunner() const {
   return worker_task_runner_;
+}
+
+const std::shared_ptr<RenderPassCacheVK>&
+PipelineLibraryVK::GetRenderPassCache() const {
+  return render_pass_cache_;
 }
 
 // |PipelineLibrary|

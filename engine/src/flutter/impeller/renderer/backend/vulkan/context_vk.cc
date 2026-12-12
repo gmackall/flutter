@@ -21,6 +21,8 @@
 #include <sys/time.h>
 #endif  // FML_OS_ANDROID
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -28,6 +30,7 @@
 #include <vector>
 
 #include "flutter/fml/cpu_affinity.h"
+#include "flutter/fml/hash_combine.h"
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/renderer/backend/vulkan/allocator_vk.h"
@@ -38,6 +41,7 @@
 #include "impeller/renderer/backend/vulkan/debug_report_vk.h"
 #include "impeller/renderer/backend/vulkan/descriptor_pool_vk.h"
 #include "impeller/renderer/backend/vulkan/fence_waiter_vk.h"
+#include "impeller/renderer/backend/vulkan/formats_vk.h"
 #include "impeller/renderer/backend/vulkan/gpu_tracer_vk.h"
 #include "impeller/renderer/backend/vulkan/resource_manager_vk.h"
 #include "impeller/renderer/backend/vulkan/surface_context_vk.h"
@@ -423,10 +427,11 @@ void ContextVK::Setup(DeviceSelection selection) {
       ChooseThreadCountForWorkers(std::thread::hardware_concurrency()));
 
   auto pipeline_library = std::shared_ptr<PipelineLibraryVK>(
-      new PipelineLibraryVK(device_holder,                         //
-                            caps,                                  //
-                            std::move(settings.cache_directory),   //
-                            raster_message_loop_->GetTaskRunner()  //
+      new PipelineLibraryVK(device_holder,                          //
+                            caps,                                   //
+                            std::move(settings.cache_directory),    //
+                            raster_message_loop_->GetTaskRunner(),  //
+                            render_pass_cache_                      //
                             ));
 
   if (!pipeline_library->IsValid()) {
@@ -540,6 +545,24 @@ void ContextVK::Setup(DeviceSelection selection) {
   /// debug messengers have had a chance to be set up.
   ///
   SetDebugName(GetDevice(), device_holder_->device.get(), "ImpellerDevice");
+
+  if (driver_info_ && driver_info_->GetVendor() == VendorVK::kARM &&
+      raster_message_loop_) {
+    raster_message_loop_->GetTaskRunner()->PostTask(
+        [weak_context = weak_from_this()]() {
+          auto context = weak_context.lock();
+          if (!context) {
+            return;
+          }
+          context->PrewarmTransferPipelinesIfNeeded();
+        });
+  }
+
+  // Begin warming the onscreen MSAA render pass into RenderPassCacheVK
+  // immediately after device setup so Mali's internal tile-readback shader
+  // compilation overlaps with Activity/Dart startup and finishes before
+  // ContentContext pipeline creation and Frame 1 GPURasterizer::Draw.
+  InitializeCommonlyUsedShadersIfNeeded();
 }
 
 void ContextVK::SetOffscreenFormat(PixelFormat pixel_format) {
@@ -660,6 +683,9 @@ void ContextVK::Shutdown() {
   if (transients_cache_) {
     transients_cache_->Shutdown();
   }
+  if (render_pass_cache_) {
+    render_pass_cache_->Clear();
+  }
   fence_waiter_->Terminate();
   resource_manager_.reset();
 
@@ -752,47 +778,390 @@ bool ContextVK::FinishQueue() {
   return true;
 }
 
-// Creating a render pass is observed to take an additional 6ms on a Pixel 7
-// device as the driver will lazily bootstrap and compile shaders to do so.
-// The render pass does not need to be begun or executed.
-void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
-  RenderTargetAllocator rt_allocator(GetResourceAllocator());
-  RenderTarget render_target =
-      rt_allocator.CreateOffscreenMSAA(*this, {1, 1}, 1);
+namespace {
 
-  RenderPassBuilderVK builder;
+void HashAttachmentDescription(
+    size_t& seed,
+    const std::optional<vk::AttachmentDescription>& desc) {
+  if (!desc.has_value()) {
+    seed = fml::HashCombine(seed, 0u);
+    return;
+  }
+  seed = fml::HashCombine(
+      seed, 1u, static_cast<uint32_t>(desc->flags),
+      static_cast<uint32_t>(desc->format), static_cast<uint32_t>(desc->samples),
+      static_cast<uint32_t>(desc->loadOp), static_cast<uint32_t>(desc->storeOp),
+      static_cast<uint32_t>(desc->stencilLoadOp),
+      static_cast<uint32_t>(desc->stencilStoreOp),
+      static_cast<uint32_t>(desc->initialLayout),
+      static_cast<uint32_t>(desc->finalLayout));
+}
 
-  render_target.IterateAllColorAttachments(
-      [&builder](size_t index, const ColorAttachment& attachment) -> bool {
-        builder.SetColorAttachment(
-            index,                                                    //
-            attachment.texture->GetTextureDescriptor().format,        //
-            attachment.texture->GetTextureDescriptor().sample_count,  //
-            attachment.load_action,                                   //
-            attachment.store_action                                   //
-        );
-        return true;
-      });
+}  // namespace
 
-  if (const auto& depth = render_target.GetDepthAttachment();
-      depth.has_value()) {
-    builder.SetDepthStencilAttachment(
-        depth->texture->GetTextureDescriptor().format,        //
-        depth->texture->GetTextureDescriptor().sample_count,  //
-        depth->load_action,                                   //
-        depth->store_action                                   //
-    );
-  } else if (const auto& stencil = render_target.GetStencilAttachment();
-             stencil.has_value()) {
-    builder.SetStencilAttachment(
-        stencil->texture->GetTextureDescriptor().format,        //
-        stencil->texture->GetTextureDescriptor().sample_count,  //
-        stencil->load_action,                                   //
-        stencil->store_action                                   //
-    );
+size_t RenderPassKeyVK::Hash::operator()(const RenderPassKeyVK& key) const {
+  size_t seed = 0u;
+  HashAttachmentDescription(seed, key.color0);
+  HashAttachmentDescription(seed, key.color0_resolve);
+  HashAttachmentDescription(seed, key.depth_stencil);
+  seed = fml::HashCombine(seed, static_cast<uint32_t>(key.enable_input_attachments));
+  return seed;
+}
+
+SharedHandleVK<vk::RenderPass> RenderPassCacheVK::GetOrCreate(
+    const std::shared_ptr<DeviceHolderVK>& device_holder,
+    const RenderPassBuilderVK& builder,
+    std::string_view debug_label) {
+  if (!device_holder || !device_holder->GetDevice()) {
+    return {};
   }
 
-  auto pass = builder.Build(GetDevice());
+  const bool cacheable = builder.GetColorAttachments().empty() &&
+                         builder.GetResolves().empty();
+  if (!cacheable) {
+    TRACE_EVENT0("impeller", "vkCreateRenderPass");
+    auto pass = builder.Build(device_holder->GetDevice());
+    if (!pass) {
+      return {};
+    }
+    if (!debug_label.empty()) {
+      ContextVK::SetDebugName(device_holder->GetDevice(), pass.get(),
+                              debug_label);
+    }
+    return MakeSharedVK(std::move(pass), device_holder);
+  }
+
+  RenderPassKeyVK key;
+  key.color0 = builder.GetColor0();
+  key.color0_resolve = builder.GetColor0Resolve();
+  key.depth_stencil = builder.GetDepthStencil();
+  key.enable_input_attachments = builder.GetEnableInputAttachments();
+
+  std::shared_ptr<InFlightEntry> leader_entry;
+  std::shared_ptr<InFlightEntry> wait_entry;
+  {
+    Lock lock(mutex_);
+    if (auto it = cache_.find(key); it != cache_.end()) {
+      return it->second;
+    }
+    if (auto it = in_flight_.find(key); it != in_flight_.end()) {
+      wait_entry = it->second;
+    } else {
+      leader_entry = std::make_shared<InFlightEntry>();
+      in_flight_.emplace(key, leader_entry);
+    }
+  }
+
+  if (wait_entry) {
+    TRACE_EVENT0("impeller", "RenderPassCacheVK::WaitInFlight");
+    wait_entry->done.Wait();
+    return wait_entry->pass;
+  }
+
+  SharedHandleVK<vk::RenderPass> shared_pass;
+  {
+    TRACE_EVENT0("impeller", "vkCreateRenderPass");
+    auto pass = builder.Build(device_holder->GetDevice());
+    if (pass) {
+      if (!debug_label.empty()) {
+        ContextVK::SetDebugName(device_holder->GetDevice(), pass.get(),
+                                debug_label);
+      }
+      shared_pass = MakeSharedVK(std::move(pass), device_holder);
+    }
+  }
+
+  leader_entry->pass = shared_pass;
+  {
+    Lock lock(mutex_);
+    in_flight_.erase(key);
+    if (shared_pass && !cleared_) {
+      auto [it, inserted] = cache_.emplace(key, shared_pass);
+      shared_pass = it->second;
+      leader_entry->pass = shared_pass;
+    }
+  }
+  leader_entry->done.Signal();
+  return shared_pass;
+}
+
+void RenderPassCacheVK::Clear() {
+  Lock lock(mutex_);
+  cleared_ = true;
+  cache_.clear();
+}
+
+SharedHandleVK<vk::RenderPass> ContextVK::GetOrCreateRenderPass(
+    const RenderPassBuilderVK& builder,
+    std::string_view debug_label) const {
+  if (!render_pass_cache_) {
+    return {};
+  }
+  return render_pass_cache_->GetOrCreate(GetDeviceHolder(), builder,
+                                         debug_label);
+}
+
+// Creating a render pass is observed to take an additional 6-10ms on Mali
+// devices as the driver lazily compiles internal tile readback shaders. Warm
+// the onscreen MSAA render pass asynchronously into the shared single-flight
+// render pass cache so neither the raster thread nor concurrent pipeline
+// compilations stall or trigger duplicate driver shader compilations.
+void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
+  if (!device_holder_ || !device_holder_->GetDevice() ||
+      !device_capabilities_ || !render_pass_cache_ ||
+      !init_commonly_used_shaders_flag_) {
+    return;
+  }
+  std::call_once(*init_commonly_used_shaders_flag_, [this]() {
+    auto warm_task = [device_holder = device_holder_,
+                      caps = device_capabilities_,
+                      cache = render_pass_cache_]() {
+      TRACE_EVENT0("impeller", "WarmCommonlyUsedRenderPass");
+      const PixelFormat color_format = caps->GetDefaultColorFormat();
+      const PixelFormat depth_stencil_format =
+          caps->GetDefaultDepthStencilFormat();
+      const PixelFormat stencil_format = caps->GetDefaultStencilFormat();
+      const auto& stencil_config =
+          RenderTarget::kDefaultStencilAttachmentConfig;
+
+      RenderPassBuilderVK builder;
+      builder.SetEnableInputAttachments(false);
+      builder.SetColorAttachment(
+          /*index=*/0u,
+          /*format=*/color_format,
+          /*sample_count=*/SampleCount::kCount4,
+          /*load_action=*/LoadAction::kClear,
+          /*store_action=*/StoreAction::kMultisampleResolve,
+          /*current_layout=*/vk::ImageLayout::eUndefined,
+          /*is_swapchain=*/true);
+      if (depth_stencil_format != PixelFormat::kUnknown) {
+        builder.SetDepthStencilAttachment(depth_stencil_format,
+                                          SampleCount::kCount4,
+                                          stencil_config.load_action,
+                                          stencil_config.store_action);
+      } else if (stencil_format != PixelFormat::kUnknown) {
+        builder.SetStencilAttachment(stencil_format, SampleCount::kCount4,
+                                     stencil_config.load_action,
+                                     stencil_config.store_action);
+      }
+      (void)cache->GetOrCreate(device_holder, builder,
+                               "PrewarmedOnscreenMSAARenderPass");
+    };
+
+    if (raster_message_loop_) {
+      raster_message_loop_->GetTaskRunner()->PostTask(std::move(warm_task));
+    } else {
+      warm_task();
+    }
+  });
+}
+
+void ContextVK::PrewarmTransferPipelinesIfNeeded() const {
+  if (!prewarm_transfer_pipelines_flag_) {
+    return;
+  }
+  std::call_once(*prewarm_transfer_pipelines_flag_, [this]() {
+    TRACE_EVENT0("impeller", "PrewarmTransferPipelines");
+    std::shared_ptr<DeviceHolderImpl> holder = device_holder_;
+    if (!holder || !holder->GetDevice() || !holder->GetPhysicalDevice() ||
+        !device_capabilities_ || !queues_.graphics_queue) {
+      return;
+    }
+    const vk::Device& device = holder->GetDevice();
+    const vk::PhysicalDeviceMemoryProperties mem_props =
+        holder->GetPhysicalDevice().getMemoryProperties();
+    if (mem_props.memoryTypeCount == 0u) {
+      return;
+    }
+
+    auto find_memory_type =
+        [&mem_props](uint32_t type_bits,
+                     vk::MemoryPropertyFlags required) -> int32_t {
+      for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) != 0u &&
+            (mem_props.memoryTypes[i].propertyFlags & required) == required) {
+          return static_cast<int32_t>(i);
+        }
+      }
+      for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) != 0u) {
+          return static_cast<int32_t>(i);
+        }
+      }
+      return -1;
+    };
+
+    std::vector<vk::UniqueDeviceMemory> memories;
+    std::vector<vk::UniqueImage> images;
+    vk::UniqueBuffer staging_buffer;
+
+    vk::BufferCreateInfo buf_info;
+    buf_info.size = 4096u;
+    buf_info.usage = vk::BufferUsageFlagBits::eTransferSrc;
+    buf_info.sharingMode = vk::SharingMode::eExclusive;
+    auto [buf_res, buf] = device.createBufferUnique(buf_info);
+    if (buf_res != vk::Result::eSuccess || !buf) {
+      return;
+    }
+    staging_buffer = std::move(buf);
+
+    vk::MemoryRequirements buf_reqs =
+        device.getBufferMemoryRequirements(staging_buffer.get());
+    int32_t buf_mem_idx = find_memory_type(
+        buf_reqs.memoryTypeBits, vk::MemoryPropertyFlagBits::eHostVisible);
+    if (buf_mem_idx < 0) {
+      return;
+    }
+    vk::MemoryAllocateInfo buf_alloc_info;
+    buf_alloc_info.allocationSize = std::max<vk::DeviceSize>(buf_reqs.size, 1u);
+    buf_alloc_info.memoryTypeIndex = static_cast<uint32_t>(buf_mem_idx);
+    auto [buf_mem_res, buf_mem] = device.allocateMemoryUnique(buf_alloc_info);
+    if (buf_mem_res != vk::Result::eSuccess || !buf_mem) {
+      return;
+    }
+    if (device.bindBufferMemory(staging_buffer.get(), buf_mem.get(), 0u) !=
+        vk::Result::eSuccess) {
+      return;
+    }
+    memories.push_back(std::move(buf_mem));
+
+    const PixelFormat alpha_fmt =
+        device_capabilities_->GetDefaultGlyphAtlasFormat();
+    const std::array<PixelFormat, 2> target_formats = {
+        alpha_fmt, PixelFormat::kR8G8B8A8UNormInt};
+    const vk::ImageUsageFlags image_usage =
+        vk::ImageUsageFlagBits::eSampled |
+        vk::ImageUsageFlagBits::eTransferSrc |
+        vk::ImageUsageFlagBits::eTransferDst;
+
+    for (size_t i = 0; i < target_formats.size(); ++i) {
+      if (i == 1u && target_formats[1] == target_formats[0]) {
+        continue;
+      }
+      const vk::Format vk_format = ToVKImageFormat(target_formats[i]);
+      if (vk_format == vk::Format::eUndefined) {
+        continue;
+      }
+      vk::ImageCreateInfo img_info;
+      img_info.imageType = vk::ImageType::e2D;
+      img_info.format = vk_format;
+      img_info.extent = vk::Extent3D{16u, 16u, 1u};
+      img_info.mipLevels = 1u;
+      img_info.arrayLayers = 1u;
+      img_info.samples = vk::SampleCountFlagBits::e1;
+      img_info.tiling = vk::ImageTiling::eOptimal;
+      img_info.usage = image_usage;
+      img_info.sharingMode = vk::SharingMode::eExclusive;
+      img_info.initialLayout = vk::ImageLayout::eUndefined;
+
+      auto [img_res, img] = device.createImageUnique(img_info);
+      if (img_res != vk::Result::eSuccess || !img) {
+        continue;
+      }
+      vk::MemoryRequirements img_reqs =
+          device.getImageMemoryRequirements(img.get());
+      int32_t img_mem_idx = find_memory_type(
+          img_reqs.memoryTypeBits, vk::MemoryPropertyFlagBits::eDeviceLocal);
+      if (img_mem_idx < 0) {
+        continue;
+      }
+      vk::MemoryAllocateInfo img_alloc_info;
+      img_alloc_info.allocationSize =
+          std::max<vk::DeviceSize>(img_reqs.size, 1u);
+      img_alloc_info.memoryTypeIndex = static_cast<uint32_t>(img_mem_idx);
+      auto [img_mem_res, img_mem] = device.allocateMemoryUnique(img_alloc_info);
+      if (img_mem_res != vk::Result::eSuccess || !img_mem) {
+        continue;
+      }
+      if (device.bindImageMemory(img.get(), img_mem.get(), 0u) !=
+          vk::Result::eSuccess) {
+        continue;
+      }
+      memories.push_back(std::move(img_mem));
+      images.push_back(std::move(img));
+    }
+
+    if (images.empty()) {
+      return;
+    }
+
+    vk::CommandPoolCreateInfo pool_info;
+    pool_info.queueFamilyIndex = queues_.graphics_queue->GetIndex().family;
+    pool_info.flags = vk::CommandPoolCreateFlagBits::eTransient;
+    auto [pool_res, cmd_pool] = device.createCommandPoolUnique(pool_info);
+    if (pool_res != vk::Result::eSuccess || !cmd_pool) {
+      return;
+    }
+
+    vk::CommandBufferAllocateInfo cb_info;
+    cb_info.commandPool = cmd_pool.get();
+    cb_info.level = vk::CommandBufferLevel::ePrimary;
+    cb_info.commandBufferCount = 1u;
+    auto [cb_res, cmd_buffers] = device.allocateCommandBuffersUnique(cb_info);
+    if (cb_res != vk::Result::eSuccess || cmd_buffers.empty()) {
+      return;
+    }
+    const vk::CommandBuffer& cmd = cmd_buffers[0].get();
+
+    vk::CommandBufferBeginInfo begin_info;
+    begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+    if (cmd.begin(begin_info) != vk::Result::eSuccess) {
+      return;
+    }
+
+    const vk::ImageSubresourceRange full_range(
+        vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u);
+    const vk::ImageSubresourceLayers color_layer(
+        vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u);
+
+    for (const auto& img : images) {
+      vk::ImageMemoryBarrier to_dst;
+      to_dst.srcAccessMask = {};
+      to_dst.dstAccessMask = vk::AccessFlagBits::eShaderRead |
+                             vk::AccessFlagBits::eTransferWrite;
+      to_dst.oldLayout = vk::ImageLayout::eUndefined;
+      to_dst.newLayout = vk::ImageLayout::eTransferDstOptimal;
+      to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_dst.image = img.get();
+      to_dst.subresourceRange = full_range;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                          vk::PipelineStageFlagBits::eFragmentShader |
+                              vk::PipelineStageFlagBits::eTransfer,
+                          {}, nullptr, nullptr, to_dst);
+
+      vk::BufferImageCopy full_copy;
+      full_copy.bufferOffset = 0u;
+      full_copy.bufferRowLength = 0u;
+      full_copy.bufferImageHeight = 0u;
+      full_copy.imageSubresource = color_layer;
+      full_copy.imageOffset = vk::Offset3D{0, 0, 0};
+      full_copy.imageExtent = vk::Extent3D{16u, 16u, 1u};
+      cmd.copyBufferToImage(staging_buffer.get(), img.get(),
+                            vk::ImageLayout::eTransferDstOptimal, full_copy);
+
+      vk::BufferImageCopy sub_copy = full_copy;
+      sub_copy.imageOffset = vk::Offset3D{1, 1, 0};
+      sub_copy.imageExtent = vk::Extent3D{7u, 7u, 1u};
+      cmd.copyBufferToImage(staging_buffer.get(), img.get(),
+                            vk::ImageLayout::eTransferDstOptimal, sub_copy);
+
+      vk::ImageMemoryBarrier to_read;
+      to_read.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      to_read.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+      to_read.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+      to_read.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+      to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      to_read.image = img.get();
+      to_read.subresourceRange = full_range;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                          vk::PipelineStageFlagBits::eFragmentShader, {},
+                          nullptr, nullptr, to_read);
+    }
+
+    [[maybe_unused]] auto end_res = cmd.end();
+  });
 }
 
 void ContextVK::DisposeThreadLocalCachedResources() {

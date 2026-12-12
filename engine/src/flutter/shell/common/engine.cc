@@ -54,6 +54,7 @@ Engine::Engine(
                                         io_manager,
                                         gpu_disabled_switch)),
       task_runners_(task_runners),
+      concurrent_task_runner_(image_decoder_task_runner),
       weak_factory_(this) {}
 
 Engine::Engine(Delegate& delegate,
@@ -186,6 +187,7 @@ bool Engine::UpdateAssetManager(
   // Using libTXT as the text engine.
   if (settings_.use_asset_fonts) {
     font_collection_->RegisterFonts(asset_manager_);
+    font_collection_->PrewarmAssetFonts(concurrent_task_runner_);
   }
 
   if (settings_.use_test_fonts) {

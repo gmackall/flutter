@@ -35,6 +35,8 @@ using DescriptorCacheMap = std::unordered_map<PipelineKey, DescriptorCache>;
 ///             threading and lifecycle restrictions.
 class DescriptorPoolVK {
  public:
+  static constexpr size_t kDescriptorSetBatchSize = 8u;
+
   explicit DescriptorPoolVK(std::weak_ptr<const ContextVK> context);
 
   DescriptorPoolVK(std::weak_ptr<const ContextVK> context,
@@ -91,6 +93,11 @@ class DescriptorPoolRecyclerVK final
 
   void Reclaim(DescriptorCacheMap descriptor_sets,
                std::vector<vk::UniqueDescriptorPool> pools);
+
+  /// @brief      Asynchronously pre-creates up to |count| empty descriptor
+  ///             pools on the context's concurrent worker pool so early frames
+  ///             avoid synchronous vkCreateDescriptorPool stalls.
+  void PrewarmAsync(size_t count);
 
  private:
   std::weak_ptr<ContextVK> context_;

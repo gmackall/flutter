@@ -54,7 +54,10 @@ if (skia_enable_skshaper) {
         "//flutter/third_party/harfbuzz",
       ]
     }
-    configs += [ "../../:skia_private" ]
+    configs += [
+      "../../:skia_private",
+      "//build/config/compiler:optimize_speed",
+    ]
   }
 } else {
   group("skshaper") {

@@ -495,7 +495,7 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
     if (_skipTraversal) {
       return true;
     }
-    for (final FocusNode ancestor in ancestors) {
+    for (FocusNode? ancestor = _parent; ancestor != null; ancestor = ancestor._parent) {
       if (!ancestor.descendantsAreTraversable) {
         return true;
       }
@@ -538,8 +538,17 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
   ///    focus traversal policy for a widget subtree.
   ///  * [FocusTraversalPolicy], a class that can be extended to describe a
   ///    traversal policy.
-  bool get canRequestFocus => _canRequestFocus && ancestors.every(_allowDescendantsToBeFocused);
-  static bool _allowDescendantsToBeFocused(FocusNode ancestor) => ancestor.descendantsAreFocusable;
+  bool get canRequestFocus {
+    if (!_canRequestFocus) {
+      return false;
+    }
+    for (FocusNode? ancestor = _parent; ancestor != null; ancestor = ancestor._parent) {
+      if (!ancestor.descendantsAreFocusable) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   bool _canRequestFocus;
   @mustCallSuper
@@ -671,8 +680,8 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
   FocusNode? _parent;
 
   /// An iterator over the children of this node.
-  Iterable<FocusNode> get children => _children;
-  final List<FocusNode> _children = <FocusNode>[];
+  Iterable<FocusNode> get children => _children ?? const <FocusNode>[];
+  List<FocusNode>? _children;
 
   /// An iterator over the children that are allowed to be traversed by the
   /// [FocusTraversalPolicy].
@@ -711,12 +720,17 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
   /// depth-first order.
   Iterable<FocusNode> get descendants {
     if (_descendants == null) {
-      final result = <FocusNode>[];
-      for (final FocusNode child in _children) {
-        result.addAll(child.descendants);
-        result.add(child);
+      final List<FocusNode>? children = _children;
+      if (children == null || children.isEmpty) {
+        _descendants = const <FocusNode>[];
+      } else {
+        final result = <FocusNode>[];
+        for (final FocusNode child in children) {
+          result.addAll(child.descendants);
+          result.add(child);
+        }
+        _descendants = result;
       }
-      _descendants = result;
     }
     return _descendants!;
   }
@@ -1010,7 +1024,10 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
   // Removes the given FocusNode and its children as a child of this node.
   @mustCallSuper
   void _removeChild(FocusNode node, {bool removeScopeFocus = true}) {
-    assert(_children.contains(node), "Tried to remove a node that wasn't a child.");
+    assert(
+      _children != null && _children!.contains(node),
+      "Tried to remove a node that wasn't a child.",
+    );
     assert(node._parent == this);
     assert(node._manager == _manager);
 
@@ -1018,18 +1035,20 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
       final FocusScopeNode? nodeScope = node.enclosingScope;
       if (nodeScope != null) {
         nodeScope._focusedChildren.remove(node);
-        node.descendants
-            .where((FocusNode descendant) {
-              return descendant.enclosingScope == nodeScope;
-            })
-            .forEach(nodeScope._focusedChildren.remove);
+        if (node._children != null && node._children!.isNotEmpty) {
+          node.descendants
+              .where((FocusNode descendant) {
+                return descendant.enclosingScope == nodeScope;
+              })
+              .forEach(nodeScope._focusedChildren.remove);
+        }
       }
     }
 
     node._parent = null;
     node._clearEnclosingScopeCache();
-    _children.remove(node);
-    for (final FocusNode ancestor in ancestors) {
+    _children!.remove(node);
+    for (FocusNode? ancestor = _parent; ancestor != null; ancestor = ancestor._parent) {
       ancestor._descendants = null;
     }
     _descendants = null;
@@ -1038,9 +1057,12 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
 
   void _updateManager(FocusManager? manager) {
     _manager = manager;
-    for (final FocusNode descendant in descendants) {
-      descendant._manager = manager;
-      descendant._ancestors = null;
+    final List<FocusNode>? children = _children;
+    if (children != null && children.isNotEmpty) {
+      for (final FocusNode child in children) {
+        child._ancestors = null;
+        child._updateManager(manager);
+      }
     }
   }
 
@@ -1050,7 +1072,7 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
     assert(child != this, 'Tried to make a child into a parent of itself.');
     if (child._parent == this) {
       assert(
-        _children.contains(child),
+        _children != null && _children!.contains(child),
         "Found a node that says it's a child, but doesn't appear in the child list.",
       );
       // The child is already a child of this parent.
@@ -1067,11 +1089,11 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
     final FocusScopeNode? oldScope = child.enclosingScope;
     final bool hadFocus = child.hasFocus;
     child._parent?._removeChild(child, removeScopeFocus: oldScope != nearestScope);
-    _children.add(child);
+    (_children ??= <FocusNode>[]).add(child);
     child._parent = this;
     child._ancestors = null;
     child._updateManager(_manager);
-    for (final FocusNode ancestor in child.ancestors) {
+    for (FocusNode? ancestor = this; ancestor != null; ancestor = ancestor._parent) {
       ancestor._descendants = null;
     }
     if (hadFocus) {
@@ -1304,8 +1326,12 @@ class FocusNode with DiagnosticableTreeMixin, ChangeNotifier {
 
   @override
   List<DiagnosticsNode> debugDescribeChildren() {
+    final List<FocusNode>? children = _children;
+    if (children == null || children.isEmpty) {
+      return const <DiagnosticsNode>[];
+    }
     var count = 1;
-    return _children.map<DiagnosticsNode>((FocusNode child) {
+    return children.map<DiagnosticsNode>((FocusNode child) {
       return child.toDiagnosticsNode(name: 'Child ${count++}');
     }).toList();
   }

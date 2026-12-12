@@ -1050,6 +1050,14 @@ class PlatformView {
   ///             Impeller context creation can be moved off the startup path.
   virtual void SetupImpellerContext() {}
 
+  //--------------------------------------------------------------------------
+  /// @brief      Prewarms surface-independent Impeller rendering state (e.g.,
+  ///             AiksContext / ContentContext) on the raster thread after
+  ///             SetupImpellerContext has published the context to the IO
+  ///             thread, overlapping idle raster time before the first native
+  ///             window surface arrives.
+  virtual void PrewarmImpellerSurface() {}
+
  protected:
   //----------------------------------------------------------------------------
   /// @brief      Notifies the shell that a platform view has been created

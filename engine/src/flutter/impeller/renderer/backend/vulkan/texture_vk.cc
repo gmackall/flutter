@@ -213,14 +213,19 @@ vk::ImageView TextureVK::GetRenderTargetView(uint32_t mip_level,
 void TextureVK::SetCachedFrameData(const FramebufferAndRenderPass& data,
                                    SampleCount sample_count,
                                    uint32_t mip_level,
-                                   uint32_t slice) {
-  source_->SetCachedFrameData(data, sample_count, mip_level, slice);
+                                   uint32_t slice,
+                                   bool enable_input_attachments) {
+  source_->SetCachedFrameData(data, sample_count, mip_level, slice,
+                              enable_input_attachments);
 }
 
-FramebufferAndRenderPass TextureVK::GetCachedFrameData(SampleCount sample_count,
-                                                       uint32_t mip_level,
-                                                       uint32_t slice) const {
-  return source_->GetCachedFrameData(sample_count, mip_level, slice);
+FramebufferAndRenderPass TextureVK::GetCachedFrameData(
+    SampleCount sample_count,
+    uint32_t mip_level,
+    uint32_t slice,
+    bool enable_input_attachments) const {
+  return source_->GetCachedFrameData(sample_count, mip_level, slice,
+                                     enable_input_attachments);
 }
 
 void TextureVK::SetMipMapGenerated() {

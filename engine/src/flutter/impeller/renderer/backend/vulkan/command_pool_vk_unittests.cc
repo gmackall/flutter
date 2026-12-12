@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <chrono>
+#include <thread>
+
 #include "flutter/testing/testing.h"  // IWYU pragma: keep.
 #include "fml/synchronization/count_down_latch.h"
 #include "fml/synchronization/waitable_event.h"
@@ -336,6 +339,63 @@ TEST(CommandPoolVKTest, DestroysCleanlyIfDeviceIsDestroyed) {
             0u);
 
   context->Shutdown();
+}
+
+TEST(CommandPoolRecyclerVKTest,
+     PrewarmAsyncPopulatesRecycledPoolWithCommandBuffers) {
+  auto const context = MockVulkanContextBuilder().Build();
+  auto const recycler = context->GetCommandPoolRecycler();
+  recycler->PrewarmAsync(/*pool_count=*/1u,
+                         CommandPoolVK::kPrewarmCommandBufferCount);
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    auto called = GetMockVulkanFunctions(context->GetDevice());
+    if (std::count(called->begin(), called->end(), "vkAllocateCommandBuffers") >=
+        1) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  {
+    auto pool = recycler->Get();
+    ASSERT_NE(pool, nullptr);
+    for (size_t i = 0u; i < CommandPoolVK::kPrewarmCommandBufferCount; ++i) {
+      auto buf = pool->CreateCommandBuffer();
+      EXPECT_TRUE(buf);
+      pool->CollectCommandBuffer(std::move(buf));
+    }
+    // Prewarmed pool + 4 pre-allocated buffers satisfies all 4 calls with 1 alloc.
+    auto called = GetMockVulkanFunctions(context->GetDevice());
+    EXPECT_EQ(std::count(called->begin(), called->end(), "vkCreateCommandPool"),
+              1u);
+    EXPECT_EQ(
+        std::count(called->begin(), called->end(), "vkAllocateCommandBuffers"),
+        1u);
+
+    // On-demand overflow allocates 1 buffer so single-shot worker threads do
+    // not over-allocate command buffers.
+    auto extra = pool->CreateCommandBuffer();
+    EXPECT_TRUE(extra);
+    pool->CollectCommandBuffer(std::move(extra));
+    EXPECT_EQ(
+        std::count(called->begin(), called->end(), "vkAllocateCommandBuffers"),
+        2u);
+    recycler->Dispose();
+  }
+
+  context->Shutdown();
+}
+
+TEST(CommandPoolRecyclerVKTest,
+     PrewarmAsyncDoesNotSelfJoinOnImmediateContextDestruction) {
+  for (int iter = 0; iter < 8; ++iter) {
+    auto context = MockVulkanContextBuilder().Build();
+    context->GetCommandPoolRecycler()->PrewarmAsync(
+        /*pool_count=*/2u, CommandPoolVK::kPrewarmCommandBufferCount);
+    // Drop the last ContextVK reference immediately without Shutdown(): the
+    // worker task must hold only DeviceHolderVK, never a strong ContextVK.
+    context.reset();
+  }
 }
 
 }  // namespace testing

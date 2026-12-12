@@ -6,10 +6,12 @@ package io.flutter.plugin.editing;
 
 import static io.flutter.Build.API_LEVELS;
 
+import android.content.Context;
 import android.os.Build;
 import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import io.flutter.embedding.engine.systemchannels.ScribeChannel;
 
@@ -25,7 +27,8 @@ import io.flutter.embedding.engine.systemchannels.ScribeChannel;
 public class ScribePlugin implements ScribeChannel.ScribeMethodHandler {
 
   @NonNull private final ScribeChannel mScribeChannel;
-  @NonNull private final InputMethodManager mInputMethodManager;
+  @Nullable private InputMethodManager mInputMethodManager;
+  @Nullable private final TextInputPlugin mTextInputPlugin;
   @NonNull private View mView;
 
   public ScribePlugin(
@@ -36,9 +39,38 @@ public class ScribePlugin implements ScribeChannel.ScribeMethodHandler {
 
     mView = view;
     mInputMethodManager = imm;
+    mTextInputPlugin = null;
     mScribeChannel = scribeChannel;
 
     mScribeChannel.setScribeMethodHandler(this);
+  }
+
+  public ScribePlugin(
+      @NonNull View view,
+      @NonNull TextInputPlugin textInputPlugin,
+      @NonNull ScribeChannel scribeChannel) {
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_33) {
+      view.setAutoHandwritingEnabled(false);
+    }
+
+    mView = view;
+    mInputMethodManager = null;
+    mTextInputPlugin = textInputPlugin;
+    mScribeChannel = scribeChannel;
+
+    mScribeChannel.setScribeMethodHandler(this);
+  }
+
+  @NonNull
+  private InputMethodManager getInputMethodManager() {
+    if (mInputMethodManager == null) {
+      mInputMethodManager =
+          mTextInputPlugin != null
+              ? mTextInputPlugin.getInputMethodManager()
+              : (InputMethodManager)
+                  mView.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+    }
+    return mInputMethodManager;
   }
 
   /**
@@ -72,7 +104,7 @@ public class ScribePlugin implements ScribeChannel.ScribeMethodHandler {
   @RequiresApi(API_LEVELS.API_34)
   @Override
   public boolean isStylusHandwritingAvailable() {
-    return mInputMethodManager.isStylusHandwritingAvailable();
+    return getInputMethodManager().isStylusHandwritingAvailable();
   }
 
   /**
@@ -84,7 +116,7 @@ public class ScribePlugin implements ScribeChannel.ScribeMethodHandler {
   @RequiresApi(API_LEVELS.API_33)
   @Override
   public void startStylusHandwriting() {
-    mInputMethodManager.startStylusHandwriting(mView);
+    getInputMethodManager().startStylusHandwriting(mView);
   }
 
   /**

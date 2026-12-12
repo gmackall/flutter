@@ -24,18 +24,35 @@
 
 namespace flutter {
 
+std::shared_ptr<impeller::AiksContext>
+GPUSurfaceVulkanImpeller::CreateAiksContext(
+    std::shared_ptr<impeller::Context> context) {
+  if (!context || !context->IsValid()) {
+    return nullptr;
+  }
+  auto aiks_context = std::make_shared<impeller::AiksContext>(
+      std::move(context), impeller::TypographerContextSkia::Make());
+  if (!aiks_context->IsValid()) {
+    return nullptr;
+  }
+  return aiks_context;
+}
+
 GPUSurfaceVulkanImpeller::GPUSurfaceVulkanImpeller(
     GPUSurfaceVulkanDelegate* delegate,
     std::shared_ptr<impeller::Context> context,
-    bool render_to_surface)
+    bool render_to_surface,
+    std::shared_ptr<impeller::AiksContext> aiks_context)
     : delegate_(delegate), render_to_surface_(render_to_surface) {
   if (!context || !context->IsValid()) {
     return;
   }
 
-  auto aiks_context = std::make_shared<impeller::AiksContext>(
-      context, impeller::TypographerContextSkia::Make());
-  if (!aiks_context->IsValid()) {
+  if (!aiks_context || !aiks_context->IsValid() ||
+      aiks_context->GetContext() != context) {
+    aiks_context = CreateAiksContext(context);
+  }
+  if (!aiks_context || !aiks_context->IsValid()) {
     return;
   }
 
