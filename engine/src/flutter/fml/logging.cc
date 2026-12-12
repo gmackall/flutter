@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <iostream>
+#include <ostream>
 
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/log_level.h"
