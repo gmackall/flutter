@@ -14,6 +14,7 @@
 
 #include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/mapping.h"
+#include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/fml/unique_fd.h"
 #include "impeller/base/backend_cast.h"
 #include "impeller/base/thread.h"
@@ -67,6 +68,39 @@ struct RenderPassKeyVK {
   struct Hash {
     size_t operator()(const RenderPassKeyVK& key) const;
   };
+};
+
+class RenderPassCacheVK {
+ public:
+  RenderPassCacheVK() = default;
+
+  SharedHandleVK<vk::RenderPass> GetOrCreate(
+      const std::shared_ptr<DeviceHolderVK>& device_holder,
+      const RenderPassBuilderVK& builder,
+      std::string_view debug_label = {});
+
+  void Clear();
+
+ private:
+  struct InFlightEntry {
+    fml::ManualResetWaitableEvent done;
+    SharedHandleVK<vk::RenderPass> pass;
+  };
+
+  using RenderPassCacheMap = std::unordered_map<RenderPassKeyVK,
+                                                SharedHandleVK<vk::RenderPass>,
+                                                RenderPassKeyVK::Hash>;
+  using InFlightMap = std::unordered_map<RenderPassKeyVK,
+                                         std::shared_ptr<InFlightEntry>,
+                                         RenderPassKeyVK::Hash>;
+
+  Mutex mutex_;
+  RenderPassCacheMap cache_ IPLR_GUARDED_BY(mutex_);
+  InFlightMap in_flight_ IPLR_GUARDED_BY(mutex_);
+  bool cleared_ IPLR_GUARDED_BY(mutex_) = false;
+
+  RenderPassCacheVK(const RenderPassCacheVK&) = delete;
+  RenderPassCacheVK& operator=(const RenderPassCacheVK&) = delete;
 };
 
 class IdleWaiterVK : public IdleWaiter {
@@ -429,12 +463,8 @@ class ContextVK final : public Context,
   mutable DescriptorPoolMap IPLR_GUARDED_BY(desc_pool_mutex_)
       cached_descriptor_pool_;
 
-  using RenderPassCacheMap = std::unordered_map<RenderPassKeyVK,
-                                                SharedHandleVK<vk::RenderPass>,
-                                                RenderPassKeyVK::Hash>;
-  mutable Mutex render_pass_cache_mutex_;
-  mutable RenderPassCacheMap IPLR_GUARDED_BY(render_pass_cache_mutex_)
-      render_pass_cache_;
+  std::shared_ptr<RenderPassCacheVK> render_pass_cache_ =
+      std::make_shared<RenderPassCacheVK>();
   bool should_enable_surface_control_ = false;
   bool should_batch_cmd_buffers_ = false;
   std::vector<std::shared_ptr<CommandBuffer>> pending_command_buffers_;

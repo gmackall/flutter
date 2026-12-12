@@ -21,12 +21,16 @@ PipelineLibraryVK::PipelineLibraryVK(
     const std::shared_ptr<DeviceHolderVK>& device_holder,
     std::shared_ptr<const Capabilities> caps,
     fml::UniqueFD cache_directory,
-    std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner)
+    std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner,
+    std::shared_ptr<RenderPassCacheVK> render_pass_cache)
     : device_holder_(device_holder),
       pso_cache_(std::make_shared<PipelineCacheVK>(std::move(caps),
                                                    device_holder,
                                                    std::move(cache_directory))),
       worker_task_runner_(std::move(worker_task_runner)),
+      render_pass_cache_(render_pass_cache
+                             ? std::move(render_pass_cache)
+                             : std::make_shared<RenderPassCacheVK>()),
       compile_queue_(PipelineCompileQueueVulkan::Create(
           worker_task_runner_,
           [weak_cache = std::weak_ptr<PipelineCacheVK>(pso_cache_),
@@ -334,6 +338,11 @@ const std::shared_ptr<PipelineCacheVK>& PipelineLibraryVK::GetPSOCache() const {
 const std::shared_ptr<fml::ConcurrentTaskRunner>&
 PipelineLibraryVK::GetWorkerTaskRunner() const {
   return worker_task_runner_;
+}
+
+const std::shared_ptr<RenderPassCacheVK>&
+PipelineLibraryVK::GetRenderPassCache() const {
+  return render_pass_cache_;
 }
 
 // |PipelineLibrary|

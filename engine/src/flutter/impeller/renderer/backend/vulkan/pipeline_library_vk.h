@@ -22,6 +22,7 @@
 namespace impeller {
 
 class ContextVK;
+class RenderPassCacheVK;
 
 class PipelineLibraryVK final
     : public PipelineLibrary,
@@ -48,12 +49,15 @@ class PipelineLibraryVK final
 
   const std::shared_ptr<fml::ConcurrentTaskRunner>& GetWorkerTaskRunner() const;
 
+  const std::shared_ptr<RenderPassCacheVK>& GetRenderPassCache() const;
+
  private:
   friend ContextVK;
 
   std::weak_ptr<DeviceHolderVK> device_holder_;
   std::shared_ptr<PipelineCacheVK> pso_cache_;
   std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner_;
+  std::shared_ptr<RenderPassCacheVK> render_pass_cache_;
   Mutex pipelines_mutex_;
   PipelineMap pipelines_ IPLR_GUARDED_BY(pipelines_mutex_);
   ComputePipelineMap compute_pipelines_ IPLR_GUARDED_BY(pipelines_mutex_);
@@ -72,7 +76,8 @@ class PipelineLibraryVK final
       const std::shared_ptr<DeviceHolderVK>& device_holder,
       std::shared_ptr<const Capabilities> caps,
       fml::UniqueFD cache_directory,
-      std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner);
+      std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner,
+      std::shared_ptr<RenderPassCacheVK> render_pass_cache = nullptr);
 
   // |PipelineLibrary|
   bool IsValid() const override;

@@ -658,10 +658,11 @@ void ContextVK::Setup(DeviceSelection selection) {
       });
 
   auto pipeline_library = std::shared_ptr<PipelineLibraryVK>(
-      new PipelineLibraryVK(device_holder,                         //
-                            caps,                                  //
-                            std::move(settings.cache_directory),   //
-                            raster_message_loop_->GetTaskRunner()  //
+      new PipelineLibraryVK(device_holder,                          //
+                            caps,                                   //
+                            std::move(settings.cache_directory),    //
+                            raster_message_loop_->GetTaskRunner(),  //
+                            render_pass_cache_                      //
                             ));
 
   if (!pipeline_library->IsValid()) {
@@ -899,9 +900,8 @@ void ContextVK::Shutdown() {
   if (transients_cache_) {
     transients_cache_->Shutdown();
   }
-  {
-    Lock lock(render_pass_cache_mutex_);
-    render_pass_cache_.clear();
+  if (render_pass_cache_) {
+    render_pass_cache_->Clear();
   }
   fence_waiter_->Terminate();
   resource_manager_.reset();
@@ -1025,38 +1025,97 @@ size_t RenderPassKeyVK::Hash::operator()(const RenderPassKeyVK& key) const {
   return seed;
 }
 
-SharedHandleVK<vk::RenderPass> ContextVK::GetOrCreateRenderPass(
+SharedHandleVK<vk::RenderPass> RenderPassCacheVK::GetOrCreate(
+    const std::shared_ptr<DeviceHolderVK>& device_holder,
     const RenderPassBuilderVK& builder,
-    std::string_view debug_label) const {
+    std::string_view debug_label) {
+  if (!device_holder || !device_holder->GetDevice()) {
+    return {};
+  }
+
   const bool cacheable = builder.GetColorAttachments().empty() &&
                          builder.GetResolves().empty();
+  if (!cacheable) {
+    TRACE_EVENT0("impeller", "vkCreateRenderPass");
+    auto pass = builder.Build(device_holder->GetDevice());
+    if (!pass) {
+      return {};
+    }
+    if (!debug_label.empty()) {
+      ContextVK::SetDebugName(device_holder->GetDevice(), pass.get(),
+                              debug_label);
+    }
+    return MakeSharedVK(std::move(pass), device_holder);
+  }
+
   RenderPassKeyVK key;
-  if (cacheable) {
-    key.color0 = builder.GetColor0();
-    key.color0_resolve = builder.GetColor0Resolve();
-    key.depth_stencil = builder.GetDepthStencil();
-    key.enable_input_attachments = builder.GetEnableInputAttachments();
-    Lock lock(render_pass_cache_mutex_);
-    auto it = render_pass_cache_.find(key);
-    if (it != render_pass_cache_.end()) {
+  key.color0 = builder.GetColor0();
+  key.color0_resolve = builder.GetColor0Resolve();
+  key.depth_stencil = builder.GetDepthStencil();
+  key.enable_input_attachments = builder.GetEnableInputAttachments();
+
+  std::shared_ptr<InFlightEntry> leader_entry;
+  std::shared_ptr<InFlightEntry> wait_entry;
+  {
+    Lock lock(mutex_);
+    if (auto it = cache_.find(key); it != cache_.end()) {
       return it->second;
+    }
+    if (auto it = in_flight_.find(key); it != in_flight_.end()) {
+      wait_entry = it->second;
+    } else {
+      leader_entry = std::make_shared<InFlightEntry>();
+      in_flight_.emplace(key, leader_entry);
     }
   }
 
-  auto pass = builder.Build(GetDevice());
-  if (!pass) {
+  if (wait_entry) {
+    TRACE_EVENT0("impeller", "RenderPassCacheVK::WaitInFlight");
+    wait_entry->done.Wait();
+    return wait_entry->pass;
+  }
+
+  SharedHandleVK<vk::RenderPass> shared_pass;
+  {
+    TRACE_EVENT0("impeller", "vkCreateRenderPass");
+    auto pass = builder.Build(device_holder->GetDevice());
+    if (pass) {
+      if (!debug_label.empty()) {
+        ContextVK::SetDebugName(device_holder->GetDevice(), pass.get(),
+                                debug_label);
+      }
+      shared_pass = MakeSharedVK(std::move(pass), device_holder);
+    }
+  }
+
+  leader_entry->pass = shared_pass;
+  {
+    Lock lock(mutex_);
+    in_flight_.erase(key);
+    if (shared_pass && !cleared_) {
+      auto [it, inserted] = cache_.emplace(key, shared_pass);
+      shared_pass = it->second;
+      leader_entry->pass = shared_pass;
+    }
+  }
+  leader_entry->done.Signal();
+  return shared_pass;
+}
+
+void RenderPassCacheVK::Clear() {
+  Lock lock(mutex_);
+  cleared_ = true;
+  cache_.clear();
+}
+
+SharedHandleVK<vk::RenderPass> ContextVK::GetOrCreateRenderPass(
+    const RenderPassBuilderVK& builder,
+    std::string_view debug_label) const {
+  if (!render_pass_cache_) {
     return {};
   }
-  if (!debug_label.empty()) {
-    SetDebugName(pass.get(), debug_label);
-  }
-  auto shared_pass = MakeSharedVK(std::move(pass), GetDeviceHolder());
-  if (cacheable) {
-    Lock lock(render_pass_cache_mutex_);
-    auto [it, inserted] = render_pass_cache_.emplace(key, shared_pass);
-    return it->second;
-  }
-  return shared_pass;
+  return render_pass_cache_->GetOrCreate(GetDeviceHolder(), builder,
+                                         debug_label);
 }
 
 // Pre-connect Android's Gralloc Allocator/Mapper HAL and pre-build+cache both

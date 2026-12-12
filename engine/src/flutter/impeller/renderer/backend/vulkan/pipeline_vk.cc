@@ -16,6 +16,7 @@
 #include "impeller/renderer/backend/vulkan/sampler_vk.h"
 #include "impeller/renderer/backend/vulkan/shader_function_vk.h"
 #include "impeller/renderer/backend/vulkan/vertex_descriptor_vk.h"
+#include "impeller/renderer/render_target.h"
 #include "third_party/abseil-cpp/absl/status/statusor.h"
 #include "third_party/abseil-cpp/absl/strings/str_cat.h"
 
@@ -126,50 +127,70 @@ static void ReportPipelineCreationFeedback(
 /// spec:
 /// https://www.khronos.org/registry/vulkan/specs/1.3-extensions/html/chap8.html#renderpass-compatibility
 ///
-static vk::UniqueRenderPass CreateCompatRenderPassForPipeline(
-    const vk::Device& device,
+static SharedHandleVK<vk::RenderPass> GetOrCreateCompatRenderPassForPipeline(
+    const std::shared_ptr<DeviceHolderVK>& device_holder,
+    const std::shared_ptr<RenderPassCacheVK>& render_pass_cache,
     const PipelineDescriptor& desc,
     bool enable_input_attachments) {
   RenderPassBuilderVK builder;
   builder.SetEnableInputAttachments(enable_input_attachments);
 
+  const SampleCount sample_count = desc.GetSampleCount();
+  const bool is_msaa = sample_count == SampleCount::kCount4;
+  const StoreAction color_store_action =
+      is_msaa ? StoreAction::kMultisampleResolve : StoreAction::kStore;
+
   for (const auto& [bind_point, color] : desc.GetColorAttachmentDescriptors()) {
-    builder.SetColorAttachment(bind_point,             //
-                               color.format,           //
-                               desc.GetSampleCount(),  //
-                               LoadAction::kDontCare,  //
-                               StoreAction::kDontCare  //
+    builder.SetColorAttachment(
+        bind_point,                                      //
+        color.format,                                    //
+        sample_count,                                    //
+        LoadAction::kClear,                              //
+        color_store_action,                              //
+        /*current_layout=*/vk::ImageLayout::eUndefined,  //
+        /*is_swapchain=*/is_msaa && bind_point == 0u     //
     );
   }
 
+  const auto& stencil_config = RenderTarget::kDefaultStencilAttachmentConfig;
   if (auto depth = desc.GetDepthStencilAttachmentDescriptor();
       depth.has_value()) {
     builder.SetDepthStencilAttachment(desc.GetDepthPixelFormat(),  //
-                                      desc.GetSampleCount(),       //
-                                      LoadAction::kDontCare,       //
-                                      StoreAction::kDontCare       //
+                                      sample_count,                //
+                                      stencil_config.load_action,  //
+                                      stencil_config.store_action  //
     );
   } else if (desc.HasStencilAttachmentDescriptors()) {
     builder.SetStencilAttachment(desc.GetStencilPixelFormat(),  //
-                                 desc.GetSampleCount(),         //
-                                 LoadAction::kDontCare,         //
-                                 StoreAction::kDontCare         //
+                                 sample_count,                  //
+                                 stencil_config.load_action,    //
+                                 stencil_config.store_action    //
     );
   }
 
-  auto pass = builder.Build(device);
+  std::string debug_label;
+#ifdef IMPELLER_DEBUG
+  debug_label = absl::StrCat("Compat Render Pass: ", desc.GetLabel());
+#endif  // IMPELLER_DEBUG
+
+  SharedHandleVK<vk::RenderPass> pass;
+  if (render_pass_cache) {
+    pass = render_pass_cache->GetOrCreate(device_holder, builder, debug_label);
+  } else {
+    auto unique_pass = builder.Build(device_holder->GetDevice());
+    if (unique_pass) {
+      if (!debug_label.empty()) {
+        ContextVK::SetDebugName(device_holder->GetDevice(), unique_pass.get(),
+                                debug_label);
+      }
+      pass = MakeSharedVK(std::move(unique_pass), device_holder);
+    }
+  }
   if (!pass) {
     VALIDATION_LOG << "Failed to create render pass for pipeline: "
                    << desc.GetLabel();
     return {};
   }
-
-#ifdef IMPELLER_DEBUG
-  ContextVK::SetDebugName(
-      device, pass.get(),
-      absl::StrCat("Compat Render Pass: ", desc.GetLabel()));
-#endif  // IMPELLER_DEBUG
-
   return pass;
 }
 
@@ -511,12 +532,15 @@ std::unique_ptr<PipelineVK> PipelineVK::Create(
     return nullptr;
   }
 
+  const auto& pipeline_library_vk = PipelineLibraryVK::Cast(*library);
   const auto* caps = pso_cache->GetCapabilities();
   const bool enable_input_attachments =
       (!caps || caps->SupportsFramebufferFetch()) &&
       desc.UsesInputAttachments();
-  vk::UniqueRenderPass render_pass = CreateCompatRenderPassForPipeline(
-      device_holder->GetDevice(), desc, enable_input_attachments);
+  SharedHandleVK<vk::RenderPass> render_pass =
+      GetOrCreateCompatRenderPassForPipeline(
+          device_holder, pipeline_library_vk.GetRenderPassCache(), desc,
+          enable_input_attachments);
   if (!render_pass) {
     VALIDATION_LOG << "Could not create render pass for pipeline.";
     return nullptr;
@@ -524,7 +548,7 @@ std::unique_ptr<PipelineVK> PipelineVK::Create(
 
   absl::StatusOr<vk::UniquePipeline> pipeline =
       MakePipeline(desc, device_holder, pso_cache,
-                   pipeline_layout.value().get(), render_pass.get());
+                   pipeline_layout.value().get(), render_pass->Get());
   if (!pipeline.ok()) {
     return nullptr;
   }
@@ -552,7 +576,7 @@ PipelineVK::PipelineVK(std::weak_ptr<DeviceHolderVK> device_holder,
                        std::weak_ptr<PipelineLibrary> library,
                        const PipelineDescriptor& desc,
                        vk::UniquePipeline pipeline,
-                       vk::UniqueRenderPass render_pass,
+                       SharedHandleVK<vk::RenderPass> render_pass,
                        vk::UniquePipelineLayout layout,
                        vk::UniqueDescriptorSetLayout descriptor_set_layout,
                        PipelineKey pipeline_key,
@@ -572,7 +596,6 @@ PipelineVK::~PipelineVK() {
   if (auto device = device_holder_.lock(); !device) {
     descriptor_set_layout_.release();
     layout_.release();
-    render_pass_.release();
     pipeline_.release();
   }
 }
