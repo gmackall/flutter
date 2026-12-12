@@ -307,6 +307,53 @@ AppElfPlan DiscoverAppPlan(const std::string& lib_path) {
   return plan;
 }
 
+void PrefetchImpellerCaches() {
+  // Locate /data/user/<user_id>/<package>/cache/flutter.impeller.{vkcache,backend.cache}
+  // via /proc/self/cmdline (no JNI required).
+  int cmd_fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  if (cmd_fd < 0) {
+    return;
+  }
+  char pkg[256];
+  ssize_t n = read(cmd_fd, pkg, sizeof(pkg) - 1);
+  close(cmd_fd);
+  if (n <= 0) {
+    return;
+  }
+  pkg[n] = '\0';
+  // Strip any ":process_suffix" from the package name.
+  if (char* colon = std::strchr(pkg, ':')) {
+    *colon = '\0';
+  }
+  if (pkg[0] == '\0' || std::strchr(pkg, '/') != nullptr) {
+    return;
+  }
+
+  const unsigned int user_id = static_cast<unsigned int>(getuid()) / 100000u;
+  const std::string cache_dir =
+      "/data/user/" + std::to_string(user_id) + "/" + pkg + "/cache/";
+  constexpr size_t kMaxCacheBytes = 4 * 1024 * 1024;
+  static constexpr const char* kCacheFiles[] = {
+      "flutter.impeller.vkcache",
+      "flutter.impeller.backend.cache",
+  };
+  for (const char* name : kCacheFiles) {
+    const std::string path = cache_dir + name;
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      continue;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+      const size_t len =
+          std::min<size_t>(static_cast<size_t>(st.st_size), kMaxCacheBytes);
+      TRACE_EVENT0("flutter", "PrefetchImpellerCache");
+      ReadaheadFdChunked(fd, 0, len);
+    }
+    close(fd);
+  }
+}
+
 void PrefetchSystemRoboto() {
   constexpr size_t kMaxFontBytes = 2 * 1024 * 1024;
   static constexpr const char* kCandidates[] = {
@@ -366,13 +413,15 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
     size_t len = 0;
   };
   MemRange hot_text{};
+  MemRange pre_symbol_text{};
   MemRange tail_text{};
   std::array<MemRange, 2> rodata_ranges{};
   size_t rodata_count = 0;
 
-  constexpr size_t kHotTextBytes = 2560 * 1024;   // 2.5 MiB orderfile hot prefix
-  constexpr size_t kTailTextBytes = 3 * 1024 * 1024;
-  constexpr size_t kMaxRodataBytes = 4 * 1024 * 1024;
+  constexpr size_t kHotTextBytes = 2560 * 1024;    // 2.5 MiB hot prefix
+  constexpr size_t kMaxTailTextBytes = 12 * 1024 * 1024;  // cover full .text
+  constexpr size_t kMaxRodataBytes = 6 * 1024 * 1024;
+  constexpr size_t kEhFrameSkipBytes = 1536 * 1024;  // skip .eh_frame_hdr+.eh_frame
 
   // Locate .eh_frame_hdr so we skip unwinding tables (.eh_frame is ~1.2 MiB
   // immediately before .text and is never read during normal startup).
@@ -394,7 +443,8 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
       if (symbol_addr >= seg_start && symbol_addr < seg_end) {
         // Merged RX segment (default LLD layout on Android): bytes before
         // .eh_frame_hdr (or JNI_OnLoad) are .rodata (Impeller shaders, ICU/Skia
-        // tables); bytes starting at JNI_OnLoad are orderfile-packed hot .text.
+        // tables); bytes starting at JNI_OnLoad are hot .text, followed by
+        // remaining .text up to seg_end.
         const uintptr_t rodata_end =
             (eh_frame_addr > seg_start && eh_frame_addr < symbol_addr)
                 ? eh_frame_addr
@@ -404,16 +454,30 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
               seg_start,
               std::min<size_t>(rodata_end - seg_start, kMaxRodataBytes)};
         }
+        // In non-orderfile builds, executable .text may precede JNI_OnLoad
+        // after .eh_frame. Prefetch it with tail_text if substantial.
+        if (eh_frame_addr > seg_start &&
+            symbol_addr > eh_frame_addr + kEhFrameSkipBytes) {
+          const uintptr_t pre_start = eh_frame_addr + kEhFrameSkipBytes;
+          pre_symbol_text = {
+              pre_start,
+              std::min<size_t>(symbol_addr - pre_start, kMaxTailTextBytes)};
+        }
         const size_t avail_text = seg_end - symbol_addr;
         hot_text = {symbol_addr, std::min<size_t>(avail_text, kHotTextBytes)};
         if (avail_text > kHotTextBytes) {
           tail_text = {
               symbol_addr + kHotTextBytes,
-              std::min<size_t>(avail_text - kHotTextBytes, kTailTextBytes)};
+              std::min<size_t>(avail_text - kHotTextBytes, kMaxTailTextBytes)};
         }
       } else {
         hot_text = {seg_start,
                     std::min<size_t>(seg_end - seg_start, kHotTextBytes)};
+        if (seg_end - seg_start > kHotTextBytes) {
+          tail_text = {seg_start + kHotTextBytes,
+                       std::min<size_t>(seg_end - seg_start - kHotTextBytes,
+                                        kMaxTailTextBytes)};
+        }
       }
     } else if (rodata_count < rodata_ranges.size()) {
       rodata_ranges[rodata_count++] = {
@@ -426,7 +490,8 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
 
   const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
   std::string lib_path = dli.dli_fname ? dli.dli_fname : "";
-  std::thread([hot_text, tail_text, rodata_ranges, rodata_count, page_size,
+  std::thread([hot_text, pre_symbol_text, tail_text, rodata_ranges,
+               rodata_count, page_size,
                lib_path = std::move(lib_path)]() {
     prctl(PR_SET_NAME, "flutter-io-ra", 0, 0, 0);
     TRACE_EVENT0("flutter", "PrefetchColdIo");
@@ -434,7 +499,7 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
     AppElfPlan app_plan =
         !lib_path.empty() ? DiscoverAppPlan(lib_path) : AppElfPlan{};
 
-    // Priority 1: libapp.so .rodata (_kDartSnapshotData), needed ~6 ms later
+    // Priority 1: libapp.so .rodata (_kDartSnapshotData), needed ~4 ms later
     // by DartIsolate::PrewarmRootIsolate / ReadProgramSnapshot.
     if (app_plan.fd >= 0 && app_plan.rodata.len > 0u) {
       TRACE_EVENT0("flutter", "PrefetchLibAppRodata");
@@ -443,7 +508,8 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
     }
 
     // Priority 2: libflutter.so .rodata (Impeller shaders, icudtl.dat) and
-    // orderfile hot .text, needed ~8-20 ms later by impeller-prewar and Frame 1.
+    // hot .text prefix, needed ~4-12 ms later by FlutterMain::Init and
+    // impeller-prewarm.
     {
       TRACE_EVENT0("flutter", "PrefetchLibFlutterHot");
       for (size_t i = 0; i < rodata_count; ++i) {
@@ -453,14 +519,32 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
       MadviseWillNeedChunked(hot_text.addr, hot_text.len, page_size);
     }
 
-    // Priority 3: libapp.so .text (_kDartSnapshotText), needed ~20-40 ms later
+    // Priority 3: Impeller Vulkan pipeline cache & backend hint (~140 KB),
+    // needed immediately by impeller-prewarm before PSO creation.
+    PrefetchImpellerCaches();
+
+    // Priority 4: Complete remaining libflutter.so .text ahead of libapp.so
+    // .text so impeller-prewarm, Shell::Create, 1.raster, and io.worker
+    // never take synchronous faults in the tail of libflutter.so.
+    if (tail_text.len > 0 || pre_symbol_text.len > 0) {
+      TRACE_EVENT0("flutter", "PrefetchLibFlutterTail");
+      if (tail_text.len > 0) {
+        MadviseWillNeedChunked(tail_text.addr, tail_text.len, page_size);
+      }
+      if (pre_symbol_text.len > 0) {
+        MadviseWillNeedChunked(pre_symbol_text.addr, pre_symbol_text.len,
+                               page_size);
+      }
+    }
+
+    // Priority 5: libapp.so .text (_kDartSnapshotText), needed ~25-45 ms later
     // by DartIsolate::LoadLibraries and Animator::BeginFrame.
     if (app_plan.fd >= 0 && app_plan.text.len > 0u) {
       TRACE_EVENT0("flutter", "PrefetchLibAppText");
       ReadaheadFdChunked(app_plan.fd, app_plan.text.offset, app_plan.text.len);
     }
 
-    // Priority 4: Hot flutter_assets (MaterialIcons, FontManifest, AssetManifest)
+    // Priority 6: Hot flutter_assets (MaterialIcons, FontManifest, AssetManifest)
     // and system default Roboto font.
     if (app_plan.fd >= 0 && !app_plan.asset_ranges.empty()) {
       TRACE_EVENT0("flutter", "PrefetchFlutterAssetsApk");
@@ -477,11 +561,6 @@ void PrefetchFlutterHotPrefixAsync(void* symbol_in_self) {
     }
 
     PrefetchSystemRoboto();
-
-    // Priority 5: Remaining libflutter.so .text tail.
-    if (tail_text.len > 0) {
-      MadviseWillNeedChunked(tail_text.addr, tail_text.len, page_size);
-    }
   }).detach();
 }
 
