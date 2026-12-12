@@ -4,7 +4,10 @@
 
 #include "flutter/runtime/dart_snapshot.h"
 
+#include <mutex>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/native_library.h"
@@ -75,25 +78,60 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
   }
 
   // Look in application specified native library if specified.
+  // Cache resolved NativeLibrary handles by path so VM/Isolate data and
+  // instructions lookups don't repeat dlopen("libapp.so") 4x on startup.
+  static std::mutex& cached_libs_mutex = *new std::mutex();
+  static auto* cached_libs = new std::vector<
+      std::pair<std::string, fml::RefPtr<fml::NativeLibrary>>>();
   for (const std::string& path : native_library_paths) {
     if (path.empty()) {
       continue;
     }
-    auto native_library = fml::NativeLibrary::Create(path.c_str());
-    if (!native_library) {
-      auto directory = fml::paths::GetExecutableDirectoryPath();
-      if (directory.first) {
-        std::string path_relative_to_executable =
-            fml::paths::JoinPaths({directory.second, path});
-        native_library =
-            fml::NativeLibrary::Create(path_relative_to_executable.c_str());
-        if (!native_library) {
-          std::string path_relative_to_parent =
-              fml::paths::JoinPaths({directory.second, "..", path});
-          native_library =
-              fml::NativeLibrary::Create(path_relative_to_parent.c_str());
+    fml::RefPtr<fml::NativeLibrary> native_library;
+    {
+      std::lock_guard<std::mutex> lock(cached_libs_mutex);
+      for (const auto& entry : *cached_libs) {
+        if (entry.first == path) {
+          native_library = entry.second;
+          break;
         }
       }
+    }
+    if (!native_library) {
+      native_library = fml::NativeLibrary::Create(path.c_str());
+      if (!native_library) {
+        auto directory = fml::paths::GetExecutableDirectoryPath();
+        if (directory.first) {
+          std::string path_relative_to_executable =
+              fml::paths::JoinPaths({directory.second, path});
+          native_library =
+              fml::NativeLibrary::Create(path_relative_to_executable.c_str());
+          if (!native_library) {
+            std::string path_relative_to_parent =
+                fml::paths::JoinPaths({directory.second, "..", path});
+            native_library =
+                fml::NativeLibrary::Create(path_relative_to_parent.c_str());
+          }
+        }
+      }
+      if (native_library) {
+        std::lock_guard<std::mutex> lock(cached_libs_mutex);
+        if (cached_libs->size() < 8) {
+          bool already_cached = false;
+          for (const auto& entry : *cached_libs) {
+            if (entry.first == path) {
+              already_cached = true;
+              break;
+            }
+          }
+          if (!already_cached) {
+            cached_libs->emplace_back(path, native_library);
+          }
+        }
+      }
+    }
+    if (!native_library) {
+      continue;
     }
     auto symbol_mapping = std::make_unique<const fml::SymbolMapping>(
         native_library, native_library_symbol_name);
@@ -240,6 +278,15 @@ fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
     return nullptr;
   }
 
+  // Skip probing libvmservice_snapshot.so via dlopen() when the VM service is
+  // disabled (e.g., release builds) and the embedder provided no explicit
+  // VM-service snapshot mapping or library path.
+  if (!settings.enable_vm_service && !settings.vmservice_snapshot_data &&
+      !settings.vmservice_snapshot_instr &&
+      settings.vmservice_snapshot_library_path.empty()) {
+    return nullptr;
+  }
+
   std::vector<std::string> library_paths =
       settings.vmservice_snapshot_library_path;
   if (library_paths.empty()) {
@@ -258,6 +305,9 @@ fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
   std::shared_ptr<const fml::Mapping> snapshot_data =
       SearchMapping(settings.vmservice_snapshot_data, "", library_paths,
                     DartSnapshot::kIsolateDataSymbol, false);
+  if (!snapshot_data) {
+    return nullptr;
+  }
   std::shared_ptr<const fml::Mapping> snapshot_instructions =
       SearchMapping(settings.vmservice_snapshot_instr, "", library_paths,
                     DartSnapshot::kIsolateInstructionsSymbol, true);
