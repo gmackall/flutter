@@ -314,8 +314,7 @@ fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
   // disabled (e.g., release builds) and the embedder provided no explicit
   // VM-service snapshot mapping or library path.
   if (!settings.enable_vm_service && !settings.vmservice_snapshot_data &&
-      !settings.vmservice_snapshot_instr &&
-      settings.vmservice_snapshot_library_path.empty()) {
+      !settings.vmservice_snapshot_instr) {
     return nullptr;
   }
 
