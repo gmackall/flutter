@@ -18,6 +18,7 @@
 #include "flutter/common/constants.h"
 #include "flutter/common/graphics/persistent_cache.h"
 #include "flutter/fml/base32.h"
+#include "flutter/fml/closure.h"
 #include "flutter/fml/file.h"
 #include "flutter/fml/icu_util.h"
 #include "flutter/fml/log_settings.h"
@@ -1347,7 +1348,8 @@ void Shell::OnPlatformViewDestroyed() {
 }
 
 // |PlatformView::Delegate|
-bool Shell::OnPlatformViewEnsureFrameSubmitted() {
+bool Shell::OnPlatformViewEnsureFrameSubmitted(
+    const fml::closure& flush_tasks) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
@@ -1385,6 +1387,44 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted() {
   }
 
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewEnsureFrameSubmitted");
+
+  if (!flushing_for_ensure_frame_ && flush_tasks) {
+    auto weak_self = weak_factory_.GetWeakPtr();
+    flushing_for_ensure_frame_ = true;
+    fml::ScopedCleanupClosure reset_flushing([weak_self]() {
+      if (weak_self) {
+        weak_self->flushing_for_ensure_frame_ = false;
+      }
+    });
+    // Bounded drain so immediately-due Dart startup tasks (e.g. main(),
+    // runApp(), synchronous flutter/assets replies, and scheduleWarmUpFrame()
+    // timers just unpaused by ResumeWarmUpAfterFirstSurface()) execute within
+    // the same pre-draw pass instead of waiting for ALooper's timer_fd behind
+    // Choreographer#doFrame.
+    constexpr int kMaxFlushPasses = 6;
+    for (int pass = 0; pass < kMaxFlushPasses; ++pass) {
+      flush_tasks();
+      if (!weak_self || !engine_ ||
+          surface_frame_state_.load() != SurfaceFrameState::kAwaitingFrame ||
+          !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
+          Dart_CurrentIsolate() != nullptr) {
+        break;
+      }
+    }
+    if (!weak_self) {
+      return false;
+    }
+    if (surface_frame_state_.load() == SurfaceFrameState::kFrameSubmitted) {
+      return true;
+    }
+    if (!engine_ ||
+        surface_frame_state_.load() != SurfaceFrameState::kAwaitingFrame ||
+        !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
+        Dart_CurrentIsolate() != nullptr) {
+      return false;
+    }
+  }
+
   engine_->BeginScheduledFrameNow();
   return surface_frame_state_.load() == SurfaceFrameState::kFrameSubmitted;
 }

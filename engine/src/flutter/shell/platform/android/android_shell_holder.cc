@@ -502,6 +502,17 @@ void AndroidShellHolder::UpdateDisplayMetrics() {
   shell_->OnDisplayUpdates(std::move(displays));
 }
 
+bool AndroidShellHolder::EnsureFrameSubmitted() {
+  if (!IsValid() || !shell_ || !platform_view_) {
+    return false;
+  }
+  return platform_view_->EnsureFrameSubmitted([]() {
+    if (fml::MessageLoop::IsInitializedForCurrentThread()) {
+      fml::MessageLoop::GetCurrent().RunExpiredTasksNow();
+    }
+  });
+}
+
 bool AndroidShellHolder::IsSurfaceControlEnabled() {
   return GetPlatformView()->IsSurfaceControlEnabled();
 }

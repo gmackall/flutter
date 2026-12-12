@@ -116,7 +116,10 @@ class PlatformView {
     /// @return     Whether a frame has been submitted for rasterization since
     ///             the rendering surface was created.
     ///
-    virtual bool OnPlatformViewEnsureFrameSubmitted() { return false; }
+    virtual bool OnPlatformViewEnsureFrameSubmitted(
+        const fml::closure& flush_tasks = {}) {
+      return false;
+    }
 
     /// @brief  Allocate resources for a new non-implicit view and inform
     ///         Dart about the view, and on success, schedules a new frame.
@@ -673,7 +676,7 @@ class PlatformView {
   /// @return     Whether a frame has been submitted for rasterization since
   ///             the rendering surface was created.
   ///
-  bool EnsureFrameSubmitted();
+  bool EnsureFrameSubmitted(const fml::closure& flush_tasks = {});
 
   /// @brief  Used by embedders to notify the shell of a new non-implicit view.
   ///

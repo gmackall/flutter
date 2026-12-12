@@ -618,9 +618,7 @@ static void ScheduleFrame(JNIEnv* env, jobject jcaller, jlong shell_holder) {
 static jboolean EnsureFrameSubmitted(JNIEnv* env,
                                      jobject jcaller,
                                      jlong shell_holder) {
-  return ANDROID_SHELL_HOLDER->GetPlatformView()->EnsureFrameSubmitted()
-             ? JNI_TRUE
-             : JNI_FALSE;
+  return ANDROID_SHELL_HOLDER->EnsureFrameSubmitted() ? JNI_TRUE : JNI_FALSE;
 }
 
 static void InvokePlatformMessageResponseCallback(JNIEnv* env,

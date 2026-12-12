@@ -556,6 +556,7 @@ class Shell final : public PlatformView::Delegate,
   };
   std::atomic<SurfaceFrameState> surface_frame_state_ =
       SurfaceFrameState::kNoSurface;
+  bool flushing_for_ensure_frame_ = false;
 
   std::mutex waiting_for_first_frame_mutex_;
   // Guarded by waiting_for_first_frame_mutex_.
@@ -659,7 +660,8 @@ class Shell final : public PlatformView::Delegate,
   void OnPlatformViewScheduleFrame() override;
 
   // |PlatformView::Delegate|
-  bool OnPlatformViewEnsureFrameSubmitted() override;
+  bool OnPlatformViewEnsureFrameSubmitted(
+      const fml::closure& flush_tasks = {}) override;
 
   // |PlatformView::Delegate|
   void OnPlatformViewAddView(int64_t view_id,
