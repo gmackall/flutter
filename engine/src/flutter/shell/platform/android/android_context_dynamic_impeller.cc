@@ -5,18 +5,31 @@
 #include "flutter/shell/platform/android/android_context_dynamic_impeller.h"
 
 #include <android/api-level.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
+#include <atomic>
+#include <charconv>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
 
 #include "flutter/fml/cpu_affinity.h"
+#include "flutter/fml/file.h"
+#include "flutter/fml/mapping.h"
+#include "flutter/fml/paths.h"
 #include "flutter/fml/thread.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/impeller/base/validation.h"
 #include "flutter/shell/platform/android/android_shell_holder.h"
+#include "flutter/shell/version/version.h"
 #include "shell/platform/android/android_rendering_selector.h"
 
 namespace fs = std::filesystem;
@@ -83,10 +96,214 @@ static bool IsKnownBadSOC(std::string_view hardware) {
   return false;
 }
 
+// Toggle for background impeller-prewarm thread ablation (R4-B).
+static constexpr bool kEnableImpellerContextPrewarm = true;
+
+static constexpr const char* kBackendCacheFileName =
+    "flutter.impeller.backend.cache";
+
+static void AppendSanitizedField(std::string* out, std::string_view value) {
+  for (char c : value) {
+    if (c == '|' || c == '\n' || c == '\r') {
+      out->push_back('_');
+    } else {
+      out->push_back(c);
+    }
+  }
+  out->push_back('|');
+}
+
+static void AppendSystemPropField(std::string* out, const char* prop_name) {
+  char value[PROP_VALUE_MAX] = {};
+  const int len = __system_property_get(prop_name, value);
+  AppendSanitizedField(
+      out, len > 0 ? std::string_view(value, static_cast<size_t>(len))
+                   : std::string_view());
+}
+
+static std::string BuildBackendCacheKey(
+    int api_level,
+    const AndroidContext::ContextSettings& settings) {
+  std::string key = "v2|";
+  const char* engine_version = GetFlutterEngineVersion();
+  AppendSanitizedField(&key, engine_version ? engine_version : "");
+  AppendSystemPropField(&key, "ro.build.fingerprint");
+  AppendSystemPropField(&key, "ro.vendor.build.fingerprint");
+  AppendSystemPropField(&key, "ro.gfx.driver.0");
+  AppendSystemPropField(&key, "ro.gfx.driver.1");
+  key += std::to_string(api_level);
+  key += settings.impeller_flags.use_sdfs ? "|1" : "|0";
+  key += settings.enable_surface_control ? "|1" : "|0";
+#if FLUTTER_RUNTIME_MODE == FLUTTER_RUNTIME_MODE_DEBUG
+  key += settings.enable_validation ? "|1|" : "|0|";
+#else
+  key += "|0|";
+#endif
+  return key;
+}
+
+template <typename IntT>
+static bool ParseExactInt(std::string_view sv, IntT* out) {
+  if (sv.empty()) {
+    return false;
+  }
+  const char* begin = sv.data();
+  const char* end = begin + sv.size();
+  auto [ptr, ec] = std::from_chars(begin, end, *out);
+  return ec == std::errc() && ptr == end;
+}
+
+static bool VerifyIcdLine(std::string_view line) {
+  constexpr std::string_view kPrefix = "icd|";
+  if (line.size() <= kPrefix.size() ||
+      line.compare(0, kPrefix.size(), kPrefix) != 0) {
+    return false;
+  }
+  line.remove_prefix(kPrefix.size());
+  std::string_view parts[5];
+  for (int i = 0; i < 4; ++i) {
+    const size_t sep = line.find('|');
+    if (sep == std::string_view::npos) {
+      return false;
+    }
+    parts[i] = line.substr(0, sep);
+    line.remove_prefix(sep + 1);
+  }
+  if (line.find('|') != std::string_view::npos) {
+    return false;
+  }
+  parts[4] = line;
+  if (parts[0].empty() || parts[0].front() != '/') {
+    return false;
+  }
+  uint64_t expected_ino = 0;
+  uint64_t expected_size = 0;
+  int64_t expected_sec = 0;
+  int64_t expected_nsec = 0;
+  if (!ParseExactInt(parts[1], &expected_ino) ||
+      !ParseExactInt(parts[2], &expected_size) ||
+      !ParseExactInt(parts[3], &expected_sec) ||
+      !ParseExactInt(parts[4], &expected_nsec)) {
+    return false;
+  }
+  std::string path(parts[0]);
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return false;
+  }
+  return static_cast<uint64_t>(st.st_ino) == expected_ino &&
+         static_cast<uint64_t>(st.st_size) == expected_size &&
+         static_cast<int64_t>(st.st_mtim.tv_sec) == expected_sec &&
+         static_cast<int64_t>(st.st_mtim.tv_nsec) == expected_nsec;
+}
+
+// Returns std::nullopt on cache miss/mismatch, true if Vulkan was cached,
+// false if OpenGLES fallback was cached (after verifying any recorded ICD
+// library stat() entries without loading libvulkan.so).
+static std::optional<bool> ReadCachedBackendChoice(
+    const std::string& cache_key) {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (!cache_dir.is_valid()) {
+    return std::nullopt;
+  }
+  auto mapping =
+      fml::FileMapping::CreateReadOnly(cache_dir, kBackendCacheFileName);
+  if (!mapping || !mapping->IsValid() || mapping->GetSize() > 4096u) {
+    return std::nullopt;
+  }
+  std::string_view content(reinterpret_cast<const char*>(mapping->GetMapping()),
+                           mapping->GetSize());
+  const size_t nl = content.find('\n');
+  if (nl == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const std::string_view header = content.substr(0, nl);
+  std::string_view rest = content.substr(nl + 1);
+  if (header == (cache_key + "VK")) {
+    return rest.empty() ? std::optional<bool>(true) : std::nullopt;
+  }
+  if (header != (cache_key + "GLES")) {
+    return std::nullopt;
+  }
+  size_t icd_count = 0;
+  constexpr size_t kMaxIcdEntries = 4u;
+  while (!rest.empty()) {
+    const size_t next_nl = rest.find('\n');
+    if (next_nl == std::string_view::npos || ++icd_count > kMaxIcdEntries) {
+      return std::nullopt;
+    }
+    if (!VerifyIcdLine(rest.substr(0, next_nl))) {
+      return std::nullopt;
+    }
+    rest.remove_prefix(next_nl + 1);
+  }
+  return icd_count > 0u ? std::optional<bool>(false) : std::nullopt;
+}
+
+static void WriteBackendCacheChoice(const std::string& cache_key,
+                                    bool use_vulkan,
+                                    const std::string& icd_fingerprint) {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (!cache_dir.is_valid()) {
+    return;
+  }
+  // Write via temp file + atomic rename WITHOUT fsync(). This file is a tiny
+  // regenerable backend hint; fml::WriteAtomically() triggers an f2fs
+  // checkpoint (::fsync) that stalls cold startup by 15-25 ms.
+  std::string payload = cache_key + (use_vulkan ? "VK\n" : "GLES\n");
+  if (!use_vulkan) {
+    payload += icd_fingerprint;
+  }
+  static std::atomic<uint64_t> tmp_counter{0};
+  const std::string tmp_name =
+      std::string(kBackendCacheFileName) + ".tmp." +
+      std::to_string(::getpid()) + "." +
+      std::to_string(tmp_counter.fetch_add(1, std::memory_order_relaxed));
+  const int dir_fd = cache_dir.get();
+  const int fd = ::openat(dir_fd, tmp_name.c_str(),
+                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return;
+  }
+  const char* data = payload.data();
+  size_t remaining = payload.size();
+  bool ok = true;
+  while (remaining > 0) {
+    const ssize_t written = ::write(fd, data, remaining);
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    data += written;
+    remaining -= static_cast<size_t>(written);
+  }
+  if (::close(fd) != 0) {
+    ok = false;
+  }
+  if (!ok || ::renameat(dir_fd, tmp_name.c_str(), dir_fd,
+                        kBackendCacheFileName) != 0) {
+    ::unlinkat(dir_fd, tmp_name.c_str(), 0);
+  }
+}
+
+static void RemoveBackendCacheChoice() {
+  auto cache_dir = fml::paths::GetCachesDirectory();
+  if (cache_dir.is_valid()) {
+    ::unlinkat(cache_dir.get(), kBackendCacheFileName, 0);
+  }
+}
+
 static std::shared_ptr<AndroidContextVKImpeller>
 GetActualRenderingAPIForImpeller(
     int api_level,
-    const AndroidContext::ContextSettings& settings) {
+    const AndroidContext::ContextSettings& settings,
+    bool* is_deterministic_rejection,
+    std::string* icd_fingerprint) {
+  *is_deterministic_rejection = false;
+  icd_fingerprint->clear();
   // Compared against the vendor partition's API level. Devices rarely rebuild
   // their vendor partition, so MediaTek devices that launched on API 31 keep
   // reporting it after OS updates. Many of those work with Vulkan, see
@@ -158,6 +375,8 @@ GetActualRenderingAPIForImpeller(
   if (!vulkan_backend->IsValid()) {
     FML_LOG(INFO)
         << "Could not create a Vulkan context, falling back to OpenGLES.";
+    *is_deterministic_rejection = vulkan_backend->IsDeterministicRejection();
+    *icd_fingerprint = vulkan_backend->GetVulkanIcdFingerprint();
     return nullptr;
   }
   return vulkan_backend;
@@ -243,6 +462,9 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
     int api_level,
     const AndroidContext::ContextSettings& settings,
     fml::RefPtr<fml::TaskRunner> prewarm_io_task_runner) {
+  if (!kEnableImpellerContextPrewarm) {
+    return;
+  }
   PrewarmState& state = GetPrewarmState();
   {
     std::scoped_lock lock(state.mutex);
@@ -265,16 +487,24 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
     }
 
     TRACE_EVENT0("flutter", "PrewarmImpellerContext");
-    std::shared_ptr<AndroidContextVKImpeller> vk_ctx =
-        GetActualRenderingAPIForImpeller(api_level, settings);
+    const std::string cache_key = BuildBackendCacheKey(api_level, settings);
+    const std::optional<bool> cached_vk = ReadCachedBackendChoice(cache_key);
+    std::optional<bool> backend_to_cache;
+    std::string icd_fingerprint;
+    bool cached_gles_failed = false;
 
+    std::shared_ptr<AndroidContextVKImpeller> vk_ctx;
     std::shared_ptr<AndroidContextGLImpeller> gl_ctx;
     std::unique_ptr<impeller::egl::Display> egl_disp;
     std::shared_ptr<SwappableBasicTaskRunner> swappable_io_runner;
-    if (!vk_ctx) {
+
+    auto try_create_gl = [&]() -> bool {
       TRACE_EVENT0("flutter", "PrewarmGLImpellerContext");
       auto display = std::make_unique<impeller::egl::Display>();
-      if (display && display->IsValid() && prewarm_io_task_runner) {
+      if (!display || !display->IsValid()) {
+        return false;
+      }
+      if (prewarm_io_task_runner) {
         swappable_io_runner =
             std::make_shared<SwappableBasicTaskRunner>(prewarm_io_task_runner);
         auto candidate_gl = std::make_shared<AndroidContextGLImpeller>(
@@ -283,12 +513,40 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
         if (candidate_gl && candidate_gl->IsValid() &&
             candidate_gl->GetImpellerContext()) {
           gl_ctx = std::move(candidate_gl);
-        } else {
-          swappable_io_runner->Cancel();
-          swappable_io_runner.reset();
+          return true;
         }
-      } else {
-        egl_disp = std::move(display);
+        swappable_io_runner->Cancel();
+        swappable_io_runner.reset();
+        return false;
+      }
+      egl_disp = std::move(display);
+      return true;
+    };
+
+    auto run_live_probe = [&]() {
+      bool deterministic_rejection = false;
+      vk_ctx = GetActualRenderingAPIForImpeller(
+          api_level, settings, &deterministic_rejection, &icd_fingerprint);
+      if (vk_ctx) {
+        if (!cached_vk.has_value() || !*cached_vk) {
+          backend_to_cache = true;
+        }
+      } else if (deterministic_rejection && !cached_gles_failed) {
+        backend_to_cache = false;
+      }
+    };
+
+    if (cached_vk.has_value() && !*cached_vk) {
+      if (!try_create_gl()) {
+        // Self-heal stale/broken cached GLES selection via live probe.
+        cached_gles_failed = true;
+        RemoveBackendCacheChoice();
+        run_live_probe();
+      }
+    } else {
+      run_live_probe();
+      if (!vk_ctx) {
+        try_create_gl();
       }
     }
 
@@ -305,6 +563,12 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
       }
     }
     s.ready.Signal();
+
+    if (backend_to_cache.has_value()) {
+      fml::RequestAffinity(fml::CpuAffinity::kEfficiency);
+      ::setpriority(PRIO_PROCESS, 0, 10);
+      WriteBackendCacheChoice(cache_key, *backend_to_cache, icd_fingerprint);
+    }
 
     // Auto-reclaim prewarmed GPU resources & ThreadHost after 5s if unclaimed.
     if (s.done_with_slot.WaitWithTimeout(fml::TimeDelta::FromSeconds(5))) {
@@ -452,8 +716,39 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
   }
 
   if (!vk_context_ && !gl_context_ && !prewarmed_egl_display) {
-    vk_context_ = GetActualRenderingAPIForImpeller(
-        android_get_device_api_level(), settings_);
+    const int api_level = android_get_device_api_level();
+    const std::string cache_key = BuildBackendCacheKey(api_level, settings_);
+    const std::optional<bool> cached_vk = ReadCachedBackendChoice(cache_key);
+    bool cached_gles_failed = false;
+    auto run_live_probe = [&]() {
+      bool deterministic_rejection = false;
+      std::string icd_fingerprint;
+      vk_context_ = GetActualRenderingAPIForImpeller(
+          api_level, settings_, &deterministic_rejection, &icd_fingerprint);
+      if (vk_context_) {
+        if (!cached_vk.has_value() || !*cached_vk) {
+          WriteBackendCacheChoice(cache_key, /*use_vulkan=*/true, "");
+        }
+      } else if (deterministic_rejection && !cached_gles_failed) {
+        WriteBackendCacheChoice(cache_key, /*use_vulkan=*/false,
+                                icd_fingerprint);
+      }
+    };
+    if (cached_vk.has_value() && !*cached_vk) {
+      gl_context_ = std::make_shared<AndroidContextGLImpeller>(
+          std::make_unique<impeller::egl::Display>(),
+          settings_.enable_gpu_tracing, settings_.impeller_flags,
+          io_task_runner_);
+      if (!gl_context_ || !gl_context_->IsValid()) {
+        // Self-heal stale/broken cached GLES selection via live probe.
+        cached_gles_failed = true;
+        RemoveBackendCacheChoice();
+        gl_context_.reset();
+        run_live_probe();
+      }
+    } else {
+      run_live_probe();
+    }
   }
   if (!vk_context_ && !gl_context_) {
     gl_context_ = std::make_shared<AndroidContextGLImpeller>(
@@ -471,6 +766,13 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
 #endif
   // Publish the backend selection to any thread blocked in |WaitForSetup|.
   setup_complete_.Signal();
+}
+
+void AndroidContextDynamicImpeller::StartWarmingDefaultPipelines(
+    const fml::RefPtr<fml::TaskRunner>& raster_task_runner) {
+  if (gl_context_) {
+    gl_context_->StartWarmingDefaultPipelines(raster_task_runner);
+  }
 }
 
 void AndroidContextDynamicImpeller::WaitForSetup() const {

@@ -136,9 +136,10 @@ bool AndroidSurfaceGLImpeller::IsValid() const {
 std::unique_ptr<Surface> AndroidSurfaceGLImpeller::CreateGPUSurface(
     GrDirectContext* gr_context) {
   auto surface = std::make_unique<GPUSurfaceGLImpeller>(
-      this,                                    // delegate
-      android_context_->GetImpellerContext(),  // context
-      true                                     // render to surface
+      this,                                      // delegate
+      android_context_->GetImpellerContext(),    // context
+      true,                                      // render to surface
+      android_context_->TakePrewarmedAiksContext()  // prewarmed AiksContext
   );
   if (!surface->IsValid()) {
     return nullptr;
@@ -154,8 +155,16 @@ void AndroidSurfaceGLImpeller::TeardownOnScreenContext() {
 
 // |AndroidSurface|
 bool AndroidSurfaceGLImpeller::OnScreenSurfaceResize(const DlISize& size) {
-  // The size is unused. It was added only for iOS where the sizes were
-  // necessary to re-create auxiliary buffers (stencil, depth, etc.).
+  // Android always delivers surfaceChanged immediately after surfaceCreated
+  // with the exact dimensions the EGLSurface was just created with. Skip
+  // destroying and recreating the EGLSurface when its size already matches
+  // (matching AndroidSurfaceGLSkia::OnScreenSurfaceResize).
+  if (onscreen_surface_ && onscreen_surface_->IsValid()) {
+    const auto [current_width, current_height] = onscreen_surface_->GetSize();
+    if (current_width == size.width && current_height == size.height) {
+      return true;
+    }
+  }
   return RecreateOnscreenSurfaceAndMakeOnscreenContextCurrent();
 }
 

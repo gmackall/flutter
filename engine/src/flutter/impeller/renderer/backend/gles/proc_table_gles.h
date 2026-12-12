@@ -273,7 +273,10 @@ void(glDepthRange)(GLdouble n, GLdouble f);
   PROC(VertexAttribIPointer);              \
   PROC(VertexAttribDivisor);               \
   PROC(DrawArraysInstanced);               \
-  PROC(DrawElementsInstanced);
+  PROC(DrawElementsInstanced);             \
+  PROC(GetProgramBinary);                  \
+  PROC(ProgramBinary);                     \
+  PROC(ProgramParameteri);
 
 // 3D texture entry points, used by 2D array textures. These are core on
 // GL/GLES 3.0 and also reachable below it: desktop GL 2.x exposes these exact

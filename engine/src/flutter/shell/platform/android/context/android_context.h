@@ -93,7 +93,7 @@ class AndroidContext {
   ///                                 requested on, where the surfaces'
   ///                                 ContentContexts later look them up.
   ///
-  void StartWarmingDefaultPipelines(
+  virtual void StartWarmingDefaultPipelines(
       const fml::RefPtr<fml::TaskRunner>& raster_task_runner);
 
  protected:

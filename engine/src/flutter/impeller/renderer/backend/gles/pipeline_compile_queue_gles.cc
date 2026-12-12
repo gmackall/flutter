@@ -13,19 +13,22 @@ namespace impeller {
 
 std::shared_ptr<PipelineCompileQueueGLES> PipelineCompileQueueGLES::Create(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-    size_t max_active_jobs) {
+    size_t max_active_jobs,
+    std::function<void()> on_idle) {
   if (!worker_task_runner || max_active_jobs == 0) {
     return nullptr;
   }
   return std::shared_ptr<PipelineCompileQueueGLES>(new PipelineCompileQueueGLES(
-      std::move(worker_task_runner), max_active_jobs));
+      std::move(worker_task_runner), max_active_jobs, std::move(on_idle)));
 }
 
 PipelineCompileQueueGLES::PipelineCompileQueueGLES(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
-    size_t max_active_jobs)
+    size_t max_active_jobs,
+    std::function<void()> on_idle)
     : worker_task_runner_(std::move(worker_task_runner)),
-      max_active_jobs_(max_active_jobs) {}
+      max_active_jobs_(max_active_jobs),
+      on_idle_(std::move(on_idle)) {}
 
 PipelineCompileQueueGLES::~PipelineCompileQueueGLES() {
   // Tasks already posted to the worker only hold a weak reference to the queue
@@ -133,6 +136,7 @@ void PipelineCompileQueueGLES::ScheduleRun() {
 void PipelineCompileQueueGLES::Run() {
   ActiveJobMap::iterator active_job;
   bool should_start = false;
+  bool became_idle = false;
   {
     Lock lock(mutex_);
     if (ActiveJobMap::iterator awaited_job = FindAwaitedActiveJob();
@@ -150,8 +154,14 @@ void PipelineCompileQueueGLES::Run() {
     } else {
       // No work remains; stop processing until a new job is posted.
       is_processing_ = false;
-      return;
+      became_idle = true;
     }
+  }
+  if (became_idle) {
+    if (on_idle_) {
+      on_idle_();
+    }
+    return;
   }
   // Only this method adds or removes active jobs, so the iterator remains
   // valid while the job is started or finished outside of the lock.

@@ -71,6 +71,10 @@ class AndroidContextDynamicImpeller : public AndroidContext {
   // |AndroidContext|
   void SetupImpellerContext() override;
 
+  // |AndroidContext|
+  void StartWarmingDefaultPipelines(
+      const fml::RefPtr<fml::TaskRunner>& raster_task_runner) override;
+
   /// @brief Starts one-shot background pre-creation of the Impeller Vulkan
   ///        or OpenGLES context before Shell::Create runs.
   static void PrewarmImpellerContext(
