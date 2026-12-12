@@ -157,7 +157,7 @@ public final class StartupSettingsPrefetcher {
     final int prevPriority = Process.getThreadPriority(Process.myTid());
     try (TraceSection e = TraceSection.scoped("StartupSettingsPrefetcher#fetchSnapshot")) {
       try {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+        Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
       } catch (Throwable ignored) {
       }
       AccessibilityManager am =

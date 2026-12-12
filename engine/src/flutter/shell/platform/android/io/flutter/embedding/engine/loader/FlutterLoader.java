@@ -216,6 +216,14 @@ public class FlutterLoader {
           new Callable<InitResult>() {
             @Override
             public InitResult call() {
+              int prevPriority = Process.THREAD_PRIORITY_DEFAULT;
+              boolean priorityBoosted = false;
+              try {
+                prevPriority = Process.getThreadPriority(Process.myTid());
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                priorityBoosted = true;
+              } catch (Throwable ignored) {
+              }
               try (TraceSection e = TraceSection.scoped("FlutterLoader initTask")) {
                 ResourceExtractor resourceExtractor = initResources(appContext);
 
@@ -303,6 +311,13 @@ public class FlutterLoader {
                     PathUtils.getFilesDir(appContext),
                     PathUtils.getCacheDirectory(appContext),
                     PathUtils.getDataDirectory(appContext));
+              } finally {
+                if (priorityBoosted) {
+                  try {
+                    Process.setThreadPriority(prevPriority);
+                  } catch (Throwable ignored) {
+                  }
+                }
               }
             }
           };
