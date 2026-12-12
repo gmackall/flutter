@@ -41,6 +41,10 @@ PipelineCacheVK::PipelineCacheVK(std::shared_ptr<const Capabilities> caps,
 
   if (result == vk::Result::eSuccess) {
     cache_ = std::move(existing_cache);
+    if (existing_cache_data) {
+      Lock persist_lock(persist_mutex_);
+      persisted_cache_size_ = existing_cache_data->GetSize();
+    }
   } else {
     // Even though we perform consistency checks because we don't trust the
     // driver, the driver may have additional information that may cause it to
@@ -124,11 +128,51 @@ void PipelineCacheVK::PersistCacheToDisk() {
   if (!strong_device) {
     return;
   }
+  size_t current_data_size = 0u;
+  if (strong_device->GetDevice().getPipelineCacheData(
+          *cache_, &current_data_size, nullptr) == vk::Result::eSuccess) {
+    if (persisted_cache_size_ > 0u &&
+        current_data_size == persisted_cache_size_) {
+      return;
+    }
+  }
   const auto& vk_caps = CapabilitiesVK::Cast(*caps_);
-  PipelineCacheDataPersist(cache_directory_,                       //
-                           vk_caps.GetPhysicalDeviceProperties(),  //
-                           cache_                                  //
-  );
+  if (PipelineCacheDataPersist(cache_directory_,                       //
+                               vk_caps.GetPhysicalDeviceProperties(),  //
+                               cache_                                  //
+                               )) {
+    persisted_cache_size_ = current_data_size;
+  }
+}
+
+namespace {
+static constexpr const char* kStartupManifestFileName =
+    "flutter.impeller.f1pipelines";
+static constexpr size_t kMaxStartupManifestBytes = 64 * 1024;
+}  // namespace
+
+std::vector<uint8_t> PipelineCacheVK::LoadStartupManifest() const {
+  if (!cache_directory_.is_valid()) {
+    return {};
+  }
+  std::shared_ptr<fml::FileMapping> on_disk = fml::FileMapping::CreateReadOnly(
+      cache_directory_, kStartupManifestFileName);
+  if (!on_disk || on_disk->GetSize() == 0u ||
+      on_disk->GetSize() > kMaxStartupManifestBytes) {
+    return {};
+  }
+  const uint8_t* ptr = on_disk->GetMapping();
+  return std::vector<uint8_t>(ptr, ptr + on_disk->GetSize());
+}
+
+void PipelineCacheVK::PersistStartupManifest(const std::vector<uint8_t>& data) {
+  Lock persist_lock(persist_mutex_);
+  if (!cache_directory_.is_valid() || data.empty() ||
+      data.size() > kMaxStartupManifestBytes) {
+    return;
+  }
+  fml::NonOwnedMapping mapping(data.data(), data.size());
+  fml::WriteAtomically(cache_directory_, kStartupManifestFileName, mapping);
 }
 
 const CapabilitiesVK* PipelineCacheVK::GetCapabilities() const {
