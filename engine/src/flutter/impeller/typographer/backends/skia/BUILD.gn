@@ -20,5 +20,9 @@ impeller_component("typographer_skia_backend") {
     "//flutter/skia",
   ]
 
+  if (is_android) {
+    deps = [ "//flutter/third_party/freetype2" ]
+  }
+
   configs = [ "//build/config/compiler:optimize_speed" ]
 }
