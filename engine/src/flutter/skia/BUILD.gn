@@ -517,6 +517,7 @@ optional("gpu") {
 optional("jpeg_decode") {
   enabled = skia_use_libjpeg_turbo_decode
   public_defines = [ "SK_CODEC_DECODES_JPEG" ]
+  configs = [ "//build/config/compiler:optimize_speed" ]
 
   deps = [ "//flutter/third_party/libjpeg-turbo:libjpeg" ]
   sources = [
@@ -562,6 +563,7 @@ optional("png_decode_libpng") {
     "SK_CODEC_DECODES_ICO",
     "SK_CODEC_DECODES_PNG_WITH_LIBPNG",
   ]
+  configs = [ "//build/config/compiler:optimize_speed" ]
 
   deps = [ "//flutter/third_party/libpng" ]
   sources = [ "$_skia_root/src/codec/SkIcoCodec.cpp" ] + skia_codec_png_base +
@@ -584,6 +586,7 @@ optional("typeface_freetype") {
   enabled = skia_use_freetype
 
   public_defines = [ "SK_TYPEFACE_FACTORY_FREETYPE" ]
+  configs = [ "//build/config/compiler:optimize_speed" ]
   deps = [ "//flutter/third_party/freetype2" ]
   sources = skia_ports_freetype_sources
 }
@@ -591,6 +594,7 @@ optional("typeface_freetype") {
 optional("webp_decode") {
   enabled = skia_use_libwebp_decode
   public_defines = [ "SK_CODEC_DECODES_WEBP" ]
+  configs = [ "//build/config/compiler:optimize_speed" ]
 
   deps = [ "//flutter/third_party/libwebp" ]
   sources = [ "$_skia_root/src/codec/SkWebpCodec.cpp" ]

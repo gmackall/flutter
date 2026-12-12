@@ -1135,6 +1135,12 @@ config("default_optimization") {
 }
 
 config("optimize_speed") {
+  if (!is_debug && is_clang && is_android) {
+    cflags = [
+      "-O2",
+      "-mno-outline",
+    ]
+  }
 }
 
 # Symbols ----------------------------------------------------------------------

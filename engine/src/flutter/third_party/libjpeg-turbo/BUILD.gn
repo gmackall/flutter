@@ -96,7 +96,10 @@ config("libjpeg_config") {
 }
 
 static_library("simd") {
-  configs += [ ":libjpeg_config" ]
+  configs += [
+    ":libjpeg_config",
+    "//build/config/compiler:optimize_speed",
+  ]
 
   if (!is_win && current_cpu == "arm64") {
     sources = [
@@ -177,7 +180,10 @@ static_library("libjpeg") {
     "NO_GETENV",
   ]
 
-  configs += [ ":libjpeg_config" ]
+  configs += [
+    ":libjpeg_config",
+    "//build/config/compiler:optimize_speed",
+  ]
 
   public_configs = [ ":libjpeg_config" ]
 

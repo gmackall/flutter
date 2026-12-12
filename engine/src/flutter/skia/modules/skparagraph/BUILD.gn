@@ -26,6 +26,7 @@ skia_component("skparagraph") {
 
   # Opted out of check_includes, due to (logically) being part of skia.
   check_includes = false
+  configs = [ "//build/config/compiler:optimize_speed" ]
   public_configs = [ ":public_config" ]
   public = skparagraph_core_public
   sources = skparagraph_core_sources

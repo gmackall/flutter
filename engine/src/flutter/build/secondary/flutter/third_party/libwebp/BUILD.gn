@@ -28,7 +28,10 @@ source_set("libwebp_sse41") {
     "//flutter/third_party/libwebp/src",
     "//flutter/third_party/libwebp",
   ]
-  configs += [ ":libwebp_defines" ]
+  configs += [
+    ":libwebp_defines",
+    "//build/config/compiler:optimize_speed",
+  ]
   sources = [
     "//flutter/third_party/libwebp/src/dsp/alpha_processing_sse41.c",
     "//flutter/third_party/libwebp/src/dsp/dec_sse41.c",
@@ -56,7 +59,10 @@ source_set("libwebp") {
     deps += [ "//third_party/cpu_features:ndk_compat" ]
   }
 
-  configs += [ ":libwebp_defines" ]
+  configs += [
+    ":libwebp_defines",
+    "//build/config/compiler:optimize_speed",
+  ]
 
   sources = [
     "//flutter/third_party/libwebp/sharpyuv/sharpyuv.c",
