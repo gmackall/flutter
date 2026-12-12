@@ -42,6 +42,7 @@ import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -141,7 +142,8 @@ public class FlutterLoader {
 
   @VisibleForTesting boolean initialized = false;
   private static final AtomicBoolean hardwareBufferPrewarmStarted = new AtomicBoolean(false);
-  @Nullable private Settings settings;
+  private final Object initLock = new Object();
+  @Nullable private volatile Settings settings;
   private long initStartTimestampMillis;
   private FlutterApplicationInfo flutterApplicationInfo;
   private FlutterJNI flutterJNI;
@@ -190,14 +192,43 @@ public class FlutterLoader {
    * from {@link FlutterStartupPrewarmer} during application process birth.
    */
   void preloadAsync(@NonNull Context appContext) {
-    if (this.settings != null || !preloadStarted.compareAndSet(false, true)) {
-      return;
-    }
     final long preloadStartMillis = SystemClock.uptimeMillis();
-    preloadFuture =
-        executorService.submit(
-            () -> {
-              try (TraceSection e = TraceSection.scoped("FlutterLoader preloadAsync")) {
+    final FutureTask<InitResult> task = createPreloadTaskIfUnstarted(appContext, preloadStartMillis);
+    if (task != null) {
+      executorService.execute(task);
+    }
+  }
+
+  /**
+   * Runs the same one-shot pre-warming sequence as {@link #preloadAsync(Context)} synchronously on
+   * the caller's background worker thread, publishing {@link #preloadFuture} under {@link
+   * #initLock} before running so {@link #startInitialization(Context, Settings)} can adopt it
+   * without racing into duplicate initialization.
+   */
+  void preloadSyncIfUnstarted(@NonNull Context appContext) {
+    final long preloadStartMillis = SystemClock.uptimeMillis();
+    final FutureTask<InitResult> task = createPreloadTaskIfUnstarted(appContext, preloadStartMillis);
+    if (task != null) {
+      task.run();
+    }
+  }
+
+  @Nullable
+  private FutureTask<InitResult> createPreloadTaskIfUnstarted(
+      @NonNull Context appContext, long preloadStartMillis) {
+    synchronized (initLock) {
+      if (this.settings != null || !preloadStarted.compareAndSet(false, true)) {
+        return null;
+      }
+      final FutureTask<InitResult> task =
+          new FutureTask<>(() -> runPreloadTask(appContext, preloadStartMillis));
+      preloadFuture = task;
+      return task;
+    }
+  }
+
+  private InitResult runPreloadTask(@NonNull Context appContext, long preloadStartMillis) {
+    try (TraceSection e = TraceSection.scoped("FlutterLoader preloadAsync")) {
                 // Load libflutter.so FIRST on a high-priority thread so its INIT_ARRAY
                 // constructors finish before ActivityThread.activityStart() calls dlopen(),
                 // preventing bionic g_dl_mutex stalls on the main thread.
@@ -370,7 +401,6 @@ public class FlutterLoader {
                     preInitialized,
                     softwareRendering);
               }
-            });
   }
 
   private void loadNativeLibrary(
@@ -467,10 +497,16 @@ public class FlutterLoader {
       // Ensure that the context is actually the application context.
       final Context appContext = applicationContext.getApplicationContext();
 
-      this.settings = settings;
+      final Future<InitResult> existingPreload;
+      synchronized (initLock) {
+        if (this.settings != null) {
+          return;
+        }
+        this.settings = settings;
+        existingPreload = preloadFuture;
+      }
 
       initStartTimestampMillis = SystemClock.uptimeMillis();
-      final Future<InitResult> existingPreload = preloadFuture;
       if (existingPreload != null) {
         FlutterApplicationInfo preloaded = preloadedApplicationInfo;
         flutterApplicationInfo =

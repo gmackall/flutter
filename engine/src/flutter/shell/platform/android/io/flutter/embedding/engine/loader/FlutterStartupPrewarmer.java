@@ -6,10 +6,15 @@ package io.flutter.embedding.engine.loader;
 
 import static io.flutter.Build.API_LEVELS;
 
+import android.app.ActivityManager;
 import android.app.Application;
+import android.app.ApplicationStartInfo;
 import android.app.UiModeManager;
+import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
@@ -27,7 +32,10 @@ import android.view.textservice.TextServicesManager;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
+import androidx.annotation.VisibleForTesting;
 import io.flutter.FlutterInjector;
+import io.flutter.embedding.android.FlutterActivity;
+import io.flutter.embedding.android.FlutterEngineProvider;
 import io.flutter.embedding.android.WindowInfoRepositoryCallbackAdapterWrapper;
 import io.flutter.util.TraceSection;
 import java.util.List;
@@ -78,6 +86,11 @@ public final class FlutterStartupPrewarmer {
     }
   }
 
+  private static final int GATE_ALLOW = 1;
+  private static final int GATE_DENY = -1;
+  private static final int GATE_UNKNOWN = 0;
+
+  private static final AtomicBoolean attachDispatched = new AtomicBoolean(false);
   private static final AtomicBoolean started = new AtomicBoolean(false);
   private static final AtomicBoolean settingsConsumed = new AtomicBoolean(false);
   private static final AtomicBoolean inputPrewarmed = new AtomicBoolean(false);
@@ -105,8 +118,15 @@ public final class FlutterStartupPrewarmer {
   }
 
   /**
-   * Begins one-shot background pre-warming at application process attach time. Safe to call
-   * multiple times; skips if tests have installed a custom {@link FlutterInjector}.
+   * Begins one-shot background pre-warming at application process attach time if this process was
+   * started for a foreground Flutter activity launch. Safe to call multiple times; skips if tests
+   * have installed a custom {@link FlutterInjector}.
+   *
+   * <p>All Binder-backed gate checks (Direct Boot lock state, foreground activity start reason,
+   * add-to-app target activity inspection) run off the main thread on the Flutter executor so
+   * {@code bindApplication} incurs zero synchronous IPC overhead. Background starts (broadcast
+   * receivers, content providers, services, jobs, or native-only add-to-app activities) bail out
+   * before loading {@code libflutter.so} or starting the Dart VM / Impeller context.
    */
   public static void onApplicationAttach(@NonNull Context context) {
     if (FlutterInjector.isInstanceOverridden()) {
@@ -117,31 +137,143 @@ public final class FlutterStartupPrewarmer {
     if (Build.VERSION.SDK_INT >= API_LEVELS.API_28 && !Api28Impl.isMainProcess(appContext)) {
       return;
     }
-    // Skip pre-warming during Direct Boot while credential-encrypted storage is locked.
-    if (Build.VERSION.SDK_INT >= API_LEVELS.API_24 && !Api24Impl.isUserUnlocked(appContext)) {
+    if (!attachDispatched.compareAndSet(false, true)) {
       return;
     }
-    if (!started.compareAndSet(false, true)) {
-      return;
-    }
-    prewarmedAppContext = appContext;
 
     final ExecutorService executor = FlutterInjector.instance().executorService();
+    executor.execute(() -> runGatedPrewarm(appContext, executor));
+  }
 
-    // 1. Pre-boot FlutterLoader + libflutter.so + FlutterMain::Init + DartVM + Impeller Context.
-    FlutterInjector.instance().flutterLoader().preloadAsync(appContext);
+  @VisibleForTesting
+  static void runGatedPrewarm(@NonNull Context appContext, @NonNull ExecutorService executor) {
+    try (TraceSection e = TraceSection.scoped("FlutterStartupPrewarmer#runGatedPrewarm")) {
+      // Skip pre-warming during Direct Boot while credential-encrypted storage is locked.
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_24 && !Api24Impl.isUserUnlocked(appContext)) {
+        return;
+      }
+      // Only pre-warm for foreground Flutter activity launches; skip background starts
+      // (BroadcastReceiver, ContentProvider, Service, Job) and native-only add-to-app activities.
+      if (!isForegroundFlutterLaunch(appContext)) {
+        return;
+      }
+      if (!started.compareAndSet(false, true)) {
+        return;
+      }
+      prewarmedAppContext = appContext;
 
-    // 2. Pre-warm Jetpack WindowManager extensions off-thread only on foldable hardware with a
-    //    hinge sensor. On non-foldable devices, loading androidx.window.extensions.jar during
-    //    cold start holds ART's ClassLinker classes lock and stalls Activity.onCreate(); those
-    //    devices probe off-thread right after the first frame is displayed.
-    if (hasHardwareHingeSensor(appContext)) {
-      WindowInfoRepositoryCallbackAdapterWrapper.preload(appContext);
+      // 1. Pre-fetch synchronous Binder-backed settings (and foldable hinge probe) in parallel
+      //    with native library loading so FlutterView.attachToFlutterEngine / AccessibilityBridge
+      //    avoid main-thread Binder stalls.
+      settingsFuture = executor.submit(() -> prefetchSettingsAndAssets(appContext));
+
+      // 2. Pre-boot FlutterLoader + libflutter.so + FlutterMain::Init + DartVM + Impeller Context
+      //    directly on this worker thread (no extra thread handoff), synchronized against
+      //    FlutterLoader.startInitialization() to prevent duplicate init races.
+      FlutterInjector.instance().flutterLoader().preloadSyncIfUnstarted(appContext);
     }
+  }
 
-    // 3. Pre-fetch synchronous Binder-backed settings needed by FlutterView.attachToFlutterEngine
-    //    and AccessibilityBridge.
-    settingsFuture = executor.submit(() -> prefetchSettingsAndAssets(appContext));
+  @VisibleForTesting
+  static boolean isForegroundFlutterLaunch(@NonNull Context appContext) {
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_35) {
+      final int startInfoDecision = Api35Impl.evaluateCurrentProcessStart(appContext);
+      if (startInfoDecision != GATE_UNKNOWN) {
+        return startInfoDecision == GATE_ALLOW;
+      }
+    }
+    return isForegroundMemoryState();
+  }
+
+  @VisibleForTesting
+  static boolean isForegroundMemoryState() {
+    try {
+      final ActivityManager.RunningAppProcessInfo procInfo =
+          new ActivityManager.RunningAppProcessInfo();
+      ActivityManager.getMyMemoryState(procInfo);
+      return isForegroundProcessInfo(procInfo);
+    } catch (Throwable ignored) {
+      return false;
+    }
+  }
+
+  @VisibleForTesting
+  static boolean isForegroundProcessInfo(@NonNull ActivityManager.RunningAppProcessInfo procInfo) {
+    // Require strict IMPORTANCE_FOREGROUND (100) AND REASON_UNKNOWN (0):
+    // - Background ContentProvider queries on some devices report IMPORTANCE_VISIBLE (200),
+    //   and foreground services report IMPORTANCE_FOREGROUND_SERVICE (125).
+    // - PROCESS_STATE_BOUND_TOP (another foreground app binding our Service or querying our
+    //   ContentProvider) maps to IMPORTANCE_FOREGROUND (100) with importanceReasonCode set to
+    //   REASON_SERVICE_IN_USE (2) or REASON_PROVIDER_IN_USE (1); reject those too.
+    return procInfo.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        && procInfo.importanceReasonCode
+            == ActivityManager.RunningAppProcessInfo.REASON_UNKNOWN;
+  }
+
+  @VisibleForTesting
+  static boolean isFlutterActivityComponent(
+      @NonNull Context appContext, @NonNull ComponentName component) {
+    final String className = component.getClassName();
+    if (className == null || className.isEmpty()) {
+      return true;
+    }
+    final ClassLoader loader = appContext.getClassLoader();
+    if (loader == null) {
+      return true;
+    }
+    final Boolean directMatch = isFlutterActivityClassName(className, loader);
+    if (directMatch != null) {
+      return directMatch;
+    }
+    // ClassNotFoundException may indicate an <activity-alias>; resolve its targetActivity.
+    try {
+      final PackageManager pm = appContext.getPackageManager();
+      if (pm != null) {
+        final ActivityInfo activityInfo = pm.getActivityInfo(component, 0);
+        if (activityInfo != null && activityInfo.targetActivity != null) {
+          String targetActivity = activityInfo.targetActivity;
+          if (targetActivity.startsWith(".")) {
+            targetActivity = component.getPackageName() + targetActivity;
+          }
+          final Boolean aliasMatch = isFlutterActivityClassName(targetActivity, loader);
+          if (aliasMatch != null) {
+            return aliasMatch;
+          }
+        }
+      }
+    } catch (Throwable ignored) {
+    }
+    // Confirmed Activity launch whose class could not be inspected (e.g., split APK / proxy);
+    // fail open so valid Flutter launchers are not silently degraded.
+    return true;
+  }
+
+  @Nullable
+  private static Boolean isFlutterActivityClassName(
+      @NonNull String className, @NonNull ClassLoader loader) {
+    try {
+      final Class<?> cls = Class.forName(className, false, loader);
+      return FlutterActivity.class.isAssignableFrom(cls)
+          || FlutterEngineProvider.class.isAssignableFrom(cls);
+    } catch (ClassNotFoundException ignored) {
+      return null;
+    } catch (Throwable ignored) {
+      return true;
+    }
+  }
+
+  @VisibleForTesting
+  static void resetForTesting() {
+    attachDispatched.set(false);
+    started.set(false);
+    settingsConsumed.set(false);
+    inputPrewarmed.set(false);
+    cachedPackageAssets.set(null);
+    prewarmedAppContext = null;
+    cachedApplicationInfo = null;
+    settingsFuture = null;
+    cachedRefreshRateFps = -1.0f;
+    cachedHasHingeSensor = null;
   }
 
   /**
@@ -342,6 +474,12 @@ public final class FlutterStartupPrewarmer {
       } catch (Throwable ignored) {
       }
 
+      // Pre-warm Jetpack WindowManager extensions off-thread only on foldable hardware with a
+      // hinge sensor, and populate cachedHasHingeSensor before FlutterView.onAttachedToWindow().
+      if (hasHardwareHingeSensor(appContext)) {
+        WindowInfoRepositoryCallbackAdapterWrapper.preload(appContext);
+      }
+
       return new SettingsSnapshot(
           a11yEnabled,
           touchExplorationEnabled,
@@ -405,6 +543,95 @@ public final class FlutterStartupPrewarmer {
     static boolean isHighContrast(@NonNull Context context) {
       UiModeManager umm = (UiModeManager) context.getSystemService(Context.UI_MODE_SERVICE);
       return umm != null && umm.getContrast() > 0.0f;
+    }
+  }
+
+  @RequiresApi(API_LEVELS.API_35)
+  @VisibleForTesting
+  static class Api35Impl {
+    static int evaluateCurrentProcessStart(@NonNull Context appContext) {
+      try {
+        final ActivityManager am =
+            (ActivityManager) appContext.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) {
+          return GATE_UNKNOWN;
+        }
+        final List<ApplicationStartInfo> reasons = am.getHistoricalProcessStartReasons(1);
+        if (reasons == null || reasons.isEmpty()) {
+          return GATE_UNKNOWN;
+        }
+        final String processName = Application.getProcessName();
+        return evaluateStartInfo(
+            reasons.get(0),
+            Process.myPid(),
+            processName != null ? processName : appContext.getPackageName(),
+            appContext);
+      } catch (Throwable ignored) {
+        return GATE_UNKNOWN;
+      }
+    }
+
+    @VisibleForTesting
+    static boolean isForCurrentProcess(
+        @NonNull ApplicationStartInfo startInfo, int myPid, @Nullable String currentProcessName) {
+      final int infoPid = startInfo.getPid();
+      if (myPid > 0 && infoPid == myPid) {
+        return true;
+      }
+      if (infoPid > 0) {
+        return false;
+      }
+      // On Android 15/16, AppStartInfoTracker creates the in-progress ApplicationStartInfo record
+      // with pid == 0 before Zygote forks and updates pid asynchronously on its handler. Match by
+      // exact process name while rejecting failed launches (STARTUP_STATE_ERROR stays pid == 0).
+      if (startInfo.getStartupState() == ApplicationStartInfo.STARTUP_STATE_ERROR) {
+        return false;
+      }
+      return currentProcessName != null
+          && !currentProcessName.isEmpty()
+          && currentProcessName.equals(startInfo.getProcessName());
+    }
+
+    @VisibleForTesting
+    static int evaluateStartInfo(
+        @Nullable ApplicationStartInfo startInfo,
+        int myPid,
+        @Nullable String currentProcessName,
+        @NonNull Context appContext) {
+      if (startInfo == null || !isForCurrentProcess(startInfo, myPid, currentProcessName)) {
+        return GATE_UNKNOWN;
+      }
+      boolean confirmedActivity = false;
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_36) {
+        final int startComponent = Api36Impl.getStartComponent(startInfo);
+        if (startComponent == ApplicationStartInfo.START_COMPONENT_BROADCAST
+            || startComponent == ApplicationStartInfo.START_COMPONENT_CONTENT_PROVIDER
+            || startComponent == ApplicationStartInfo.START_COMPONENT_SERVICE) {
+          return GATE_DENY;
+        }
+        confirmedActivity = (startComponent == ApplicationStartInfo.START_COMPONENT_ACTIVITY);
+      }
+      if (!confirmedActivity) {
+        final int reason = startInfo.getReason();
+        if (reason != ApplicationStartInfo.START_REASON_LAUNCHER
+            && reason != ApplicationStartInfo.START_REASON_LAUNCHER_RECENTS
+            && reason != ApplicationStartInfo.START_REASON_START_ACTIVITY) {
+          return GATE_DENY;
+        }
+      }
+      final Intent intent = startInfo.getIntent();
+      final ComponentName component = intent != null ? intent.getComponent() : null;
+      if (component == null) {
+        return GATE_ALLOW;
+      }
+      return isFlutterActivityComponent(appContext, component) ? GATE_ALLOW : GATE_DENY;
+    }
+  }
+
+  @RequiresApi(API_LEVELS.API_36)
+  private static class Api36Impl {
+    static int getStartComponent(@NonNull ApplicationStartInfo startInfo) {
+      return startInfo.getStartComponent();
     }
   }
 }
