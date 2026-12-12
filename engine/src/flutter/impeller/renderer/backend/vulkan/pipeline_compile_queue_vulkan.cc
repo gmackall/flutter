@@ -4,32 +4,103 @@
 
 #include "impeller/renderer/backend/vulkan/pipeline_compile_queue_vulkan.h"
 
+#include "flutter/fml/build_config.h"
 #include "flutter/fml/closure.h"
 #include "flutter/fml/cpu_affinity.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/trace_event.h"
 
+#ifdef FML_OS_ANDROID
+#include <sys/resource.h>
+#include <unistd.h>
+#endif  // FML_OS_ANDROID
+
 namespace impeller {
+
+namespace {
+
+enum class Wave2WorkerSchedulingMode {
+  kDefault,
+  kColdPreFirstFrame,
+  kColdPostFirstFrame,
+};
+
+class ScopedWave2WorkerScheduling {
+ public:
+  explicit ScopedWave2WorkerScheduling(Wave2WorkerSchedulingMode mode)
+      : mode_(mode) {
+    if (mode_ == Wave2WorkerSchedulingMode::kDefault) {
+      return;
+    }
+#ifdef FML_OS_ANDROID
+    if (mode_ == Wave2WorkerSchedulingMode::kColdPreFirstFrame) {
+      fml::RequestAffinity(fml::CpuAffinity::kEfficiency);
+      if (CanRestoreNiceZero()) {
+        if (::setpriority(PRIO_PROCESS, gettid(), 10) == 0) {
+          lowered_nice_ = true;
+        }
+      }
+    } else if (mode_ == Wave2WorkerSchedulingMode::kColdPostFirstFrame) {
+      // Allow post-first-frame cold Wave-2 compiles to use big+mid cores so
+      // all remaining shaders finish warming in ~140 ms (before first user
+      // interaction), then restore io.worker's kNotPerformance affinity.
+      fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+    }
+#endif  // FML_OS_ANDROID
+  }
+
+  ~ScopedWave2WorkerScheduling() {
+    if (mode_ == Wave2WorkerSchedulingMode::kDefault) {
+      return;
+    }
+#ifdef FML_OS_ANDROID
+    if (lowered_nice_) {
+      ::setpriority(PRIO_PROCESS, gettid(), 0);
+    }
+    fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
+#endif  // FML_OS_ANDROID
+  }
+
+ private:
+#ifdef FML_OS_ANDROID
+  static bool CanRestoreNiceZero() {
+    static const bool can_restore = []() {
+      struct rlimit rl {};
+      return ::getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur >= 20u;
+    }();
+    return can_restore;
+  }
+
+  bool lowered_nice_ = false;
+#endif  // FML_OS_ANDROID
+  const Wave2WorkerSchedulingMode mode_ = Wave2WorkerSchedulingMode::kDefault;
+};
+
+}  // namespace
 
 std::shared_ptr<PipelineCompileQueueVulkan> PipelineCompileQueueVulkan::Create(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
     fml::closure on_all_jobs_drained,
-    bool gate_normal_priority_until_released) {
+    bool gate_normal_priority_until_released,
+    bool cold_cache) {
   if (!worker_task_runner) {
     return nullptr;
   }
   return std::shared_ptr<PipelineCompileQueueVulkan>(
       new PipelineCompileQueueVulkan(std::move(worker_task_runner),
                                      std::move(on_all_jobs_drained),
-                                     gate_normal_priority_until_released));
+                                     gate_normal_priority_until_released,
+                                     cold_cache));
 }
 
 PipelineCompileQueueVulkan::PipelineCompileQueueVulkan(
     std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
     fml::closure on_all_jobs_drained,
-    bool gate_normal_priority_until_released)
+    bool gate_normal_priority_until_released,
+    bool cold_cache)
     : worker_task_runner_(std::move(worker_task_runner)),
       on_all_jobs_drained_(std::move(on_all_jobs_drained)),
+      cold_cache_(cold_cache),
       normal_priority_released_(!gate_normal_priority_until_released) {}
 
 PipelineCompileQueueVulkan::~PipelineCompileQueueVulkan() {
@@ -137,17 +208,12 @@ void PipelineCompileQueueVulkan::DrainOneHighPriorityJob() {
 }
 
 void PipelineCompileQueueVulkan::DrainNormalPriorityJobs() {
-  // Temporarily allow post-first-frame Wave-2 compilation to run on big+mid
-  // cores so cold shader caches finish warming all remaining Impeller shaders
-  // in ~140 ms (well before first user interaction), then restore io.worker's
-  // default non-performance affinity on exit.
-  fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
-  fml::ScopedCleanupClosure restore_affinity([]() {
-    fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
-  });
   while (true) {
     fml::closure job;
     bool notify_drained = false;
+    Wave2WorkerSchedulingMode scheduling_mode =
+        Wave2WorkerSchedulingMode::kDefault;
+    bool yield_after_job = false;
     {
       Lock lock(mutex_);
       // Yield immediately if new high-priority work arrived; it will re-wake
@@ -162,6 +228,14 @@ void PipelineCompileQueueVulkan::DrainNormalPriorityJobs() {
         auto it = normal_priority_jobs_.begin();
         job = std::move(it->second);
         normal_priority_jobs_.erase(it);
+        if (cold_cache_) {
+          if (!post_first_frame_) {
+            scheduling_mode = Wave2WorkerSchedulingMode::kColdPreFirstFrame;
+            yield_after_job = true;
+          } else {
+            scheduling_mode = Wave2WorkerSchedulingMode::kColdPostFirstFrame;
+          }
+        }
       }
     }
     if (!job) {
@@ -170,18 +244,68 @@ void PipelineCompileQueueVulkan::DrainNormalPriorityJobs() {
       }
       return;
     }
-    job();
+    {
+      ScopedWave2WorkerScheduling scheduling(scheduling_mode);
+      job();
+    }
+    if (yield_after_job) {
+      bool should_continue = false;
+      bool should_repost = false;
+      {
+        Lock lock(mutex_);
+        if (post_first_frame_) {
+          // Frame 1 presented while this job ran; continue draining at full
+          // post-first-frame speed without an extra repost hop.
+          should_continue = true;
+        } else if (high_priority_jobs_.empty() &&
+                   high_priority_in_flight_ == 0u &&
+                   !normal_priority_jobs_.empty() &&
+                   normal_priority_in_flight_ <=
+                       EffectiveMaxNormalPriorityConcurrencyLocked()) {
+          // Keep our in-flight slot and yield to the tail of worker_task_runner_
+          // so swapchain/texture prewarm tasks never queue behind Wave 2.
+          should_repost = true;
+        } else {
+          --normal_priority_in_flight_;
+          if (high_priority_jobs_.empty() && high_priority_in_flight_ == 0u &&
+              normal_priority_jobs_.empty() &&
+              normal_priority_in_flight_ == 0u) {
+            notify_drained = true;
+          }
+        }
+      }
+      if (should_continue) {
+        continue;
+      }
+      if (should_repost) {
+        PostNormalPriorityDrainers(1u);
+        return;
+      }
+      if (notify_drained && on_all_jobs_drained_) {
+        on_all_jobs_drained_();
+      }
+      return;
+    }
   }
 }
 
+size_t PipelineCompileQueueVulkan::EffectiveMaxNormalPriorityConcurrencyLocked()
+    const {
+  if (!post_first_frame_) {
+    return cold_cache_ ? kColdPreFirstFrameNormalConcurrency
+                       : kWarmPreFirstFrameNormalConcurrency;
+  }
+  return kMaxNormalPriorityConcurrency;
+}
+
 size_t PipelineCompileQueueVulkan::ClaimNormalPriorityDrainersLocked() {
+  const size_t max_concurrency = EffectiveMaxNormalPriorityConcurrencyLocked();
   if (!normal_priority_released_ ||
-      normal_priority_in_flight_ >= kMaxNormalPriorityConcurrency ||
+      normal_priority_in_flight_ >= max_concurrency ||
       normal_priority_jobs_.empty()) {
     return 0u;
   }
-  const size_t available =
-      kMaxNormalPriorityConcurrency - normal_priority_in_flight_;
+  const size_t available = max_concurrency - normal_priority_in_flight_;
   const size_t count = std::min(available, normal_priority_jobs_.size());
   normal_priority_in_flight_ += count;
   return count;
@@ -192,14 +316,16 @@ void PipelineCompileQueueVulkan::ReleaseNormalPriorityJobs() {
   bool notify_drained = false;
   {
     Lock lock(mutex_);
-    if (normal_priority_released_) {
+    if (normal_priority_released_ && post_first_frame_) {
       return;
     }
+    const bool was_released = normal_priority_released_;
     normal_priority_released_ = true;
+    post_first_frame_ = true;
     if (high_priority_jobs_.empty() && high_priority_in_flight_ == 0u) {
       if (!normal_priority_jobs_.empty()) {
         drainers_to_post = ClaimNormalPriorityDrainersLocked();
-      } else if (normal_priority_in_flight_ == 0u) {
+      } else if (!was_released && normal_priority_in_flight_ == 0u) {
         notify_drained = true;
       }
     }

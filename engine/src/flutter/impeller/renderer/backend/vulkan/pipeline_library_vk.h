@@ -69,7 +69,6 @@ class PipelineLibraryVK final
   /// is posted.
   std::shared_ptr<std::atomic_bool> cache_dirty_ =
       std::make_shared<std::atomic_bool>(false);
-  std::atomic_bool async_low_priority_ = false;
   std::shared_ptr<PipelineCompileQueueVulkan> compile_queue_;
 
   PipelineLibraryVK(

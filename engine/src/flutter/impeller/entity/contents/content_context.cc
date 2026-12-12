@@ -39,94 +39,144 @@ namespace impeller {
 
 namespace {
 
+#define IMPELLER_FOR_EACH_STARTUP_PIPELINE_ID(V) \
+  V(kGlyphAtlas)                                 \
+  V(kSolidFill)                                  \
+  V(kTexture)                                    \
+  V(kFastGradient)                               \
+  V(kCircle)                                     \
+  V(kUberSDFSSBO)                                \
+  V(kUberSDF)                                    \
+  V(kComplexRSE)                                 \
+  V(kLinearGradientSSBOFill)                     \
+  V(kRadialGradientSSBOFill)                     \
+  V(kConicalGradientSSBOFill)                    \
+  V(kConicalGradientSSBOFillRadial)              \
+  V(kConicalGradientSSBOFillStrip)               \
+  V(kConicalGradientSSBOFillStripAndRadial)      \
+  V(kSweepGradientSSBOFill)                      \
+  V(kLinearGradientUniformFill)                  \
+  V(kRadialGradientUniformFill)                  \
+  V(kConicalGradientUniformFill)                 \
+  V(kConicalGradientUniformFillRadial)           \
+  V(kConicalGradientUniformFillStrip)            \
+  V(kConicalGradientUniformFillStripAndRadial)   \
+  V(kSweepGradientUniformFill)                   \
+  V(kLinearGradientFill)                         \
+  V(kRadialGradientFill)                         \
+  V(kConicalGradientFill)                        \
+  V(kConicalGradientFillRadial)                  \
+  V(kConicalGradientFillStrip)                   \
+  V(kConicalGradientFillStripAndRadial)          \
+  V(kSweepGradientFill)                          \
+  V(kClip)                                       \
+  V(kTextureDownsample)                          \
+  V(kTextureDownsampleBounded)                   \
+  V(kRRectBlur)                                  \
+  V(kRSuperellipseBlur)                          \
+  V(kTextureStrictSrc)                           \
+  V(kTiledTexture)                               \
+  V(kGaussianBlur)                               \
+  V(kColorMatrixColorFilter)                     \
+  V(kShadowVertices)                             \
+  V(kVerticesUber1)                              \
+  V(kVerticesUber2)                              \
+  V(kPorterDuffBlend)                            \
+  V(kFramebufferBlendColor)                      \
+  V(kFramebufferBlendColorBurn)                  \
+  V(kFramebufferBlendColorDodge)                 \
+  V(kFramebufferBlendDarken)                     \
+  V(kFramebufferBlendDifference)                 \
+  V(kFramebufferBlendExclusion)                  \
+  V(kFramebufferBlendHardLight)                  \
+  V(kFramebufferBlendHue)                        \
+  V(kFramebufferBlendLighten)                    \
+  V(kFramebufferBlendLuminosity)                 \
+  V(kFramebufferBlendMultiply)                   \
+  V(kFramebufferBlendOverlay)                    \
+  V(kFramebufferBlendSaturation)                 \
+  V(kFramebufferBlendScreen)                     \
+  V(kFramebufferBlendSoftLight)                  \
+  V(kBlendColor)                                 \
+  V(kBlendColorBurn)                             \
+  V(kBlendColorDodge)                            \
+  V(kBlendDarken)                                \
+  V(kBlendDifference)                            \
+  V(kBlendExclusion)                             \
+  V(kBlendHardLight)                             \
+  V(kBlendHue)                                   \
+  V(kBlendLighten)                               \
+  V(kBlendLuminosity)                            \
+  V(kBlendMultiply)                              \
+  V(kBlendOverlay)                               \
+  V(kBlendSaturation)                            \
+  V(kBlendScreen)                                \
+  V(kBlendSoftLight)                             \
+  V(kMorphologyFilter)                           \
+  V(kLinearToSrgbFilter)                         \
+  V(kSrgbToLinearFilter)                         \
+  V(kYUVToRGBFilter)                             \
+  V(kTiledTextureExternal)                       \
+  V(kTiledTextureUvExternal)                     \
+  V(kTextureDownsampleGles)
+
 enum class StartupPipelineId : uint16_t {
-  kGlyphAtlas = 0,
-  kSolidFill,
-  kTexture,
-  kFastGradient,
-  kCircle,
-  kUberSDFSSBO,
-  kUberSDF,
-  kComplexRSE,
-  kLinearGradientSSBOFill,
-  kRadialGradientSSBOFill,
-  kConicalGradientSSBOFill,
-  kConicalGradientSSBOFillRadial,
-  kConicalGradientSSBOFillStrip,
-  kConicalGradientSSBOFillStripAndRadial,
-  kSweepGradientSSBOFill,
-  kLinearGradientUniformFill,
-  kRadialGradientUniformFill,
-  kConicalGradientUniformFill,
-  kConicalGradientUniformFillRadial,
-  kConicalGradientUniformFillStrip,
-  kConicalGradientUniformFillStripAndRadial,
-  kSweepGradientUniformFill,
-  kLinearGradientFill,
-  kRadialGradientFill,
-  kConicalGradientFill,
-  kConicalGradientFillRadial,
-  kConicalGradientFillStrip,
-  kConicalGradientFillStripAndRadial,
-  kSweepGradientFill,
-  kClip,
-  kTextureDownsample,
-  kTextureDownsampleBounded,
-  kRRectBlur,
-  kRSuperellipseBlur,
-  kTextureStrictSrc,
-  kTiledTexture,
-  kGaussianBlur,
-  kColorMatrixColorFilter,
-  kShadowVertices,
-  kVerticesUber1,
-  kVerticesUber2,
-  kPorterDuffBlend,
-  kFramebufferBlendColor,
-  kFramebufferBlendColorBurn,
-  kFramebufferBlendColorDodge,
-  kFramebufferBlendDarken,
-  kFramebufferBlendDifference,
-  kFramebufferBlendExclusion,
-  kFramebufferBlendHardLight,
-  kFramebufferBlendHue,
-  kFramebufferBlendLighten,
-  kFramebufferBlendLuminosity,
-  kFramebufferBlendMultiply,
-  kFramebufferBlendOverlay,
-  kFramebufferBlendSaturation,
-  kFramebufferBlendScreen,
-  kFramebufferBlendSoftLight,
-  kBlendColor,
-  kBlendColorBurn,
-  kBlendColorDodge,
-  kBlendDarken,
-  kBlendDifference,
-  kBlendExclusion,
-  kBlendHardLight,
-  kBlendHue,
-  kBlendLighten,
-  kBlendLuminosity,
-  kBlendMultiply,
-  kBlendOverlay,
-  kBlendSaturation,
-  kBlendScreen,
-  kBlendSoftLight,
-  kMorphologyFilter,
-  kLinearToSrgbFilter,
-  kSrgbToLinearFilter,
-  kYUVToRGBFilter,
-  kTiledTextureExternal,
-  kTiledTextureUvExternal,
-  kTextureDownsampleGles,
+#define IMPELLER_STARTUP_PIPELINE_ENUM(name) name,
+  IMPELLER_FOR_EACH_STARTUP_PIPELINE_ID(IMPELLER_STARTUP_PIPELINE_ENUM)
+#undef IMPELLER_STARTUP_PIPELINE_ENUM
   kCount,
 };
 
 constexpr size_t kStartupPipelineCount =
     static_cast<size_t>(StartupPipelineId::kCount);
 constexpr uint32_t kStartupManifestMagic = 0x4631504Du;  // 'F1PM'
-constexpr uint32_t kStartupManifestVersion = 2u;
+constexpr uint32_t kStartupManifestVersion = 3u;
 constexpr size_t kMaxStartupManifestEntries = 64u;
+
+constexpr uint64_t Fnv1aMixByte(uint64_t hash, uint8_t byte) {
+  return (hash ^ static_cast<uint64_t>(byte)) * 1099511628211ull;
+}
+
+constexpr uint64_t Fnv1aMixU64(uint64_t hash, uint64_t value) {
+  for (int i = 0; i < 8; ++i) {
+    hash = Fnv1aMixByte(hash, static_cast<uint8_t>((value >> (i * 8)) & 0xFFu));
+  }
+  return hash;
+}
+
+constexpr uint64_t Fnv1aMixString(uint64_t hash, const char* str) {
+  for (; *str != '\0'; ++str) {
+    hash = Fnv1aMixByte(hash, static_cast<uint8_t>(*str));
+  }
+  return Fnv1aMixByte(hash, 0xFFu);
+}
+
+// Compile-time schema hash covering both the exact StartupPipelineId enum order
+// and ContentContextOptions::ToKey() bit packing so manifest invalidation is
+// automatic without relying on manual version bumps.
+constexpr uint64_t ComputeStartupSchemaHash() {
+  uint64_t h = 14695981039346656037ull;
+#define IMPELLER_STARTUP_PIPELINE_HASH(name) h = Fnv1aMixString(h, #name);
+  IMPELLER_FOR_EACH_STARTUP_PIPELINE_ID(IMPELLER_STARTUP_PIPELINE_HASH)
+#undef IMPELLER_STARTUP_PIPELINE_HASH
+  ContentContextOptions probe;
+  probe.sample_count = SampleCount::kCount4;
+  probe.blend_mode = BlendMode::kSrcOver;
+  probe.depth_compare = CompareFunction::kGreaterEqual;
+  probe.stencil_mode = ContentContextOptions::StencilMode::kCoverCompareInverted;
+  probe.primitive_type = PrimitiveType::kTriangleStrip;
+  probe.color_attachment_pixel_format = PixelFormat::kR8G8B8A8UNormInt;
+  probe.has_depth_stencil_attachments = true;
+  probe.depth_write_enabled = true;
+  probe.is_for_rrect_blur_clear = true;
+  probe.uses_input_attachments = true;
+  h = Fnv1aMixU64(h, probe.ToKey());
+  return h;
+}
+
+#undef IMPELLER_FOR_EACH_STARTUP_PIPELINE_ID
+
+constexpr uint64_t kStartupSchemaHash = ComputeStartupSchemaHash();
 
 struct StartupManifestHeader {
   uint32_t magic = kStartupManifestMagic;
@@ -153,7 +203,7 @@ uint64_t ComputeStartupCapsFingerprint(const Context& context) {
   fp = (fp << 1) | (caps.SupportsFramebufferFetch() ? 1ull : 0ull);
   fp = (fp << 1) | (caps.SupportsDecalSamplerAddressMode() ? 1ull : 0ull);
   fp = (fp << 1) | (context.GetFlags().use_sdfs ? 1ull : 0ull);
-  return fp;
+  return Fnv1aMixU64(kStartupSchemaHash, fp);
 }
 
 std::vector<std::pair<uint16_t, uint64_t>> ParseStartupManifest(
@@ -1243,12 +1293,27 @@ std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
   }
 
   if (warmed == 0u) {
-    static constexpr StartupPipelineId kTier0Pipelines[] = {
+    // On Vulkan (4 parallel io.worker threads), order cold-manifest Wave 1
+    // longest-compile-time-first (LPT) with kFastGradient swapped in for
+    // kTexture (decoded images land Frame 2+, so kTexture sits at the head of
+    // Wave 2). On OpenGLES (single serial 1.io compiler), keep the original
+    // draw-order-first sequence so kGlyphAtlas + kSolidFill + kClip finish
+    // before Draw1 instead of sitting behind kRRectBlur + kFastGradient.
+    static constexpr std::array<StartupPipelineId, 6> kVulkanTier0Pipelines = {
+        StartupPipelineId::kRRectBlur,  StartupPipelineId::kFastGradient,
+        StartupPipelineId::kGlyphAtlas, StartupPipelineId::kCircle,
+        StartupPipelineId::kSolidFill,  StartupPipelineId::kClip,
+    };
+    static constexpr std::array<StartupPipelineId, 6> kGlesTier0Pipelines = {
         StartupPipelineId::kGlyphAtlas, StartupPipelineId::kSolidFill,
         StartupPipelineId::kRRectBlur,  StartupPipelineId::kClip,
         StartupPipelineId::kCircle,     StartupPipelineId::kTexture,
     };
-    for (StartupPipelineId id : kTier0Pipelines) {
+    const auto& tier0 =
+        context.GetBackendType() == Context::BackendType::kVulkan
+            ? kVulkanTier0Pipelines
+            : kGlesTier0Pipelines;
+    for (StartupPipelineId id : tier0) {
       GenericVariants* v = pipelines->by_id[static_cast<size_t>(id)];
       if (v && !v->WarmDefaultAsync(context) &&
           id == StartupPipelineId::kClip) {
@@ -1275,11 +1340,9 @@ std::unique_ptr<ContentContext::Pipelines> ContentContext::CreatePipelines(
   }
 
   // Wave 2: eagerly warm all remaining default pipelines at low background
-  // priority right behind Wave 1 so no default PSO is ever deferred until
-  // first user interaction. On Vulkan, Wave 2 is gated until Frame 1 is
-  // presented (with a 300ms fallback for headless contexts) so cold-cache
-  // Wave-2 compiles never contend on the driver's VkPipelineCache lock with
-  // Frame 1 rasterization.
+  // priority immediately behind Wave 1 (zero deferral — Wave 2 drains right
+  // after Wave 1 with cold-aware background concurrency so Frame 1 is never
+  // starved, while all default shaders still compile eagerly).
   if (pipeline_library) {
     pipeline_library->SetAsyncCompileLowPriority(true);
   }

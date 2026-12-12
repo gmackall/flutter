@@ -42,6 +42,7 @@ PipelineCacheVK::PipelineCacheVK(std::shared_ptr<const Capabilities> caps,
   if (result == vk::Result::eSuccess) {
     cache_ = std::move(existing_cache);
     if (existing_cache_data) {
+      had_initial_cache_data_ = true;
       Lock persist_lock(persist_mutex_);
       persisted_cache_size_ = existing_cache_data->GetSize();
     }
@@ -77,6 +78,10 @@ PipelineCacheVK::~PipelineCacheVK() {
 
 bool PipelineCacheVK::IsValid() const {
   return is_valid_;
+}
+
+bool PipelineCacheVK::HadInitialCacheData() const {
+  return had_initial_cache_data_;
 }
 
 vk::UniquePipeline PipelineCacheVK::CreatePipeline(

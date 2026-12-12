@@ -17,6 +17,12 @@
 
 namespace impeller {
 
+namespace {
+// Per-thread priority bracket so concurrent Wave-1 prewarm on `impeller-prewarm`
+// can never observe `1.raster`'s Wave-2 low-priority bracket.
+thread_local bool g_async_compile_low_priority = false;
+}  // namespace
+
 PipelineLibraryVK::PipelineLibraryVK(
     const std::shared_ptr<DeviceHolderVK>& device_holder,
     std::shared_ptr<const Capabilities> caps,
@@ -42,7 +48,8 @@ PipelineLibraryVK::PipelineLibraryVK(
               cache->PersistCacheToDisk();
             }
           },
-          /*gate_normal_priority_until_released=*/true)) {
+          /*gate_normal_priority_until_released=*/false,
+          /*cold_cache=*/!pso_cache_->HadInitialCacheData())) {
   FML_DCHECK(worker_task_runner_);
   if (!pso_cache_->IsValid() || !worker_task_runner_) {
     return;
@@ -216,9 +223,8 @@ PipelineFuture<PipelineDescriptor> PipelineLibraryVK::GetPipeline(
   };
 
   if (async) {
-    compile_queue_->PostJobForDescriptor(
-        descriptor, std::move(generation_task),
-        async_low_priority_.load(std::memory_order_relaxed));
+    compile_queue_->PostJobForDescriptor(descriptor, std::move(generation_task),
+                                         g_async_compile_low_priority);
   } else {
     generation_task();
   }
@@ -381,7 +387,7 @@ void PipelineLibraryVK::PersistStartupManifest(std::vector<uint8_t> data) {
 
 // |PipelineLibrary|
 void PipelineLibraryVK::SetAsyncCompileLowPriority(bool low_priority) {
-  async_low_priority_.store(low_priority, std::memory_order_relaxed);
+  g_async_compile_low_priority = low_priority;
 }
 
 // |PipelineLibrary|

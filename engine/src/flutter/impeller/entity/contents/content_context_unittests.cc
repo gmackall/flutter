@@ -227,6 +227,30 @@ TEST_F(ContentContextTest,
     EXPECT_GT(low_count, 20u);
     EXPECT_FALSE(manifest_lib->current_low_priority);
 
+    // Cold-manifest Wave 1 must start longest-first (RRectBlur, FastGradient)
+    // and include the core Frame-1 Clip/SolidFill pipelines, while Texture
+    // stays at the head of Wave 2.
+    ASSERT_GE(manifest_lib->requests_with_priority.size(), 2u);
+    EXPECT_THAT(manifest_lib->requests_with_priority[0].first.GetLabel(),
+                ::testing::StartsWith("RrectBlur"));
+    EXPECT_THAT(manifest_lib->requests_with_priority[1].first.GetLabel(),
+                ::testing::StartsWith("FastGradient"));
+    std::vector<std::string> wave1_labels;
+    std::vector<std::string> wave2_labels;
+    for (const auto& [desc, is_low] : manifest_lib->requests_with_priority) {
+      if (is_low) {
+        wave2_labels.emplace_back(desc.GetLabel());
+      } else {
+        wave1_labels.emplace_back(desc.GetLabel());
+      }
+    }
+    EXPECT_THAT(wave1_labels, Contains(::testing::StartsWith("Clip Pipeline")));
+    EXPECT_THAT(wave1_labels,
+                Contains(::testing::StartsWith("SolidFill Pipeline")));
+    ASSERT_FALSE(wave2_labels.empty());
+    EXPECT_THAT(wave2_labels[0],
+                ::testing::StartsWith("TextureFill Pipeline"));
+
     // Frame 1 uses LinearGradientFill and a non-default SolidFill variant.
     ContentContextOptions opts;
     opts.sample_count = SampleCount::kCount1;

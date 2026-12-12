@@ -346,5 +346,107 @@ TEST(PipelineCompileQueueVulkanTest,
   EXPECT_EQ(drained_calls, 1);
 }
 
+TEST(PipelineCompileQueueVulkanTest,
+     ColdCacheWave2YieldsPerJobBeforeReleaseAndPromotesWithoutDoubleNotify) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; },
+      /*gate_normal_priority_until_released=*/false,
+      /*cold_cache=*/true);
+  ASSERT_NE(queue, nullptr);
+
+  std::vector<std::string> events;
+  for (int i = 0; i < 6; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("L" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&events, i]() { events.push_back("L" + std::to_string(i)); },
+        /*low_priority=*/true));
+  }
+
+  // Zero deferral: Wave 2 immediately posts 1 drainer before Frame 1.
+  // Queue an external worker task (e.g. swapchain prewarm) behind it and verify
+  // the cold Wave-2 drainer yields after 1 job so the external task runs next.
+  runner->PostTask([&events]() { events.push_back("PREWARM"); });
+  EXPECT_EQ(runner->RunAll(), 7u);
+  ASSERT_EQ(events.size(), 7u);
+  EXPECT_EQ(events[0], "L0");
+  EXPECT_EQ(events[1], "PREWARM");
+  EXPECT_EQ(events[6], "L5");
+  EXPECT_EQ(drained_calls, 1);
+
+  // Calling ReleaseNormalPriorityJobs after drain must not double-notify.
+  queue->ReleaseNormalPriorityJobs();
+  EXPECT_EQ(runner->RunAll(), 0u);
+  EXPECT_EQ(drained_calls, 1);
+}
+
+TEST(PipelineCompileQueueVulkanTest,
+     ColdCacheWave2PromotesFromOneToFourOnRelease) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; },
+      /*gate_normal_priority_until_released=*/false,
+      /*cold_cache=*/true);
+  ASSERT_NE(queue, nullptr);
+
+  int executed = 0;
+  for (int i = 0; i < 6; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("C" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&executed]() { executed++; }, /*low_priority=*/true));
+  }
+
+  // 1 drainer was already posted; ReleaseNormalPriorityJobs promotes 1 -> 4.
+  queue->ReleaseNormalPriorityJobs();
+  EXPECT_EQ(runner->RunAll(), 4u);
+  EXPECT_EQ(executed, 6);
+  EXPECT_EQ(drained_calls, 1);
+}
+
+TEST(PipelineCompileQueueVulkanTest,
+     WarmCacheWave2StartsAtConcurrencyTwoAndPromotesToFourOnRelease) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; },
+      /*gate_normal_priority_until_released=*/false,
+      /*cold_cache=*/false);
+  ASSERT_NE(queue, nullptr);
+
+  int executed = 0;
+  for (int i = 0; i < 6; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("W" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&executed]() { executed++; }, /*low_priority=*/true));
+  }
+
+  // Zero deferral: warm cache posts 2 normal drainers immediately (leaving 2
+  // io.workers free for swapchain prewarm before Frame 1).
+  EXPECT_EQ(runner->RunAll(), 2u);
+  EXPECT_EQ(executed, 6);
+  EXPECT_EQ(drained_calls, 1);
+
+  // Post-first-frame hint after drain must be a no-op with no second notify.
+  queue->ReleaseNormalPriorityJobs();
+  EXPECT_EQ(runner->RunAll(), 0u);
+  EXPECT_EQ(drained_calls, 1);
+
+  // Enqueue a second batch after release and verify full concurrency (4).
+  for (int i = 6; i < 12; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("W" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&executed]() { executed++; }, /*low_priority=*/true));
+  }
+  EXPECT_EQ(runner->RunAll(), 4u);
+  EXPECT_EQ(executed, 12);
+  EXPECT_EQ(drained_calls, 2);
+}
+
 }  // namespace testing
 }  // namespace impeller
