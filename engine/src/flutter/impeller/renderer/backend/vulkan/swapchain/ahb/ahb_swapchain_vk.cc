@@ -48,6 +48,14 @@ std::unique_ptr<Surface> AHBSwapchainVK::AcquireNextDrawable() {
 }
 
 // |SwapchainVK|
+void AHBSwapchainVK::Prewarm() {
+  if (!IsValid()) {
+    return;
+  }
+  impl_->Prewarm();
+}
+
+// |SwapchainVK|
 vk::Format AHBSwapchainVK::GetSurfaceFormat() const {
   return IsValid()
              ? ToVKImageFormat(ToPixelFormat(impl_->GetDescriptor().format))

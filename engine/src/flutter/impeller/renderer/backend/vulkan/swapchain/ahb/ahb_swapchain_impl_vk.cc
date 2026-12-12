@@ -5,6 +5,7 @@
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.h"
 
 #include "fml/closure.h"
+#include "fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/renderer/backend/vulkan/command_buffer_vk.h"
 #include "impeller/renderer/backend/vulkan/gpu_tracer_vk.h"
@@ -135,6 +136,20 @@ void AHBSwapchainImplVK::WaitIdle() const {
       }
     }
   }
+}
+
+void AHBSwapchainImplVK::Prewarm() {
+  if (!is_valid_) {
+    return;
+  }
+  TRACE_EVENT0("impeller", "AHBSwapchainImplVK::Prewarm");
+  pool_->Prewarm();
+  // These are the same textures |SurfaceVK::WrapSwapchainImage| requests from
+  // the transients for every frame. They are cached after the first request.
+  if (transients_->IsMSAAEnabled()) {
+    transients_->GetMSAATexture();
+  }
+  transients_->GetDepthStencilTexture();
 }
 
 std::unique_ptr<Surface> AHBSwapchainImplVK::AcquireNextDrawable() {

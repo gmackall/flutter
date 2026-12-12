@@ -56,6 +56,9 @@ class AHBSwapchainVK final : public SwapchainVK {
   void UpdateSurfaceSize(const ISize& size) override;
 
   // |SwapchainVK|
+  void Prewarm() override;
+
+  // |SwapchainVK|
   void AddFinalCommandBuffer(
       std::shared_ptr<CommandBuffer> cmd_buffer) const override;
 

@@ -60,6 +60,10 @@ class AndroidSurfaceVKImpeller : public AndroidSurface {
   impeller::PixelFormat aiks_color_format_ = impeller::PixelFormat::kUnknown;
   bool is_valid_ = false;
 
+  // Posts a task to the current (raster) thread that creates the resources the
+  // first frame on the new swapchain would otherwise create on demand.
+  void PrewarmSwapchainSoon();
+
   FML_DISALLOW_COPY_AND_ASSIGN(AndroidSurfaceVKImpeller);
 };
 

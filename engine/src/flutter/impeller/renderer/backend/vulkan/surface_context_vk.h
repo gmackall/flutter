@@ -100,6 +100,10 @@ class SurfaceContextVK : public Context,
   ///        recreated on the next frame.
   void UpdateSurfaceSize(const ISize& size) const;
 
+  /// @brief Create the resources the next |AcquireNextSurface| call would
+  ///        otherwise create on demand. See |SwapchainVK::Prewarm|.
+  void PrewarmSwapchain() const;
+
   /// @brief Can be called when the surface is destroyed to reduce memory usage.
   void TeardownSwapchain();
 

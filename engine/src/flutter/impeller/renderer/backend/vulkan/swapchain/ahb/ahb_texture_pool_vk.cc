@@ -43,6 +43,26 @@ void AHBTexturePoolVK::Push(std::shared_ptr<AHBTextureSourceVK> texture,
   pool_.push_back(PoolEntry{std::move(texture), std::move(render_ready_fence)});
 }
 
+void AHBTexturePoolVK::Prewarm() {
+  {
+    Lock lock(pool_mutex_);
+    if (!pool_.empty()) {
+      return;
+    }
+  }
+  // Create the texture without holding the lock, as |Pop| would.
+  auto texture = CreateTexture();
+  if (!texture) {
+    return;
+  }
+  Lock lock(pool_mutex_);
+  // Only keep it if no other texture showed up in the meantime, so that the
+  // pool never holds more textures than it would have without prewarming.
+  if (pool_.empty()) {
+    pool_.push_back(PoolEntry{std::move(texture)});
+  }
+}
+
 std::shared_ptr<AHBTextureSourceVK> AHBTexturePoolVK::CreateTexture() const {
   TRACE_EVENT0("impeller", "CreateSwapchainTexture");
   auto context = context_.lock();

@@ -123,6 +123,18 @@ class AHBSwapchainImplVK final
   ///
   std::unique_ptr<Surface> AcquireNextDrawable();
 
+  //----------------------------------------------------------------------------
+  /// @brief      Create the swapchain image and the transients that the next
+  ///             call to `AcquireNextDrawable` would otherwise create on
+  ///             demand.
+  ///
+  ///             At most one swapchain image is created, and only if no image
+  ///             is available for reuse, so it is the image the next frame
+  ///             would have created. (If no frame is ever drawn to this
+  ///             swapchain, these resources are released with it.)
+  ///
+  void Prewarm();
+
   void AddFinalCommandBuffer(std::shared_ptr<CommandBuffer> cmd_buffer);
 
  private:

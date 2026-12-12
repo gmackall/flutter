@@ -66,6 +66,18 @@ class SwapchainVK {
   ///        recreated on the next frame.
   virtual void UpdateSurfaceSize(const ISize& size) = 0;
 
+  //----------------------------------------------------------------------------
+  /// @brief      Create the resources that the next call to
+  ///             `AcquireNextDrawable` would otherwise create lazily.
+  ///
+  ///             This is meant to be called on the raster thread while it is
+  ///             otherwise idle, for example right after the swapchain was
+  ///             created and while the first frame is still being built. It
+  ///             only creates resources that the next frame needs anyway, so
+  ///             it never increases memory usage.
+  ///
+  virtual void Prewarm() {}
+
  protected:
   SwapchainVK();
 };

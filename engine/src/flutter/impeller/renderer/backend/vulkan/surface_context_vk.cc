@@ -129,6 +129,13 @@ void SurfaceContextVK::UpdateSurfaceSize(const ISize& size) const {
   swapchain_->UpdateSurfaceSize(size);
 }
 
+void SurfaceContextVK::PrewarmSwapchain() const {
+  if (!swapchain_) {
+    return;
+  }
+  swapchain_->Prewarm();
+}
+
 const vk::Device& SurfaceContextVK::GetDevice() const {
   return parent_->GetDevice();
 }

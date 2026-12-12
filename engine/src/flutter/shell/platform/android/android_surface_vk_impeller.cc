@@ -10,6 +10,9 @@
 #include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/logging.h"
 #include "flutter/fml/memory/ref_ptr.h"
+#include "flutter/fml/message_loop.h"
+#include "flutter/fml/message_loop_task_queues.h"
+#include "flutter/fml/time/time_point.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/impeller/renderer/backend/vulkan/context_vk.h"
 #include "flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h"
@@ -141,10 +144,44 @@ bool AndroidSurfaceVKImpeller::SetNativeWindow(
 
   if (surface_context_vk_->SetSwapchain(std::move(swapchain))) {
     native_window_ = std::move(window);
+    PrewarmSwapchainSoon();
     return true;
   }
 
   return false;
+}
+
+void AndroidSurfaceVKImpeller::PrewarmSwapchainSoon() {
+  // This runs on the raster thread. Once a new surface is available, the raster
+  // thread typically has nothing to do until the UI thread has built the next
+  // frame. Use that time to create the resources the first frame would
+  // otherwise create lazily, on its critical path. A separate task is used so
+  // that this work never delays the caller (which may be waited on by the
+  // platform thread). Any frame posted in the meantime runs right after it and
+  // would have had to create the same resources anyway.
+  if (!fml::MessageLoop::IsInitializedForCurrentThread()) {
+    return;
+  }
+  const fml::TaskQueueId current_queue =
+      fml::MessageLoop::GetCurrentTaskQueueId();
+  auto task_queues = fml::MessageLoopTaskQueues::GetInstance();
+  // If this loop currently runs another thread's tasks (the raster and platform
+  // threads are dynamically merged), the threads could be un-merged before the
+  // task below runs, and it would then race with frames on the raster thread.
+  // Skip the optimization in that case.
+  if (!task_queues->GetSubsumedTaskQueueId(current_queue).empty()) {
+    return;
+  }
+  task_queues->RegisterTask(
+      current_queue,
+      [weak_surface_context =
+           std::weak_ptr<impeller::SurfaceContextVK>(surface_context_vk_)]() {
+        if (auto surface_context = weak_surface_context.lock()) {
+          TRACE_EVENT0("flutter", "AndroidSurfaceVKImpeller::PrewarmSwapchain");
+          surface_context->PrewarmSwapchain();
+        }
+      },
+      fml::TimePoint::Now());
 }
 
 std::shared_ptr<impeller::Context>

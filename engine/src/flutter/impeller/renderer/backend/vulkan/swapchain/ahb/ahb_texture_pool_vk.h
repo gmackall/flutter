@@ -96,6 +96,16 @@ class AHBTexturePoolVK {
   void Push(std::shared_ptr<AHBTextureSourceVK> texture,
             fml::UniqueFD render_ready_fence);
 
+  //----------------------------------------------------------------------------
+  /// @brief      If the pool is empty, create one texture source and add it to
+  ///             the pool, so that the next call to `Pop` does not have to
+  ///             create one. Does nothing if the pool already holds a texture
+  ///             source.
+  ///
+  ///             This operation is thread-safe.
+  ///
+  void Prewarm();
+
  private:
   const std::weak_ptr<Context> context_;
   const android::HardwareBufferDescriptor desc_;
