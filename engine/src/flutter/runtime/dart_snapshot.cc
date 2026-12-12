@@ -4,6 +4,8 @@
 
 #include "flutter/runtime/dart_snapshot.h"
 
+#include <algorithm>
+#include <condition_variable>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -114,24 +116,58 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
   // Look in application specified native library if specified.
   // Cache resolved NativeLibrary handles by path so VM/Isolate data &
   // instructions lookups across Prewarm + Shell::Create don't repeat dlopen().
-  static std::mutex cached_libs_mutex;
+  static std::mutex& cached_libs_mutex = *new std::mutex();
+  static std::condition_variable& cached_libs_cv =
+      *new std::condition_variable();
   static std::vector<std::pair<std::string, fml::RefPtr<fml::NativeLibrary>>>*
       cached_libs = new std::vector<
           std::pair<std::string, fml::RefPtr<fml::NativeLibrary>>>();
+  static auto* in_flight_paths = new std::vector<std::string>();
   for (const std::string& path : native_library_paths) {
     if (path.empty()) {
       continue;
     }
     fml::RefPtr<fml::NativeLibrary> native_library;
+    bool claimed_in_flight = false;
     {
-      std::lock_guard<std::mutex> lock(cached_libs_mutex);
-      for (const auto& entry : *cached_libs) {
-        if (entry.first == path) {
-          native_library = entry.second;
+      std::unique_lock<std::mutex> lock(cached_libs_mutex);
+      for (;;) {
+        for (const auto& entry : *cached_libs) {
+          if (entry.first == path) {
+            native_library = entry.second;
+            break;
+          }
+        }
+        if (native_library) {
           break;
         }
+        if (std::find(in_flight_paths->begin(), in_flight_paths->end(), path) ==
+            in_flight_paths->end()) {
+          in_flight_paths->push_back(path);
+          claimed_in_flight = true;
+          break;
+        }
+        cached_libs_cv.wait(lock);
       }
     }
+    struct InFlightGuard {
+      const std::string* path;
+      bool active;
+      ~InFlightGuard() {
+        if (!active) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lock(cached_libs_mutex);
+          auto it =
+              std::find(in_flight_paths->begin(), in_flight_paths->end(), *path);
+          if (it != in_flight_paths->end()) {
+            in_flight_paths->erase(it);
+          }
+        }
+        cached_libs_cv.notify_all();
+      }
+    } in_flight_guard{&path, claimed_in_flight};
 #if defined(OS_ANDROID) || defined(__ANDROID__)
     long majflt_before_dlopen = 0;
     struct rusage ru_before{};
@@ -420,8 +456,7 @@ fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
 #if FLUTTER_RUNTIME_MODE == FLUTTER_RUNTIME_MODE_RELEASE
   // Release builds do not run the Dart VM service isolate; skip probing the
   // filesystem for libvmservice_snapshot.so unless explicitly provided.
-  if (!settings.vmservice_snapshot_data && !settings.vmservice_snapshot_instr &&
-      settings.vmservice_snapshot_library_path.empty()) {
+  if (!settings.vmservice_snapshot_data && !settings.vmservice_snapshot_instr) {
     return nullptr;
   }
 #endif

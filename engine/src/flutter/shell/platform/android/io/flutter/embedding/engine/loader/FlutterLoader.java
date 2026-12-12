@@ -891,23 +891,49 @@ public class FlutterLoader {
     }
     executorService.execute(
         () -> {
+          boolean hwuiPrefetched = false;
           try (TraceSection e = TraceSection.scoped("FlutterLoader#prefetchLibFlutterPreDlopen")) {
-            prefetchLibFlutterPrefix(appContext);
+            hwuiPrefetched = prefetchLibFlutterPrefix(appContext);
           } catch (Throwable ignored) {
             // Best-effort cold-disk readahead; dlopen succeeds regardless.
           }
-          prefetchHwuiShaderCaches(appContext);
+          if (!hwuiPrefetched) {
+            prefetchHwuiShaderCaches(appContext);
+          }
         });
   }
 
   private static void prefetchHwuiShaderCaches(@NonNull Context appContext) {
-    final File codeCacheDir;
+    final List<File> dirs = new ArrayList<>(4);
+    final Set<String> seenDirs = new HashSet<>(4);
     try {
-      codeCacheDir = appContext.getCodeCacheDir();
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_24) {
+        final Context deCtx = appContext.createDeviceProtectedStorageContext();
+        if (deCtx != null) {
+          final File deCache = deCtx.getCacheDir();
+          if (deCache != null && seenDirs.add(deCache.getPath())) {
+            dirs.add(deCache);
+          }
+          final File deCodeCache = deCtx.getCodeCacheDir();
+          if (deCodeCache != null && seenDirs.add(deCodeCache.getPath())) {
+            dirs.add(deCodeCache);
+          }
+        }
+      }
     } catch (Throwable ignored) {
-      return;
     }
-    if (codeCacheDir == null) {
+    try {
+      final File codeCache = appContext.getCodeCacheDir();
+      if (codeCache != null && seenDirs.add(codeCache.getPath())) {
+        dirs.add(codeCache);
+      }
+      final File cache = appContext.getCacheDir();
+      if (cache != null && seenDirs.add(cache.getPath())) {
+        dirs.add(cache);
+      }
+    } catch (Throwable ignored) {
+    }
+    if (dirs.isEmpty()) {
       return;
     }
     final String[] names = {
@@ -916,24 +942,26 @@ public class FlutterLoader {
     };
     byte[] buf = null;
     try (TraceSection e = TraceSection.scoped("FlutterLoader#prefetchHwuiShaderCaches")) {
-      for (String name : names) {
-        final File cacheFile = new File(codeCacheDir, name);
-        if (!cacheFile.isFile() || cacheFile.length() <= 0) {
-          continue;
-        }
-        if (buf == null) {
-          buf = new byte[128 * 1024];
-        }
-        int remaining = PRE_DLOPEN_PREFETCH_MAX_BYTES;
-        try (FileInputStream fis = new FileInputStream(cacheFile)) {
-          while (remaining > 0) {
-            final int n = fis.read(buf, 0, Math.min(buf.length, remaining));
-            if (n <= 0) {
-              break;
-            }
-            remaining -= n;
+      for (File dir : dirs) {
+        for (String name : names) {
+          final File cacheFile = new File(dir, name);
+          if (!cacheFile.isFile() || cacheFile.length() <= 0) {
+            continue;
           }
-        } catch (IOException ignored) {
+          if (buf == null) {
+            buf = new byte[128 * 1024];
+          }
+          int remaining = PRE_DLOPEN_PREFETCH_MAX_BYTES;
+          try (FileInputStream fis = new FileInputStream(cacheFile)) {
+            while (remaining > 0) {
+              final int n = fis.read(buf, 0, Math.min(buf.length, remaining));
+              if (n <= 0) {
+                break;
+              }
+              remaining -= n;
+            }
+          } catch (IOException ignored) {
+          }
         }
       }
     } catch (Throwable ignored) {
@@ -997,34 +1025,157 @@ public class FlutterLoader {
         | ((b[off + 3] & 0xFFL) << 24);
   }
 
-  private static void prefetchLibFlutterPrefix(@NonNull Context appContext) {
+  private static long readLe64(byte[] b, int off) {
+    return readLe32(b, off) | (readLe32(b, off + 4) << 32);
+  }
+
+  private static void prefetchFileRange(
+      RandomAccessFile raf, long baseOff, long relOff, long len, long entrySize, byte[] buf)
+      throws IOException {
+    if (relOff < 0L || len <= 0L || relOff >= entrySize) {
+      return;
+    }
+    long remaining = Math.min(len, entrySize - relOff);
+    raf.seek(baseOff + relOff);
+    while (remaining > 0L) {
+      int n = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
+      if (n <= 0) {
+        break;
+      }
+      remaining -= n;
+    }
+  }
+
+  private static void prefetchElfColdRegions(
+      RandomAccessFile raf,
+      long baseOff,
+      long entrySize,
+      @NonNull Context appContext)
+      throws IOException {
+    final byte[] buf = new byte[PRE_DLOPEN_PREFETCH_CHUNK_BYTES];
+    long relroOff = 0L;
+    long relroLen = 0L;
+    long ehOff = 0L;
+    long textOff = 0L;
+    long textSize = 0L;
+
+    if (entrySize >= 64L) {
+      byte[] ehdr = new byte[64];
+      raf.seek(baseOff);
+      raf.readFully(ehdr);
+      if (ehdr[0] == 0x7F
+          && ehdr[1] == 'E'
+          && ehdr[2] == 'L'
+          && ehdr[3] == 'F'
+          && ehdr[4] == 2) {
+        long phoff = readLe64(ehdr, 32);
+        long shoff = readLe64(ehdr, 40);
+        int phentsize = readLe16(ehdr, 54);
+        int phnum = readLe16(ehdr, 56);
+        int shentsize = readLe16(ehdr, 58);
+        int shnum = readLe16(ehdr, 60);
+        if (phentsize == 56
+            && phnum > 0
+            && phnum <= 64
+            && phoff >= 0L
+            && phoff + (long) phnum * 56L <= entrySize) {
+          byte[] ph = new byte[phnum * 56];
+          raf.seek(baseOff + phoff);
+          raf.readFully(ph);
+          for (int i = 0; i < phnum; i++) {
+            int o = i * 56;
+            long pType = readLe32(ph, o);
+            long pOffset = readLe64(ph, o + 8);
+            long pFilesz = readLe64(ph, o + 32);
+            if (pType == 0x6474e552L && pFilesz > 0L) {
+              long pltPad = Math.min(pOffset, 16L * 1024L);
+              relroOff = pOffset - pltPad;
+              relroLen = pFilesz + pltPad + 64L * 1024L;
+            } else if (pType == 0x6474e550L) {
+              ehOff = pOffset;
+            }
+          }
+        }
+        if (shentsize == 64
+            && shnum > 0
+            && shnum <= 256
+            && shoff > 0L
+            && shoff + (long) shnum * 64L <= entrySize) {
+          byte[] sh = new byte[shnum * 64];
+          raf.seek(baseOff + shoff);
+          raf.readFully(sh);
+          for (int i = 0; i < shnum; i++) {
+            int o = i * 64;
+            long shType = readLe32(sh, o + 4);
+            long shFlags = readLe64(sh, o + 8);
+            long shOffset = readLe64(sh, o + 24);
+            long shSize = readLe64(sh, o + 32);
+            if (shType == 1L && (shFlags & 6L) == 6L && shSize > textSize) {
+              textOff = shOffset;
+              textSize = shSize;
+            }
+          }
+        }
+        if (textSize == 0L && ehOff > 0L && ehOff + 1536L * 1024L < entrySize) {
+          textOff = ehOff + 1536L * 1024L;
+          textSize = entrySize - textOff;
+        }
+      }
+    }
+
+    final long hdrLen = 192L * 1024L;
+    final long ctorChunk = 128L * 1024L;
+    // 1. .plt + RELRO + .data at tail of image (written by BIND_NOW under g_dl_mutex while
+    //    dlopen concurrently faults ELF headers/relocs from offset 0).
+    prefetchFileRange(raf, baseOff, relroOff, relroLen, entrySize, buf);
+    // 2. ELF headers, symbol/hash tables, and dynamic relocations (if we beat dlopen).
+    prefetchFileRange(raf, baseOff, 0L, hdrLen, entrySize, buf);
+    // 3. Band 0 .init_array constructors + earliest JNI_OnLoad entry code.
+    if (textSize > 0L) {
+      prefetchFileRange(raf, baseOff, textOff, Math.min(textSize, ctorChunk), entrySize, buf);
+    }
+    // 4. .rodata up to PT_GNU_EH_FRAME (read synchronously by global constructors while holding
+    //    g_dl_mutex; stopping at ehOff skips .eh_frame_hdr/.eh_frame completely).
+    if (ehOff > hdrLen) {
+      final long rodataMax = 4L * 1024L * 1024L;
+      prefetchFileRange(raf, baseOff, hdrLen, Math.min(ehOff - hdrLen, rodataMax), entrySize, buf);
+    }
+    // 5. Tiny HWUI shader cache (device-protected storage on API 24+).
+    prefetchHwuiShaderCaches(appContext);
+    // 6. Remainder of Band 1 hot .text prefix (skipping .eh_frame completely).
+    if (textSize > ctorChunk) {
+      final long hotTextMax = 2688L * 1024L;
+      prefetchFileRange(
+          raf,
+          baseOff,
+          textOff + ctorChunk,
+          Math.min(textSize, hotTextMax) - ctorChunk,
+          entrySize,
+          buf);
+    }
+  }
+
+  private static boolean prefetchLibFlutterPrefix(@NonNull Context appContext) {
     final ApplicationInfo info = appContext.getApplicationInfo();
     if (info == null) {
-      return;
+      return false;
     }
     if (info.nativeLibraryDir != null) {
       File extracted = new File(info.nativeLibraryDir, DEFAULT_LIBRARY);
       if (extracted.isFile()) {
-        try (FileInputStream fis = new FileInputStream(extracted)) {
-          byte[] buf = new byte[PRE_DLOPEN_PREFETCH_CHUNK_BYTES];
-          int remaining = PRE_DLOPEN_PREFETCH_MAX_BYTES;
-          while (remaining > 0) {
-            int n = fis.read(buf, 0, Math.min(buf.length, remaining));
-            if (n <= 0) {
-              break;
-            }
-            remaining -= n;
-          }
+        try (RandomAccessFile raf = new RandomAccessFile(extracted, "r")) {
+          prefetchElfColdRegions(raf, 0L, raf.length(), appContext);
+          return true;
         } catch (IOException ignored) {
+          return false;
         }
-        return;
       }
     }
 
     final String[] abis =
         Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
     if (abis == null || abis.length == 0) {
-      return;
+      return false;
     }
     final String primaryEntry = "lib/" + abis[0] + "/" + DEFAULT_LIBRARY;
 
@@ -1037,13 +1188,17 @@ public class FlutterLoader {
     }
 
     for (String apkPath : apkPaths) {
-      if (prefetchApkEntryPrefix(apkPath, primaryEntry)) {
-        return;
+      if (prefetchApkEntryPrefix(apkPath, primaryEntry, appContext)) {
+        return true;
       }
     }
+    return false;
   }
 
-  private static boolean prefetchApkEntryPrefix(@NonNull String apkPath, @NonNull String target) {
+  private static boolean prefetchApkEntryPrefix(
+      @NonNull String apkPath,
+      @NonNull String target,
+      @NonNull Context appContext) {
     try (RandomAccessFile raf = new RandomAccessFile(apkPath, "r")) {
       final long fileSize = raf.length();
       if (fileSize < 22L) {
@@ -1099,20 +1254,10 @@ public class FlutterLoader {
             return false;
           }
           long dataOffset = lfhOffset + 30L + readLe16(lfh, 26) + readLe16(lfh, 28);
-          long toRead = Math.min(compSize, PRE_DLOPEN_PREFETCH_MAX_BYTES);
-          if (dataOffset + toRead > fileSize) {
+          if (dataOffset + compSize > fileSize) {
             return false;
           }
-          raf.seek(dataOffset);
-          byte[] buf = new byte[PRE_DLOPEN_PREFETCH_CHUNK_BYTES];
-          long remaining = toRead;
-          while (remaining > 0L) {
-            int n = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
-            if (n <= 0) {
-              break;
-            }
-            remaining -= n;
-          }
+          prefetchElfColdRegions(raf, dataOffset, compSize, appContext);
           return true;
         }
         pos += entryTotal;
