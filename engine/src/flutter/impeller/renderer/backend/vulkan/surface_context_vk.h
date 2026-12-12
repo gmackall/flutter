@@ -111,6 +111,17 @@ class SurfaceContextVK : public Context,
   void InitializeCommonlyUsedShadersIfNeeded() const override;
 
   // |Context|
+  void SetConcurrentWorkerPool(
+      std::weak_ptr<fml::ConcurrentMessageLoop> worker_loop) override;
+
+  // |Context|
+  const std::shared_ptr<fml::ConcurrentTaskRunner>
+  GetConcurrentWorkerTaskRunner() const override;
+
+  // |Context|
+  size_t GetConcurrentWorkerCount() const override;
+
+  // |Context|
   void DisposeThreadLocalCachedResources() override;
 
   // |Context|

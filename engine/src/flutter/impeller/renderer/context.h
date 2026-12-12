@@ -19,6 +19,11 @@
 #include "impeller/renderer/command_queue.h"
 #include "impeller/renderer/sampler_library.h"
 
+namespace fml {
+class ConcurrentMessageLoop;
+class ConcurrentTaskRunner;
+}  // namespace fml
+
 namespace flutter::testing {
 class DlSurfaceInstanceImpeller;
 }
@@ -227,6 +232,23 @@ class Context {
   /// The workload includes initializing commonly used but not default
   /// shader variants, as well as forcing driver initialization.
   virtual void InitializeCommonlyUsedShadersIfNeeded() const {}
+
+  /// Attaches a shared concurrent worker pool for parallel CPU work (such as
+  /// glyph rasterization) on backends that do not own their own worker pool
+  /// (e.g. OpenGLES). Implementations retain only a weak reference so VM
+  /// shutdown is never impeded.
+  virtual void SetConcurrentWorkerPool(
+      std::weak_ptr<fml::ConcurrentMessageLoop> worker_loop) {}
+
+  /// Returns a concurrent worker task runner suitable for parallel CPU work
+  /// (such as glyph rasterization) if supported by the backend, or nullptr.
+  virtual const std::shared_ptr<fml::ConcurrentTaskRunner>
+  GetConcurrentWorkerTaskRunner() const {
+    return nullptr;
+  }
+
+  /// Returns the number of worker threads behind GetConcurrentWorkerTaskRunner.
+  virtual size_t GetConcurrentWorkerCount() const { return 1u; }
 
   /// Dispose resources that are cached on behalf of the current thread.
   ///

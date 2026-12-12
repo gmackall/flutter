@@ -144,6 +144,20 @@ void SurfaceContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
   parent_->InitializeCommonlyUsedShadersIfNeeded();
 }
 
+void SurfaceContextVK::SetConcurrentWorkerPool(
+    std::weak_ptr<fml::ConcurrentMessageLoop> worker_loop) {
+  parent_->SetConcurrentWorkerPool(std::move(worker_loop));
+}
+
+const std::shared_ptr<fml::ConcurrentTaskRunner>
+SurfaceContextVK::GetConcurrentWorkerTaskRunner() const {
+  return parent_->GetConcurrentWorkerTaskRunner();
+}
+
+size_t SurfaceContextVK::GetConcurrentWorkerCount() const {
+  return parent_->GetConcurrentWorkerCount();
+}
+
 void SurfaceContextVK::ClearCachedTransients() {
   parent_->ClearCachedTransients();
 }

@@ -5,6 +5,8 @@
 #include "impeller/renderer/backend/gles/context_gles.h"
 #include <memory>
 
+#include "flutter/fml/concurrent_message_loop.h"
+
 #include "impeller/base/config.h"
 #include "impeller/base/validation.h"
 #include "impeller/base/version.h"
@@ -114,7 +116,38 @@ bool ContextGLES::IsValid() const {
   return is_valid_;
 }
 
-void ContextGLES::Shutdown() {}
+void ContextGLES::Shutdown() {
+  std::scoped_lock lock(concurrent_worker_mutex_);
+  concurrent_worker_loop_.reset();
+}
+
+// |Context|
+void ContextGLES::SetConcurrentWorkerPool(
+    std::weak_ptr<fml::ConcurrentMessageLoop> worker_loop) {
+  std::scoped_lock lock(concurrent_worker_mutex_);
+  concurrent_worker_loop_ = std::move(worker_loop);
+}
+
+// |Context|
+const std::shared_ptr<fml::ConcurrentTaskRunner>
+ContextGLES::GetConcurrentWorkerTaskRunner() const {
+  std::shared_ptr<fml::ConcurrentMessageLoop> loop;
+  {
+    std::scoped_lock lock(concurrent_worker_mutex_);
+    loop = concurrent_worker_loop_.lock();
+  }
+  return loop ? loop->GetTaskRunner() : nullptr;
+}
+
+// |Context|
+size_t ContextGLES::GetConcurrentWorkerCount() const {
+  std::shared_ptr<fml::ConcurrentMessageLoop> loop;
+  {
+    std::scoped_lock lock(concurrent_worker_mutex_);
+    loop = concurrent_worker_loop_.lock();
+  }
+  return loop ? loop->GetWorkerCount() : 1u;
+}
 
 // |Context|
 std::string ContextGLES::DescribeGpuModel() const {

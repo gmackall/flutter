@@ -670,6 +670,10 @@ ContextVK::GetConcurrentWorkerTaskRunner() const {
   return raster_message_loop_->GetTaskRunner();
 }
 
+size_t ContextVK::GetConcurrentWorkerCount() const {
+  return raster_message_loop_ ? raster_message_loop_->GetWorkerCount() : 1u;
+}
+
 void ContextVK::Shutdown() {
   // There are multiple objects, for example |CommandPoolVK|, that in their
   // destructors make a strong reference to |ContextVK|. Resetting these shared

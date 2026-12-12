@@ -312,8 +312,12 @@ class ContextVK final : public Context,
 
   const std::unique_ptr<DriverInfoVK>& GetDriverInfo() const;
 
+  // |Context|
   const std::shared_ptr<fml::ConcurrentTaskRunner>
-  GetConcurrentWorkerTaskRunner() const;
+  GetConcurrentWorkerTaskRunner() const override;
+
+  // |Context|
+  size_t GetConcurrentWorkerCount() const override;
 
   std::shared_ptr<SurfaceContextVK> CreateSurfaceContext();
 
