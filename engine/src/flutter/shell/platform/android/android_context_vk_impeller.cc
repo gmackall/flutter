@@ -9,7 +9,9 @@
 #include "flutter/impeller/entity/vk/entity_shaders_vk.h"
 #include "flutter/impeller/entity/vk/framebuffer_blend_shaders_vk.h"
 #include "flutter/impeller/entity/vk/modern_shaders_vk.h"
+#include "flutter/impeller/renderer/backend/vulkan/command_pool_vk.h"
 #include "flutter/impeller/renderer/backend/vulkan/context_vk.h"
+#include "flutter/impeller/renderer/backend/vulkan/descriptor_pool_vk.h"
 #include "shell/platform/android/android_rendering_selector.h"
 #include "shell/platform/android/context/android_context.h"
 
@@ -70,6 +72,17 @@ static std::shared_ptr<impeller::Context> CreateImpellerContext(
     FML_LOG(INFO)
         << "Could not set up the Vulkan context on the selected device.";
     return nullptr;
+  }
+
+  // Pre-warm initial Vulkan descriptor and command pools off-thread while
+  // Dart startup runs so early frames avoid synchronous driver pool creation.
+  if (auto descriptor_pool_recycler = context->GetDescriptorPoolRecycler()) {
+    descriptor_pool_recycler->PrewarmAsync(/*count=*/2u);
+  }
+  if (auto command_pool_recycler = context->GetCommandPoolRecycler()) {
+    command_pool_recycler->PrewarmAsync(
+        /*pool_count=*/1u,
+        /*buffers_per_pool=*/impeller::CommandPoolVK::kPrewarmCommandBufferCount);
   }
 
   if (!p_settings.quiet) {

@@ -4,8 +4,10 @@
 
 #include "impeller/renderer/backend/vulkan/descriptor_pool_vk.h"
 
+#include <array>
 #include <optional>
 
+#include "flutter/fml/concurrent_message_loop.h"
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/validation.h"
 
@@ -75,32 +77,65 @@ absl::StatusOr<vk::DescriptorSet> DescriptorPoolVK::AllocateDescriptorSets(
   if (pools_.empty()) {
     CreateNewPool(context_vk).IgnoreError();
   }
+  if (pools_.empty()) {
+    VALIDATION_LOG << "Could not allocate descriptor sets: no descriptor pool.";
+    return absl::Status(absl::StatusCode::kUnknown, "");
+  }
 
-  vk::DescriptorSetAllocateInfo set_info;
-  set_info.setDescriptorPool(pools_.back().get());
-  set_info.setPSetLayouts(&layout);
-  set_info.setDescriptorSetCount(1);
+  std::array<vk::DescriptorSetLayout, kDescriptorSetBatchSize> layouts;
+  layouts.fill(layout);
+  std::array<vk::DescriptorSet, kDescriptorSetBatchSize> sets;
 
-  vk::DescriptorSet set;
-  auto result = context_vk.GetDevice().allocateDescriptorSets(&set_info, &set);
+  auto try_allocate = [&](uint32_t count) -> vk::Result {
+    vk::DescriptorSetAllocateInfo set_info;
+    set_info.setDescriptorPool(pools_.back().get());
+    set_info.setPSetLayouts(layouts.data());
+    set_info.setDescriptorSetCount(count);
+    return context_vk.GetDevice().allocateDescriptorSets(&set_info,
+                                                         sets.data());
+  };
+
+  uint32_t allocated_count = kDescriptorSetBatchSize;
+  auto result = try_allocate(allocated_count);
   if (result == vk::Result::eErrorOutOfPoolMemory ||
       // FragmentedPool == OutOfMemory AND most likely due to fragmentation
       result == vk::Result::eErrorFragmentedPool) {
-    // If the pool ran out of memory, we need to create a new pool.
-    CreateNewPool(context_vk).IgnoreError();
-    set_info.setDescriptorPool(pools_.back().get());
-    result = context_vk.GetDevice().allocateDescriptorSets(&set_info, &set);
+    // First retry a single set on the current pool so low-capacity binding
+    // types (e.g. input attachments) or nearly-full pools do not force an
+    // unnecessary pool allocation.
+    allocated_count = 1u;
+    result = try_allocate(1u);
+    if (result == vk::Result::eErrorOutOfPoolMemory ||
+        result == vk::Result::eErrorFragmentedPool) {
+      // The current pool is genuinely exhausted; create a new pool and retry.
+      if (CreateNewPool(context_vk).ok()) {
+        allocated_count = kDescriptorSetBatchSize;
+        result = try_allocate(allocated_count);
+        if (result == vk::Result::eErrorOutOfPoolMemory ||
+            result == vk::Result::eErrorFragmentedPool) {
+          allocated_count = 1u;
+          result = try_allocate(1u);
+        }
+      }
+    }
   }
-  auto lookup_result =
-      descriptor_sets_.try_emplace(pipeline_key, DescriptorCache{});
-  lookup_result.first->second.used.push_back(set);
 
   if (result != vk::Result::eSuccess) {
     VALIDATION_LOG << "Could not allocate descriptor sets: "
                    << vk::to_string(result);
     return absl::Status(absl::StatusCode::kUnknown, "");
   }
-  return set;
+
+  auto& cache =
+      descriptor_sets_.try_emplace(pipeline_key, DescriptorCache{}).first->second;
+  cache.used.push_back(sets[0]);
+  if (allocated_count > 1u) {
+    cache.unused.reserve(cache.unused.size() + allocated_count - 1u);
+    for (uint32_t i = 1u; i < allocated_count; ++i) {
+      cache.unused.push_back(sets[i]);
+    }
+  }
+  return sets[0];
 }
 
 absl::Status DescriptorPoolVK::CreateNewPool(const ContextVK& context_vk) {
@@ -146,14 +181,8 @@ vk::UniqueDescriptorPool DescriptorPoolRecyclerVK::Get() {
   return Create();
 }
 
-vk::UniqueDescriptorPool DescriptorPoolRecyclerVK::Create() {
-  auto strong_context = context_.lock();
-  if (!strong_context) {
-    VALIDATION_LOG << "Unable to create a descriptor pool";
-    return {};
-  }
-
-  std::vector<vk::DescriptorPoolSize> pools = {
+static vk::UniqueDescriptorPool CreateDescriptorPool(const vk::Device& device) {
+  std::array<vk::DescriptorPoolSize, 4> pools = {
       vk::DescriptorPoolSize{vk::DescriptorType::eCombinedImageSampler,
                              kDefaultBindingSize.texture_bindings},
       vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer,
@@ -168,12 +197,20 @@ vk::UniqueDescriptorPool DescriptorPoolRecyclerVK::Create() {
                        kDefaultBindingSize.storage_bindings +
                        kDefaultBindingSize.subpass_bindings);
   pool_info.setPoolSizes(pools);
-  auto [result, pool] =
-      strong_context->GetDevice().createDescriptorPoolUnique(pool_info);
+  auto [result, pool] = device.createDescriptorPoolUnique(pool_info);
   if (result != vk::Result::eSuccess) {
     VALIDATION_LOG << "Unable to create a descriptor pool";
   }
   return std::move(pool);
+}
+
+vk::UniqueDescriptorPool DescriptorPoolRecyclerVK::Create() {
+  auto strong_context = context_.lock();
+  if (!strong_context) {
+    VALIDATION_LOG << "Unable to create a descriptor pool";
+    return {};
+  }
+  return CreateDescriptorPool(strong_context->GetDevice());
 }
 
 std::shared_ptr<DescriptorPoolVK>
@@ -187,6 +224,63 @@ DescriptorPoolRecyclerVK::GetDescriptorPool() {
     }
   }
   return std::make_shared<DescriptorPoolVK>(context_);
+}
+
+void DescriptorPoolRecyclerVK::PrewarmAsync(size_t count) {
+  if (count == 0u) {
+    return;
+  }
+  auto strong_context = context_.lock();
+  if (!strong_context || !strong_context->IsValid()) {
+    return;
+  }
+  auto worker = strong_context->GetConcurrentWorkerTaskRunner();
+  auto device_holder = strong_context->GetDeviceHolder();
+  if (!worker || !device_holder || !device_holder->GetDevice()) {
+    return;
+  }
+  // Never lock |context_| on the concurrent worker thread: if the last strong
+  // ContextVK reference drops there, ~ContextVK() would try to join the
+  // concurrent message loop from its own worker thread. Hold only
+  // |DeviceHolderVK| (which owns vk::Device with no threads/loops).
+  std::weak_ptr<DeviceHolderVK> weak_device_holder = device_holder;
+  const size_t target = std::min(count, kMaxRecycledPools);
+  worker->PostTask([weak_self = weak_from_this(),
+                    weak_device_holder = std::move(weak_device_holder),
+                    target]() {
+    TRACE_EVENT0("impeller", "DescriptorPoolRecyclerVK::PrewarmAsync");
+    for (size_t i = 0u; i < target; ++i) {
+      auto self = weak_self.lock();
+      if (!self || self->context_.expired()) {
+        return;
+      }
+      {
+        Lock recycled_lock(self->recycled_mutex_);
+        if (self->recycled_.size() >= target) {
+          return;
+        }
+      }
+      auto device_holder = weak_device_holder.lock();
+      if (!device_holder || !device_holder->GetDevice()) {
+        return;
+      }
+      auto pool = CreateDescriptorPool(device_holder->GetDevice());
+      if (!pool) {
+        return;
+      }
+      Lock recycled_lock(self->recycled_mutex_);
+      if (!self->context_.expired() &&
+          self->recycled_.size() < kMaxRecycledPools) {
+        std::vector<vk::UniqueDescriptorPool> pools;
+        pools.emplace_back(std::move(pool));
+        self->recycled_.push_back(std::make_shared<DescriptorPoolVK>(
+            self->context_, DescriptorCacheMap{}, std::move(pools)));
+      } else {
+        pool.reset();
+        return;
+      }
+    }
+  });
 }
 
 }  // namespace impeller

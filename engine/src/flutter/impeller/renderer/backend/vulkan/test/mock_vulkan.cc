@@ -561,8 +561,10 @@ VkResult vkAllocateCommandBuffers(
     VkCommandBuffer* pCommandBuffers) {
   MockDevice* mock_device = MockDevice::Unwrap(device);
   mock_device->AddCalledFunction("vkAllocateCommandBuffers");
-  *pCommandBuffers =
-      reinterpret_cast<VkCommandBuffer>(mock_device->NewCommandBuffer());
+  for (uint32_t i = 0u; i < pAllocateInfo->commandBufferCount; ++i) {
+    pCommandBuffers[i] =
+        reinterpret_cast<VkCommandBuffer>(mock_device->NewCommandBuffer());
+  }
   return VK_SUCCESS;
 }
 
@@ -636,6 +638,8 @@ VkResult vkCreateImageView(VkDevice device,
                            const VkImageViewCreateInfo* pCreateInfo,
                            const VkAllocationCallbacks* pAllocator,
                            VkImageView* pView) {
+  MockDevice* mock_device = MockDevice::Unwrap(device);
+  mock_device->AddCalledFunction("vkCreateImageView");
   // Handles are distinct so tests can tell two views of the same image apart.
   static std::atomic_uint64_t next_handle = 0xFEE1DEAD;
   *pView = reinterpret_cast<VkImageView>(next_handle.fetch_add(1));
@@ -1082,6 +1086,12 @@ VkResult vkAllocateDescriptorSets(
     VkDescriptorSet* pDescriptorSets) {
   MockDevice* mock_device = MockDevice::Unwrap(device);
   mock_device->AddCalledFunction("vkAllocateDescriptorSets");
+  if (pDescriptorSets != nullptr && pAllocateInfo != nullptr) {
+    for (uint32_t i = 0u; i < pAllocateInfo->descriptorSetCount; ++i) {
+      pDescriptorSets[i] = reinterpret_cast<VkDescriptorSet>(
+          static_cast<uintptr_t>(0x1000u + i));
+    }
+  }
   return VK_SUCCESS;
 }
 

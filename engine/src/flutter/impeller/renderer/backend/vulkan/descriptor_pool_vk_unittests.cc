@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <chrono>
+#include <thread>
+
 #include "flutter/testing/testing.h"  // IWYU pragma: keep.
 #include "impeller/renderer/backend/vulkan/command_buffer_vk.h"
 #include "impeller/renderer/backend/vulkan/descriptor_pool_vk.h"
@@ -119,11 +122,13 @@ TEST(DescriptorPoolRecyclerVKTest, DescriptorsAreRecycled) {
         pool.AllocateDescriptorSets({}, /*pipeline_key=*/0, *context).ok());
   }
 
-  // Should reuse the same descriptor set allocated above.
+  // Should reuse the batch of descriptor sets allocated above.
   std::shared_ptr<DescriptorPoolVK> pool =
       context->GetDescriptorPoolRecycler()->GetDescriptorPool();
-  EXPECT_TRUE(
-      pool->AllocateDescriptorSets({}, /*pipeline_key=*/0, *context).ok());
+  for (size_t i = 0u; i < DescriptorPoolVK::kDescriptorSetBatchSize; ++i) {
+    EXPECT_TRUE(
+        pool->AllocateDescriptorSets({}, /*pipeline_key=*/0, *context).ok());
+  }
 
   std::shared_ptr<std::vector<std::string>> called =
       GetMockVulkanFunctions(context->GetDevice());
@@ -131,12 +136,53 @@ TEST(DescriptorPoolRecyclerVKTest, DescriptorsAreRecycled) {
       std::count(called->begin(), called->end(), "vkAllocateDescriptorSets"),
       1);
 
-  // Should allocate a new descriptor set.
+  // Exhausting the first batch allocates a second batch.
   EXPECT_TRUE(
       pool->AllocateDescriptorSets({}, /*pipeline_key=*/0, *context).ok());
   EXPECT_EQ(
       std::count(called->begin(), called->end(), "vkAllocateDescriptorSets"),
       2);
+  context->Shutdown();
+}
+
+TEST(DescriptorPoolRecyclerVKTest, PrewarmAsyncPopulatesRecycledPools) {
+  std::shared_ptr<ContextVK> context = MockVulkanContextBuilder().Build();
+  context->GetDescriptorPoolRecycler()->PrewarmAsync(/*count=*/2u);
+  // Drain the concurrent worker loop by shutting down, or wait until two pools
+  // are created. Poll briefly since PrewarmAsync runs on the worker loop.
+  std::shared_ptr<DescriptorPoolVK> pool1;
+  std::shared_ptr<DescriptorPoolVK> pool2;
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    auto called = GetMockVulkanFunctions(context->GetDevice());
+    if (std::count(called->begin(), called->end(), "vkCreateDescriptorPool") >=
+        2) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  pool1 = context->GetDescriptorPoolRecycler()->GetDescriptorPool();
+  pool2 = context->GetDescriptorPoolRecycler()->GetDescriptorPool();
+  EXPECT_TRUE(
+      pool1->AllocateDescriptorSets({}, /*pipeline_key=*/0, *context).ok());
+  EXPECT_TRUE(
+      pool2->AllocateDescriptorSets({}, /*pipeline_key=*/0, *context).ok());
+  auto called = GetMockVulkanFunctions(context->GetDevice());
+  EXPECT_EQ(
+      std::count(called->begin(), called->end(), "vkCreateDescriptorPool"), 2u);
+  pool1.reset();
+  pool2.reset();
+  context->Shutdown();
+}
+
+TEST(DescriptorPoolRecyclerVKTest,
+     PrewarmAsyncDoesNotSelfJoinOnImmediateContextDestruction) {
+  for (int iter = 0; iter < 8; ++iter) {
+    auto context = MockVulkanContextBuilder().Build();
+    context->GetDescriptorPoolRecycler()->PrewarmAsync(/*count=*/2u);
+    // Drop the last ContextVK reference immediately without Shutdown(): the
+    // worker task must hold only DeviceHolderVK, never a strong ContextVK.
+    context.reset();
+  }
 }
 
 }  // namespace testing

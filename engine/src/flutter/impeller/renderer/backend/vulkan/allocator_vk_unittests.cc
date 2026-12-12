@@ -15,6 +15,7 @@
 #include "impeller/renderer/backend/vulkan/device_buffer_vk.h"
 #include "impeller/renderer/backend/vulkan/shared_object_vk.h"
 #include "impeller/renderer/backend/vulkan/test/mock_vulkan.h"
+#include "impeller/renderer/backend/vulkan/texture_vk.h"
 #include "impeller/renderer/command_buffer.h"
 #include "impeller/renderer/render_pass.h"
 #include "impeller/renderer/render_target.h"
@@ -250,6 +251,57 @@ TEST(AllocatorVKTest, SharedObjectReleasesHandleAfterDeviceIsDestroyed) {
   shared_framebuffer.reset();
   EXPECT_EQ(std::find(called->begin(), called->end(), "vkDestroyFramebuffer"),
             called->end());
+}
+
+TEST(AllocatorVKTest, SkipsRedundantRenderTargetImageViews) {
+  auto const context = MockVulkanContextBuilder().Build();
+  ASSERT_TRUE(context);
+  auto allocator = context->GetResourceAllocator();
+  auto const called = GetMockVulkanFunctions(context->GetDevice());
+
+  // 1. Sampled-only texture creates only 1 ImageView and no RT view.
+  auto sampled = allocator->CreateTexture(TextureDescriptor{
+      .storage_mode = StorageMode::kDevicePrivate,
+      .format = PixelFormat::kR8G8B8A8UNormInt,
+      .size = {64, 64},
+      .usage = TextureUsage::kShaderRead,
+  });
+  ASSERT_TRUE(sampled);
+  EXPECT_EQ(std::count(called->begin(), called->end(), "vkCreateImageView"),
+            1u);
+  EXPECT_EQ(TextureVK::Cast(*sampled).GetRenderTargetView(),
+            vk::ImageView{VK_NULL_HANDLE});
+
+  // 2. Single-mip 2D render target reuses its primary ImageView (total +1 = 2).
+  auto rt_single = allocator->CreateTexture(TextureDescriptor{
+      .storage_mode = StorageMode::kDevicePrivate,
+      .format = PixelFormat::kR8G8B8A8UNormInt,
+      .size = {64, 64},
+      .usage = TextureUsage::kRenderTarget | TextureUsage::kShaderRead,
+  });
+  ASSERT_TRUE(rt_single);
+  EXPECT_EQ(std::count(called->begin(), called->end(), "vkCreateImageView"),
+            2u);
+  EXPECT_EQ(TextureVK::Cast(*rt_single).GetRenderTargetView(),
+            TextureVK::Cast(*rt_single).GetImageView());
+
+  // 3. Mipmapped render target still creates per-mip RT views (1 + 3 = +4 = 6).
+  auto rt_mipped = allocator->CreateTexture(TextureDescriptor{
+      .storage_mode = StorageMode::kDevicePrivate,
+      .format = PixelFormat::kR8G8B8A8UNormInt,
+      .size = {64, 64},
+      .mip_count = 3u,
+      .usage = TextureUsage::kRenderTarget | TextureUsage::kShaderRead,
+  });
+  ASSERT_TRUE(rt_mipped);
+  EXPECT_EQ(std::count(called->begin(), called->end(), "vkCreateImageView"),
+            6u);
+  EXPECT_NE(TextureVK::Cast(*rt_mipped).GetRenderTargetView(0, 0),
+            vk::ImageView{VK_NULL_HANDLE});
+  EXPECT_NE(TextureVK::Cast(*rt_mipped).GetRenderTargetView(2, 0),
+            vk::ImageView{VK_NULL_HANDLE});
+
+  context->Shutdown();
 }
 
 }  // namespace testing

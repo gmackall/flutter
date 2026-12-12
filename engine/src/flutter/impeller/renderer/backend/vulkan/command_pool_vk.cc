@@ -8,6 +8,8 @@
 #include <optional>
 #include <utility>
 
+#include "flutter/fml/concurrent_message_loop.h"
+#include "flutter/fml/trace_event.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
 #include "impeller/renderer/backend/vulkan/resource_manager_vk.h"
 
@@ -132,7 +134,7 @@ vk::UniqueCommandBuffer CommandPoolVK::CreateCommandBuffer() {
   info.setCommandBufferCount(1u);
   info.setLevel(vk::CommandBufferLevel::ePrimary);
   auto [result, buffers] = device.allocateCommandBuffersUnique(info);
-  if (result != vk::Result::eSuccess) {
+  if (result != vk::Result::eSuccess || buffers.empty()) {
     return {};
   }
   return std::move(buffers[0]);
@@ -325,6 +327,86 @@ void CommandPoolRecyclerVK::Dispose() {
       found->second.erase(std::this_thread::get_id());
     }
   }
+}
+
+void CommandPoolRecyclerVK::PrewarmAsync(size_t pool_count,
+                                         size_t buffers_per_pool) {
+  if (pool_count == 0u) {
+    return;
+  }
+  auto strong_context = context_.lock();
+  if (!strong_context || !strong_context->IsValid()) {
+    return;
+  }
+  auto worker = strong_context->GetConcurrentWorkerTaskRunner();
+  auto device_holder = strong_context->GetDeviceHolder();
+  auto graphics_queue = strong_context->GetGraphicsQueue();
+  if (!worker || !device_holder || !device_holder->GetDevice() ||
+      !graphics_queue) {
+    return;
+  }
+  // Never lock |context_| on the concurrent worker thread: if the last strong
+  // ContextVK reference drops there, ~ContextVK() would try to join the
+  // concurrent message loop from its own worker thread. Hold only
+  // |DeviceHolderVK| (which owns vk::Device with no threads/loops).
+  std::weak_ptr<DeviceHolderVK> weak_device_holder = device_holder;
+  const uint32_t queue_family_index = graphics_queue->GetIndex().family;
+  const size_t target = std::min(pool_count, kMaxRecycledPools);
+  worker->PostTask([weak_self = weak_from_this(),
+                    weak_device_holder = std::move(weak_device_holder),
+                    queue_family_index, target, buffers_per_pool]() {
+    TRACE_EVENT0("impeller", "CommandPoolRecyclerVK::PrewarmAsync");
+    for (size_t i = 0u; i < target; ++i) {
+      auto self = weak_self.lock();
+      if (!self || self->context_.expired()) {
+        return;
+      }
+      {
+        Lock recycled_lock(self->recycled_mutex_);
+        if (self->recycled_.size() >= target) {
+          return;
+        }
+      }
+      auto device_holder = weak_device_holder.lock();
+      if (!device_holder || !device_holder->GetDevice()) {
+        return;
+      }
+      const vk::Device& device = device_holder->GetDevice();
+      vk::CommandPoolCreateInfo info;
+      info.setQueueFamilyIndex(queue_family_index);
+      info.setFlags(vk::CommandPoolCreateFlagBits::eTransient);
+
+      auto [result, pool] = device.createCommandPoolUnique(info);
+      if (result != vk::Result::eSuccess) {
+        return;
+      }
+      std::vector<vk::UniqueCommandBuffer> buffers;
+      if (buffers_per_pool > 0u) {
+        vk::CommandBufferAllocateInfo alloc_info;
+        alloc_info.setCommandPool(pool.get());
+        alloc_info.setCommandBufferCount(
+            static_cast<uint32_t>(buffers_per_pool));
+        alloc_info.setLevel(vk::CommandBufferLevel::ePrimary);
+        auto [alloc_res, alloc_buffers] =
+            device.allocateCommandBuffersUnique(alloc_info);
+        if (alloc_res == vk::Result::eSuccess) {
+          buffers = std::move(alloc_buffers);
+        }
+      }
+      Lock recycled_lock(self->recycled_mutex_);
+      if (!self->context_.expired() &&
+          self->recycled_.size() < kMaxRecycledPools) {
+        self->recycled_.push_back(RecycledData{
+            .pool = std::move(pool),
+            .buffers = std::move(buffers),
+        });
+      } else {
+        buffers.clear();
+        pool.reset();
+        return;
+      }
+    }
+  });
 }
 
 void CommandPoolRecyclerVK::DestroyThreadLocalPools() {
