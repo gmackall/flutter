@@ -37,6 +37,7 @@ import io.flutter.embedding.engine.FlutterEngineGroup;
 import io.flutter.embedding.engine.FlutterEngineGroupCache;
 import io.flutter.embedding.engine.FlutterShellArgs;
 import io.flutter.embedding.engine.dart.DartExecutor;
+import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
 import io.flutter.plugin.platform.PlatformPlugin;
@@ -211,6 +212,7 @@ import java.util.List;
    */
   void onAttach(@NonNull Context context) {
     ensureAlive();
+    FlutterStartupPrewarmer.prefetchContentSettingsAsync(context);
 
     if (android.os.Build.VERSION.SDK_INT >= API_LEVELS.API_34
         && host.getRenderMode() == RenderMode.surface) {

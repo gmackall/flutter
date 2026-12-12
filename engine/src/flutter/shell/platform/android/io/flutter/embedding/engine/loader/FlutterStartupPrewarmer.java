@@ -90,15 +90,53 @@ public final class FlutterStartupPrewarmer {
   private static final int GATE_DENY = -1;
   private static final int GATE_UNKNOWN = 0;
 
+  private static final class SystemServiceSettings {
+    final boolean accessibilityEnabled;
+    final boolean touchExplorationEnabled;
+    final boolean highContrast;
+    final boolean nativeSpellCheckServiceDefined;
+
+    SystemServiceSettings(
+        boolean accessibilityEnabled,
+        boolean touchExplorationEnabled,
+        boolean highContrast,
+        boolean nativeSpellCheckServiceDefined) {
+      this.accessibilityEnabled = accessibilityEnabled;
+      this.touchExplorationEnabled = touchExplorationEnabled;
+      this.highContrast = highContrast;
+      this.nativeSpellCheckServiceDefined = nativeSpellCheckServiceDefined;
+    }
+  }
+
+  private static final class ContentSettings {
+    final boolean disableAnimations;
+    final boolean invertColors;
+    final boolean brieflyShowPassword;
+    final boolean use24HourFormat;
+
+    ContentSettings(
+        boolean disableAnimations,
+        boolean invertColors,
+        boolean brieflyShowPassword,
+        boolean use24HourFormat) {
+      this.disableAnimations = disableAnimations;
+      this.invertColors = invertColors;
+      this.brieflyShowPassword = brieflyShowPassword;
+      this.use24HourFormat = use24HourFormat;
+    }
+  }
+
   private static final AtomicBoolean attachDispatched = new AtomicBoolean(false);
   private static final AtomicBoolean started = new AtomicBoolean(false);
+  private static final AtomicBoolean contentSettingsStarted = new AtomicBoolean(false);
   private static final AtomicBoolean settingsConsumed = new AtomicBoolean(false);
   private static final AtomicBoolean inputPrewarmed = new AtomicBoolean(false);
   private static final AtomicReference<AssetManager> cachedPackageAssets =
       new AtomicReference<>(null);
   @Nullable private static volatile Context prewarmedAppContext;
   @Nullable private static volatile ApplicationInfo cachedApplicationInfo;
-  @Nullable private static volatile Future<SettingsSnapshot> settingsFuture;
+  @Nullable private static volatile Future<SystemServiceSettings> systemSettingsFuture;
+  @Nullable private static volatile Future<ContentSettings> contentSettingsFuture;
   private static volatile float cachedRefreshRateFps = -1.0f;
   @Nullable private static volatile Boolean cachedHasHingeSensor;
 
@@ -162,10 +200,12 @@ public final class FlutterStartupPrewarmer {
       }
       prewarmedAppContext = appContext;
 
-      // 1. Pre-fetch synchronous Binder-backed settings (and foldable hinge probe) in parallel
-      //    with native library loading so FlutterView.attachToFlutterEngine / AccessibilityBridge
-      //    avoid main-thread Binder stalls.
-      settingsFuture = executor.submit(() -> prefetchSettingsAndAssets(appContext));
+      // 1. Pre-fetch non-ContentProvider system-service settings needed by
+      //    FlutterView.attachToFlutterEngine and AccessibilityBridge.
+      //    SettingsProvider queries are intentionally deferred until Activity.onCreate
+      //    (prefetchContentSettingsAsync) so bindApplication never contends with
+      //    ActivityManagerService.mGlobalLock or Settings$ContentProviderHolder.
+      systemSettingsFuture = executor.submit(() -> prefetchSystemServiceSettings(appContext));
 
       // 2. Pre-boot FlutterLoader + libflutter.so + FlutterMain::Init + DartVM + Impeller Context
       //    directly on this worker thread (no extra thread handoff), synchronized against
@@ -266,14 +306,34 @@ public final class FlutterStartupPrewarmer {
   static void resetForTesting() {
     attachDispatched.set(false);
     started.set(false);
+    contentSettingsStarted.set(false);
     settingsConsumed.set(false);
     inputPrewarmed.set(false);
     cachedPackageAssets.set(null);
     prewarmedAppContext = null;
     cachedApplicationInfo = null;
-    settingsFuture = null;
+    systemSettingsFuture = null;
+    contentSettingsFuture = null;
     cachedRefreshRateFps = -1.0f;
     cachedHasHingeSensor = null;
+  }
+
+  /**
+   * Begins asynchronous pre-fetching of ContentResolver-backed {@link Settings} values once
+   * {@code Activity.onCreate} has started (after {@code Activity.attach}/{@code PhoneWindow} have
+   * acquired {@code SettingsProvider} and {@code ActivityManagerService.mGlobalLock} has been
+   * released). Safe to call multiple times; no-op if application-birth pre-warming did not run.
+   */
+  public static void prefetchContentSettingsAsync(@Nullable Context context) {
+    if (!matchesPrewarmedContext(context) || !contentSettingsStarted.compareAndSet(false, true)) {
+      return;
+    }
+    final Context appContext =
+        context.getApplicationContext() != null ? context.getApplicationContext() : context;
+    contentSettingsFuture =
+        FlutterInjector.instance()
+            .executorService()
+            .submit(() -> prefetchContentSettings(appContext));
   }
 
   /**
@@ -365,14 +425,38 @@ public final class FlutterStartupPrewarmer {
    */
   @Nullable
   public static SettingsSnapshot consumeSettingsSnapshot(@Nullable Context context) {
-    final Future<SettingsSnapshot> future = settingsFuture;
-    if (future == null
+    final Future<SystemServiceSettings> sysFuture = systemSettingsFuture;
+    if (sysFuture == null
         || !matchesPrewarmedContext(context)
         || !settingsConsumed.compareAndSet(false, true)) {
       return null;
     }
     try {
-      return future.get();
+      final SystemServiceSettings sys = sysFuture.get();
+      if (sys == null) {
+        return null;
+      }
+      final Future<ContentSettings> contentFuture = contentSettingsFuture;
+      final ContentSettings content;
+      if (contentFuture != null) {
+        content = contentFuture.get();
+      } else {
+        final Context appContext =
+            context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        content = prefetchContentSettings(appContext);
+      }
+      if (content == null) {
+        return null;
+      }
+      return new SettingsSnapshot(
+          sys.accessibilityEnabled,
+          sys.touchExplorationEnabled,
+          content.disableAnimations,
+          content.invertColors,
+          sys.highContrast,
+          content.brieflyShowPassword,
+          content.use24HourFormat,
+          sys.nativeSpellCheckServiceDefined);
     } catch (Throwable throwable) {
       return null;
     }
@@ -387,25 +471,11 @@ public final class FlutterStartupPrewarmer {
   }
 
   @Nullable
-  private static SettingsSnapshot prefetchSettingsAndAssets(@NonNull Context appContext) {
-    try (TraceSection e = TraceSection.scoped("FlutterStartupPrewarmer#prefetchSettings")) {
-      // Query AccessibilityManager first while still in bindApplication, well before
-      // FlutterView.<init> / AccessibilityBridge queries AccessibilityManager on the main thread.
-      boolean a11yEnabled = false;
-      boolean touchExplorationEnabled = false;
-      try {
-        AccessibilityManager am =
-            (AccessibilityManager) appContext.getSystemService(Context.ACCESSIBILITY_SERVICE);
-        if (am != null) {
-          a11yEnabled = am.isEnabled();
-          touchExplorationEnabled = am.isTouchExplorationEnabled();
-        }
-      } catch (Throwable ignored) {
-      }
-
-      // Pre-fetch primary display refresh rate in parallel with libflutter.so dlopen so
-      // FlutterLoader.preloadAsync() and VsyncWaiter.getInstance() avoid a synchronous
-      // DisplayManager Binder IPC on the main thread.
+  private static SystemServiceSettings prefetchSystemServiceSettings(@NonNull Context appContext) {
+    try (TraceSection e = TraceSection.scoped("FlutterStartupPrewarmer#prefetchSystemSettings")) {
+      // Pre-fetch primary display refresh rate FIRST during bindApplication so
+      // DisplayManagerGlobal's local display cache is warm before FlutterLoader.preloadAsync(),
+      // VsyncWaiter.getInstance(), or HWUI RenderThread contend on DisplayManagerGlobal.
       if (cachedRefreshRateFps <= 0.0f) {
         try {
           DisplayManager dm =
@@ -420,6 +490,59 @@ public final class FlutterStartupPrewarmer {
         }
       }
 
+      // Query AccessibilityManager while still in bindApplication, well before
+      // FlutterView.<init> / AccessibilityBridge queries AccessibilityManager on the main thread.
+      boolean a11yEnabled = false;
+      boolean touchExplorationEnabled = false;
+      try {
+        AccessibilityManager am =
+            (AccessibilityManager) appContext.getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (am != null) {
+          a11yEnabled = am.isEnabled();
+          touchExplorationEnabled = am.isTouchExplorationEnabled();
+        }
+      } catch (Throwable ignored) {
+      }
+
+      boolean highContrast = false;
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+        try {
+          highContrast = Api34Impl.isHighContrast(appContext);
+        } catch (Throwable ignored) {
+        }
+      }
+
+      boolean nativeSpellCheckServiceDefined = false;
+      try {
+        TextServicesManager tsm =
+            (TextServicesManager)
+                appContext.getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
+        if (tsm != null) {
+          if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
+            nativeSpellCheckServiceDefined = Api31Impl.isGboardSpellCheckerEnabled(tsm);
+          } else {
+            nativeSpellCheckServiceDefined = true;
+          }
+        }
+      } catch (Throwable ignored) {
+      }
+
+      // Pre-warm Jetpack WindowManager extensions off-thread only on foldable hardware with a
+      // hinge sensor, and populate cachedHasHingeSensor before FlutterView.onAttachedToWindow().
+      if (hasHardwareHingeSensor(appContext)) {
+        WindowInfoRepositoryCallbackAdapterWrapper.preload(appContext);
+      }
+
+      return new SystemServiceSettings(
+          a11yEnabled, touchExplorationEnabled, highContrast, nativeSpellCheckServiceDefined);
+    } catch (Throwable throwable) {
+      return null;
+    }
+  }
+
+  @Nullable
+  private static ContentSettings prefetchContentSettings(@NonNull Context appContext) {
+    try (TraceSection e = TraceSection.scoped("FlutterStartupPrewarmer#prefetchContentSettings")) {
       ContentResolver cr = appContext.getContentResolver();
       boolean disableAnimations = false;
       boolean invertColors = false;
@@ -445,50 +568,14 @@ public final class FlutterStartupPrewarmer {
         }
       }
 
-      boolean highContrast = false;
-      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
-        try {
-          highContrast = Api34Impl.isHighContrast(appContext);
-        } catch (Throwable ignored) {
-        }
-      }
-
       boolean use24HourFormat = false;
       try {
         use24HourFormat = DateFormat.is24HourFormat(appContext);
       } catch (Throwable ignored) {
       }
 
-      boolean nativeSpellCheckServiceDefined = false;
-      try {
-        TextServicesManager tsm =
-            (TextServicesManager)
-                appContext.getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
-        if (tsm != null) {
-          if (Build.VERSION.SDK_INT >= API_LEVELS.API_31) {
-            nativeSpellCheckServiceDefined = Api31Impl.isGboardSpellCheckerEnabled(tsm);
-          } else {
-            nativeSpellCheckServiceDefined = true;
-          }
-        }
-      } catch (Throwable ignored) {
-      }
-
-      // Pre-warm Jetpack WindowManager extensions off-thread only on foldable hardware with a
-      // hinge sensor, and populate cachedHasHingeSensor before FlutterView.onAttachedToWindow().
-      if (hasHardwareHingeSensor(appContext)) {
-        WindowInfoRepositoryCallbackAdapterWrapper.preload(appContext);
-      }
-
-      return new SettingsSnapshot(
-          a11yEnabled,
-          touchExplorationEnabled,
-          disableAnimations,
-          invertColors,
-          highContrast,
-          brieflyShowPassword,
-          use24HourFormat,
-          nativeSpellCheckServiceDefined);
+      return new ContentSettings(
+          disableAnimations, invertColors, brieflyShowPassword, use24HourFormat);
     } catch (Throwable throwable) {
       return null;
     }
