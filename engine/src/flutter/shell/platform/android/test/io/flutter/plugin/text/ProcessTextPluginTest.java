@@ -31,6 +31,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -102,6 +103,47 @@ public class ProcessTextPluginTest {
     final String action1Id = "mockActivityName.Action1";
     final String action2Id = "mockActivityName.Action2";
     assertEquals(textActions, Map.of(action1Id, "Action1", action2Id, "Action2"));
+  }
+
+  @Test
+  public void queryTextActionsCachesLabelsPerLocale() {
+    DartExecutor mockDartExecutor = mock(DartExecutor.class);
+    BinaryMessenger mockBinaryMessenger = mock(BinaryMessenger.class);
+    when(mockDartExecutor.getBinaryMessenger()).thenReturn(mockBinaryMessenger);
+    doReturn(null).when(mockBinaryMessenger).makeBackgroundTaskQueue();
+    PackageManager mockPackageManager = mock(PackageManager.class);
+    ProcessTextChannel processTextChannel =
+        new ProcessTextChannel(mockDartExecutor, mockPackageManager);
+
+    ResolveInfo action1 = createFakeResolveInfo("Action1", mockPackageManager);
+    List<ResolveInfo> infos = new ArrayList<ResolveInfo>(Arrays.asList(action1));
+    when(mockPackageManager.queryIntentActivities(
+            any(Intent.class), any(PackageManager.ResolveInfoFlags.class)))
+        .thenReturn(infos);
+
+    ProcessTextPlugin processTextPlugin = new ProcessTextPlugin(processTextChannel);
+    Locale originalLocale = Locale.getDefault();
+    try {
+      Locale.setDefault(Locale.US);
+      Map<String, String> first = processTextPlugin.queryTextActions();
+      Map<String, String> second = processTextPlugin.queryTextActions();
+      assertEquals(first, second);
+      verify(action1, times(1)).loadLabel(mockPackageManager);
+
+      // Mutating returned map must not corrupt cached labels.
+      first.clear();
+      assertEquals(Map.of("mockActivityName.Action1", "Action1"), processTextPlugin.queryTextActions());
+      verify(action1, times(1)).loadLabel(mockPackageManager);
+
+      // Locale change invalidates cached labels.
+      when(action1.loadLabel(mockPackageManager)).thenReturn("Action1-FR");
+      Locale.setDefault(Locale.FRANCE);
+      assertEquals(
+          Map.of("mockActivityName.Action1", "Action1-FR"), processTextPlugin.queryTextActions());
+      verify(action1, times(2)).loadLabel(mockPackageManager);
+    } finally {
+      Locale.setDefault(originalLocale);
+    }
   }
 
   @Test

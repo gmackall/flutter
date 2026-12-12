@@ -22,6 +22,7 @@ import 'package:vector_math/vector_math_64.dart';
 
 import 'actions.dart';
 import 'basic.dart';
+import 'binding.dart';
 import 'context_menu_button_item.dart';
 import 'debug.dart';
 import 'focus_manager.dart';
@@ -439,6 +440,7 @@ class SelectableRegionState extends State<SelectableRegion>
 
   /// The list of native text processing actions provided by the engine.
   final List<ProcessTextAction> _processTextActions = <ProcessTextAction>[];
+  bool _processTextActionsInitialized = false;
 
   // The focus node to use if the widget didn't supply one.
   FocusNode? _localFocusNode;
@@ -468,14 +470,38 @@ class SelectableRegionState extends State<SelectableRegion>
             instance.onSecondaryTapDown = _handleRightClickDown;
           },
         );
+    if (WidgetsBinding.instance.firstFrameRasterized || _focusNode.hasFocus) {
+      _ensureProcessTextActionsInitialized();
+    } else {
+      WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) {
+        if (mounted) {
+          _ensureProcessTextActionsInitialized();
+        }
+      });
+    }
+  }
+
+  void _ensureProcessTextActionsInitialized() {
+    if (_processTextActionsInitialized || !mounted) {
+      return;
+    }
+    _processTextActionsInitialized = true;
     _initProcessTextActions();
   }
 
   /// Query the engine to initialize the list of text processing actions to show
   /// in the text selection toolbar.
   Future<void> _initProcessTextActions() async {
-    _processTextActions.clear();
-    _processTextActions.addAll(await _processTextService.queryTextActions());
+    final List<ProcessTextAction> actions = await _processTextService.queryTextActions();
+    if (!mounted) {
+      return;
+    }
+    _processTextActions
+      ..clear()
+      ..addAll(actions);
+    if (actions.isNotEmpty && (_selectionOverlay?.toolbarIsVisible ?? false)) {
+      setState(() {});
+    }
   }
 
   @protected
@@ -549,8 +575,11 @@ class SelectableRegionState extends State<SelectableRegion>
         _selectionStatusNotifier.value = SelectableRegionSelectionStatus.changing;
         _finalizeSelectableRegionStatus();
       }
-    } else if (_webContextMenuEnabled) {
-      PlatformSelectableRegionContextMenu.attach(_selectionDelegate);
+    } else {
+      _ensureProcessTextActionsInitialized();
+      if (_webContextMenuEnabled) {
+        PlatformSelectableRegionContextMenu.attach(_selectionDelegate);
+      }
     }
   }
 
@@ -1375,6 +1404,8 @@ class SelectableRegionState extends State<SelectableRegion>
     if (_webContextMenuEnabled) {
       return false;
     }
+
+    _ensureProcessTextActionsInitialized();
 
     if (_selectionOverlay == null) {
       _createSelectionOverlay();

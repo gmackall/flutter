@@ -12,6 +12,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
 import android.os.Handler;
+import android.os.LocaleList;
 import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -23,6 +24,7 @@ import io.flutter.plugin.common.MethodChannel;
 import io.flutter.plugin.common.PluginRegistry.ActivityResultListener;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 public class ProcessTextPlugin
@@ -39,6 +41,8 @@ public class ProcessTextPlugin
   // The use of a Map for this variable assumes that it is only accessed
   // serially on the background task queue.
   private Map<String, ResolveInfo> resolveInfosById;
+  @Nullable private Map<String, String> cachedLabelsById;
+  @Nullable private String cachedLocaleKey;
 
   // The use of a Map for this variable assumes that it is only accessed
   // serially on the main thread.
@@ -54,17 +58,29 @@ public class ProcessTextPlugin
     processTextChannel.setMethodHandler(this);
   }
 
+  private static String currentLocaleKey() {
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_24) {
+      return LocaleList.getDefault().toLanguageTags();
+    }
+    return Locale.getDefault().toLanguageTag();
+  }
+
   @Override
   public Map<String, String> queryTextActions() {
     if (resolveInfosById == null) {
       cacheResolveInfos();
     }
-    Map<String, String> result = new HashMap<String, String>();
-    for (String id : resolveInfosById.keySet()) {
-      final ResolveInfo info = resolveInfosById.get(id);
-      result.put(id, info.loadLabel(packageManager).toString());
+    final String localeKey = currentLocaleKey();
+    if (cachedLabelsById != null && localeKey.equals(cachedLocaleKey)) {
+      return new HashMap<String, String>(cachedLabelsById);
     }
-    return result;
+    Map<String, String> result = new HashMap<String, String>(resolveInfosById.size());
+    for (Map.Entry<String, ResolveInfo> entry : resolveInfosById.entrySet()) {
+      result.put(entry.getKey(), entry.getValue().loadLabel(packageManager).toString());
+    }
+    cachedLabelsById = result;
+    cachedLocaleKey = localeKey;
+    return new HashMap<String, String>(result);
   }
 
   @Override
