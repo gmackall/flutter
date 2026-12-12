@@ -328,18 +328,27 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
     runtime_stage_set = true;
   }
 
+  std::weak_ptr<fml::ConcurrentMessageLoop> concurrent_worker_loop =
+      shell->GetDartVM() ? shell->GetDartVM()->GetConcurrentMessageLoop()
+                         : nullptr;
   fml::TaskRunner::RunNowOrPostTask(
       task_runners.GetRasterTaskRunner(),
       fml::MakeCopyable(
           [impeller_context_promise = std::move(impeller_context_promise),  //
            runtime_stage_backend = std::move(runtime_stage_backend),        //
            runtime_stage_set,                                               //
-           platform_view_ptr]() mutable {
+           platform_view_ptr,                                               //
+           concurrent_worker_loop =
+               std::move(concurrent_worker_loop)]() mutable {
             TRACE_EVENT0("flutter", "CreateImpellerContext");
             platform_view_ptr->SetupImpellerContext();
             std::shared_ptr<impeller::Context> impeller_context =
                 platform_view_ptr->GetImpellerContext();
             if (impeller_context) {
+              if (!impeller_context->GetConcurrentWorkerTaskRunner()) {
+                impeller_context->SetConcurrentWorkerPool(
+                    std::move(concurrent_worker_loop));
+              }
               if (!runtime_stage_set) {
                 runtime_stage_backend.set_value(
                     impeller_context->GetRuntimeStageBackend());

@@ -235,6 +235,13 @@ class Context {
     InitializeCommonlyUsedShadersIfNeeded();
   }
 
+  /// Attaches a shared concurrent worker pool for parallel CPU work (such as
+  /// glyph rasterization) on backends that do not own their own worker pool
+  /// (e.g. OpenGLES). Implementations retain only a weak reference so VM
+  /// shutdown is never impeded.
+  virtual void SetConcurrentWorkerPool(
+      std::weak_ptr<fml::ConcurrentMessageLoop> worker_loop) {}
+
   /// Returns a concurrent worker task runner suitable for parallel CPU work
   /// (such as glyph rasterization) if supported by the backend, or nullptr.
   virtual std::shared_ptr<fml::ConcurrentTaskRunner>

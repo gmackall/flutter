@@ -5,6 +5,8 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_CONTEXT_GLES_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_GLES_CONTEXT_GLES_H_
 
+#include <mutex>
+
 #include "impeller/base/backend_cast.h"
 #include "impeller/core/runtime_types.h"
 #include "impeller/renderer/backend/gles/allocator_gles.h"
@@ -76,6 +78,8 @@ class ContextGLES final : public Context,
   std::shared_ptr<AllocatorGLES> resource_allocator_;
   std::shared_ptr<CommandQueue> command_queue_;
   std::shared_ptr<GPUTracerGLES> gpu_tracer_;
+  mutable std::mutex concurrent_worker_mutex_;
+  std::weak_ptr<fml::ConcurrentMessageLoop> concurrent_worker_loop_;
 
   // Note: This is stored separately from the ProcTableGLES CapabilitiesGLES
   // in order to satisfy the Context::GetCapabilities signature which returns
@@ -124,6 +128,17 @@ class ContextGLES final : public Context,
 
   // |Context|
   void Shutdown() override;
+
+  // |Context|
+  void SetConcurrentWorkerPool(
+      std::weak_ptr<fml::ConcurrentMessageLoop> worker_loop) override;
+
+  // |Context|
+  std::shared_ptr<fml::ConcurrentTaskRunner> GetConcurrentWorkerTaskRunner()
+      const override;
+
+  // |Context|
+  size_t GetConcurrentWorkerCount() const override;
 
   // |Context|
   bool AddTrackingFence(const std::shared_ptr<Texture>& texture) const override;
