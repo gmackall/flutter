@@ -355,6 +355,10 @@ public class DartExecutor implements BinaryMessenger {
    * Configuration options that specify which Dart entrypoint function is executed and where to find
    * that entrypoint and other assets required for Dart execution.
    */
+  public void setYieldPlatformMessagesToSyncBarrier(boolean yield) {
+    dartMessenger.setYieldPlatformMessagesToSyncBarrier(yield);
+  }
+
   public static class DartEntrypoint {
     /**
      * Create a DartEntrypoint pointing to the default Flutter assets location with a default Dart

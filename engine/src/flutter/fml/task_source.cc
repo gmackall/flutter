@@ -49,6 +49,9 @@ void TaskSource::PopTask(TaskSourceGrade grade) {
 }
 
 size_t TaskSource::GetNumPendingTasks() const {
+  if (all_pause_requests_ > 0) {
+    return 0;
+  }
   size_t size = primary_task_queue_.size();
   if (secondary_pause_requests_ == 0) {
     size += secondary_task_queue_.size();
@@ -98,6 +101,15 @@ void TaskSource::PauseSecondary() {
 void TaskSource::ResumeSecondary() {
   secondary_pause_requests_--;
   FML_DCHECK(secondary_pause_requests_ >= 0);
+}
+
+void TaskSource::PauseAll() {
+  all_pause_requests_++;
+}
+
+void TaskSource::ResumeAll() {
+  all_pause_requests_--;
+  FML_DCHECK(all_pause_requests_ >= 0);
 }
 
 }  // namespace fml

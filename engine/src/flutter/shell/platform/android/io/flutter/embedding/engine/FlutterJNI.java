@@ -1152,15 +1152,15 @@ public class FlutterJNI {
    * Android adds the window.
    */
   @UiThread
-  public void flushPrewarmFrameTasks() {
+  public boolean flushPrewarmFrameTasks() {
     ensureRunningOnMainThread();
     if (!isAttached()) {
-      return;
+      return false;
     }
-    nativeFlushPrewarmFrameTasks(nativeShellHolderId);
+    return nativeFlushPrewarmFrameTasks(nativeShellHolderId);
   }
 
-  private native void nativeFlushPrewarmFrameTasks(long nativeShellHolderId);
+  private native boolean nativeFlushPrewarmFrameTasks(long nativeShellHolderId);
 
   /**
    * Unregisters a texture that was registered with {@link #registerTexture(long,

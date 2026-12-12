@@ -136,6 +136,10 @@ class MessageLoopTaskQueues {
 
   void ResumeSecondarySource(TaskQueueId queue_id);
 
+  void PauseAll(TaskQueueId queue_id);
+
+  void ResumeAll(TaskQueueId queue_id);
+
  private:
   class MergedQueuesRunner;
 

@@ -112,8 +112,8 @@ bool PlatformView::EnsureFrameSubmitted() {
   return delegate_.OnPlatformViewEnsureFrameSubmitted();
 }
 
-void PlatformView::FlushPrewarmFrameTasks(const fml::closure& flush_tasks) {
-  delegate_.OnPlatformViewFlushPrewarmFrameTasks(flush_tasks);
+bool PlatformView::FlushPrewarmFrameTasks(const fml::closure& flush_tasks) {
+  return delegate_.OnPlatformViewFlushPrewarmFrameTasks(flush_tasks);
 }
 
 void PlatformView::AddView(int64_t view_id,

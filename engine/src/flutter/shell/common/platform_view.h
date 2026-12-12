@@ -204,8 +204,10 @@ class PlatformView {
     /// @param[in]  flush_tasks  Optional embedder callback that drains expired
     ///                          tasks on the current thread's message loop.
     ///
-    virtual void OnPlatformViewFlushPrewarmFrameTasks(
-        const fml::closure& flush_tasks) {}
+    virtual bool OnPlatformViewFlushPrewarmFrameTasks(
+        const fml::closure& flush_tasks) {
+      return false;
+    }
 
     /// @brief  Allocate resources for a new non-implicit view and inform
     ///         Dart about the view, and on success, schedules a new frame.
@@ -762,7 +764,7 @@ class PlatformView {
   /// @param[in]  flush_tasks  Optional embedder callback that drains expired
   ///                          tasks on the current thread's message loop.
   ///
-  void FlushPrewarmFrameTasks(const fml::closure& flush_tasks);
+  bool FlushPrewarmFrameTasks(const fml::closure& flush_tasks);
 
   /// @brief  Used by embedders to notify the shell of a new non-implicit view.
   ///

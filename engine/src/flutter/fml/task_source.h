@@ -71,11 +71,18 @@ class TaskSource {
   /// Resume providing tasks from secondary task heap.
   void ResumeSecondary();
 
+  /// Pause providing tasks from both primary and secondary task heaps.
+  void PauseAll();
+
+  /// Resume providing tasks from both primary and secondary task heaps.
+  void ResumeAll();
+
  private:
   const fml::TaskQueueId task_queue_id_;
   fml::DelayedTaskQueue primary_task_queue_;
   fml::DelayedTaskQueue secondary_task_queue_;
   int secondary_pause_requests_ = 0;
+  int all_pause_requests_ = 0;
 
   FML_DISALLOW_COPY_ASSIGN_AND_MOVE(TaskSource);
 };

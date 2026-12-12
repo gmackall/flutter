@@ -422,4 +422,57 @@ public class DartMessengerTest {
     verify(fakeFlutterJni).invokePlatformMessageResponseCallback(eq(7), any(ByteBuffer.class), eq(2));
     verify(fakeFlutterJni).cleanupMessageData(42);
   }
+
+  @Test
+  public void platformTaskQueueYieldIsPerInstanceAndPreservesFifoWithBoundedDrain() {
+    final PlatformTaskQueue yieldingQueue = new PlatformTaskQueue();
+    final PlatformTaskQueue otherQueue = new PlatformTaskQueue();
+    final LinkedList<Integer> yieldedOrder = new LinkedList<>();
+    final LinkedList<Integer> otherOrder = new LinkedList<>();
+
+    yieldingQueue.setYieldToSyncBarrier(true);
+    // Dispatch > MAX_DRAIN_PER_MESSAGE (16) tasks to verify multi-batch FIFO draining.
+    final int totalTasks = 25;
+    for (int i = 0; i < totalTasks; ++i) {
+      final int idx = i;
+      yieldingQueue.dispatch(() -> yieldedOrder.add(idx));
+    }
+    otherQueue.dispatch(() -> otherOrder.add(100));
+
+    // Other engine's queue is completely unaffected by yieldingQueue's yield state.
+    shadowMainLooper().idle();
+    assertEquals(1, otherOrder.size());
+    assertEquals(100, (int) otherOrder.get(0));
+    assertEquals(totalTasks, yieldedOrder.size());
+    for (int i = 0; i < totalTasks; ++i) {
+      assertEquals(i, (int) yieldedOrder.get(i));
+    }
+
+    // Clearing yield kicks immediate async drain and cancels the safety timeout cleanly.
+    yieldedOrder.clear();
+    yieldingQueue.setYieldToSyncBarrier(true);
+    yieldingQueue.dispatch(() -> yieldedOrder.add(1));
+    yieldingQueue.dispatch(() -> yieldedOrder.add(2));
+    yieldingQueue.setYieldToSyncBarrier(false);
+    shadowMainLooper().idle();
+    assertEquals(2, yieldedOrder.size());
+    assertEquals(1, (int) yieldedOrder.get(0));
+    assertEquals(2, (int) yieldedOrder.get(1));
+  }
+
+  @Test
+  public void dartMessengerYieldFlagRoutesToPlatformTaskQueue() {
+    final FlutterJNI fakeFlutterJni = mock(FlutterJNI.class);
+    final DartMessenger messenger = new DartMessenger(fakeFlutterJni);
+    final LinkedList<String> received = new LinkedList<>();
+    messenger.setMessageHandler(
+        "test/channel", (message, reply) -> received.add("ok"));
+
+    messenger.setYieldPlatformMessagesToSyncBarrier(true);
+    messenger.handleMessageFromDart("test/channel", ByteBuffer.allocateDirect(1), 1, 0L);
+    messenger.setYieldPlatformMessagesToSyncBarrier(false);
+    shadowMainLooper().idle();
+    assertEquals(1, received.size());
+    assertEquals("ok", received.get(0));
+  }
 }

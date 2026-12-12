@@ -695,7 +695,7 @@ class Shell final : public PlatformView::Delegate,
   bool OnPlatformViewEnsureFrameSubmitted() override;
 
   // |PlatformView::Delegate|
-  void OnPlatformViewFlushPrewarmFrameTasks(
+  bool OnPlatformViewFlushPrewarmFrameTasks(
       const fml::closure& flush_tasks) override;
 
   // |PlatformView::Delegate|
@@ -973,8 +973,17 @@ class Shell final : public PlatformView::Delegate,
   void PostPreMergeUITask(const fml::closure& task) const;
   void RunNowOrPostUITask(const fml::closure& task) const;
   void RunNowAndFlushUITask(const fml::closure& task) const;
+  void PauseUIQueueForPrewarmPresent();
+  void ResumeUIQueueForPrewarmPresent() const;
 
   std::shared_ptr<LaunchMergeState> launch_merge_state_;
+  // True while the subsumed UI task queue is paused between prewarm Frame-1
+  // commit and first surface attachment so post-F1 Dart callbacks cannot
+  // preempt Android's first Choreographer#doFrame. Shared atomic so the
+  // bounded safety timer on the IO task runner can resume safely even if the
+  // platform thread blocks on a synchronous platform->UI latch or tears down.
+  std::shared_ptr<std::atomic<bool>> prewarm_present_ui_paused_ =
+      std::make_shared<std::atomic<bool>>(false);
 
   // For accessing the Shell via the raster thread, necessary for various
   // rasterizer callbacks.

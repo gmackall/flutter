@@ -106,7 +106,7 @@ class AndroidShellHolder {
 
   void UpdateDisplayMetrics();
 
-  void FlushPrewarmFrameTasks();
+  bool FlushPrewarmFrameTasks();
 
   // Visible for testing.
   const std::unique_ptr<Shell>& GetShellForTesting() const { return shell_; }

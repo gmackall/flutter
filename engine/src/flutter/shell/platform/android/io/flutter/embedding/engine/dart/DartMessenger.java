@@ -64,6 +64,10 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
   @NonNull private final AtomicBoolean preFirstFrameFlushScheduled = new AtomicBoolean(false);
   @NonNull private final AtomicInteger preFirstFrameFlushCount = new AtomicInteger(0);
 
+  public void setYieldPlatformMessagesToSyncBarrier(boolean yield) {
+    platformTaskQueue.setYieldToSyncBarrier(yield);
+  }
+
   @NonNull
   private WeakHashMap<TaskQueue, DartMessengerTaskQueue> createdTaskQueues =
       new WeakHashMap<TaskQueue, DartMessengerTaskQueue>();

@@ -1186,11 +1186,11 @@ public class FlutterRenderer implements TextureRegistry {
    * Flushes already-queued UI startup tasks and, when a prewarmed surface is active, builds and
    * submits the first frame before Choreographer lays out and attaches the surface.
    */
-  public void flushPrewarmFrameTasks() {
+  public boolean flushPrewarmFrameTasks() {
     if (!prewarmSurfaceRequested || surface != null) {
-      return;
+      return false;
     }
-    flutterJNI.flushPrewarmFrameTasks();
+    return flutterJNI.flushPrewarmFrameTasks();
   }
 
   /**
@@ -1209,7 +1209,16 @@ public class FlutterRenderer implements TextureRegistry {
    * @param surface The render surface.
    * @param onlySwap True if the current active surface should not be detached.
    */
+  @Nullable private Runnable onSurfaceRenderingStartedCallback;
+
+  public void setOnSurfaceRenderingStartedCallback(@Nullable Runnable callback) {
+    this.onSurfaceRenderingStartedCallback = callback;
+  }
+
   public void startRenderingToSurface(@NonNull Surface surface, boolean onlySwap) {
+    if (onSurfaceRenderingStartedCallback != null) {
+      onSurfaceRenderingStartedCallback.run();
+    }
     if (!onlySwap) {
       // Stop rendering to the surface releases the associated native resources, which causes
       // a glitch when toggling between rendering to an image view (hybrid composition) and

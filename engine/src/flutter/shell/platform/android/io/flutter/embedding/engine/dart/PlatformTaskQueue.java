@@ -11,6 +11,7 @@ import android.os.SystemClock;
 import androidx.annotation.NonNull;
 import androidx.annotation.VisibleForTesting;
 import io.flutter.util.HandlerCompat;
+import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** A BinaryMessenger.TaskQueue that posts to the platform thread (aka main thread). */
@@ -23,12 +24,24 @@ public class PlatformTaskQueue implements DartMessenger.DartMessengerTaskQueue {
   // pre-F1 EventChannel cannot sort ahead of Choreographer#doFrame / input indefinitely.
   @VisibleForTesting static final long STARTUP_PRIORITY_MAX_DURATION_MS = 2000L;
   @VisibleForTesting static final int MAX_STARTUP_PRIORITIZED_DISPATCHES = 64;
+  private static final int MAX_DRAIN_PER_MESSAGE = 16;
+  private static final long YIELD_SAFETY_TIMEOUT_MS = 50L;
 
   // Use an async handler because the default is subject to vsync synchronization and can result
   // in delays when dispatching tasks.
   @NonNull private final Handler handler = HandlerCompat.createAsyncHandler(Looper.getMainLooper());
   private volatile long startupPriorityDeadlineUptimeMs = 0L;
   @NonNull private final AtomicInteger startupPrioritizedDispatches = new AtomicInteger(0);
+  // Sync handler used only during the narrow prewarm Frame-1 present window so non-critical
+  // post-F1 platform channel messages (e.g. SystemChrome Binder IPCs) yield to ViewRootImpl's
+  // sync barrier and let the first Choreographer#doFrame attach the surface first, while keeping
+  // strict FIFO delivery relative to subsequent messages.
+  @NonNull private final Handler syncHandler = new Handler(Looper.getMainLooper());
+  private final Object queueLock = new Object();
+  private final ArrayDeque<Runnable> deferredWhileYielding = new ArrayDeque<>();
+  private boolean deferredFlushPosted = false;
+  private boolean yieldToSyncBarrier = false;
+  private final Runnable yieldSafetyTimeout = () -> setYieldToSyncBarrier(false);
 
   void setPrioritizeForStartup(boolean prioritize) {
     if (prioritize) {
@@ -69,7 +82,73 @@ public class PlatformTaskQueue implements DartMessenger.DartMessengerTaskQueue {
     return true;
   }
 
+  public void setYieldToSyncBarrier(boolean yield) {
+    final boolean shouldKickAsyncDrain;
+    synchronized (queueLock) {
+      yieldToSyncBarrier = yield;
+      shouldKickAsyncDrain = !yield && !deferredWhileYielding.isEmpty();
+      if (shouldKickAsyncDrain) {
+        deferredFlushPosted = true;
+      }
+    }
+    handler.removeCallbacks(yieldSafetyTimeout);
+    if (yield) {
+      // Async safety fallback ensures deferred messages can never hang if a sync barrier stalls.
+      handler.postDelayed(yieldSafetyTimeout, YIELD_SAFETY_TIMEOUT_MS);
+    } else if (shouldKickAsyncDrain) {
+      handler.post(this::flushDeferred);
+    }
+  }
+
+  private boolean enqueueIfYielding(@NonNull Runnable runnable) {
+    synchronized (queueLock) {
+      if (yieldToSyncBarrier || deferredFlushPosted) {
+        deferredWhileYielding.addLast(runnable);
+        if (!deferredFlushPosted) {
+          deferredFlushPosted = true;
+          if (yieldToSyncBarrier) {
+            syncHandler.post(this::flushDeferred);
+          } else {
+            handler.post(this::flushDeferred);
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private void flushDeferred() {
+    for (int i = 0; i < MAX_DRAIN_PER_MESSAGE; i++) {
+      final Runnable next;
+      synchronized (queueLock) {
+        next = deferredWhileYielding.pollFirst();
+        if (next == null) {
+          deferredFlushPosted = false;
+          return;
+        }
+      }
+      next.run();
+    }
+    final boolean stillYielding;
+    synchronized (queueLock) {
+      if (deferredWhileYielding.isEmpty()) {
+        deferredFlushPosted = false;
+        return;
+      }
+      stillYielding = yieldToSyncBarrier;
+    }
+    if (stillYielding) {
+      syncHandler.post(this::flushDeferred);
+    } else {
+      handler.post(this::flushDeferred);
+    }
+  }
+
   void dispatchAtStartupPriority(@NonNull Runnable runnable) {
+    if (enqueueIfYielding(runnable)) {
+      return;
+    }
     if (consumeStartupPriorityBudget()) {
       handler.sendMessageAtTime(Message.obtain(handler, runnable), STARTUP_DISPATCH_UPTIME_MILLIS);
       return;
@@ -79,6 +158,9 @@ public class PlatformTaskQueue implements DartMessenger.DartMessengerTaskQueue {
 
   @Override
   public void dispatch(@NonNull Runnable runnable) {
+    if (enqueueIfYielding(runnable)) {
+      return;
+    }
     if (consumeStartupPriorityBudget()) {
       handler.sendMessageAtTime(Message.obtain(handler, runnable), STARTUP_DISPATCH_UPTIME_MILLIS);
       return;

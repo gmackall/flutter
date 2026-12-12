@@ -447,6 +447,8 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     }
 
     this.renderer = new FlutterRenderer(flutterJNI);
+    this.renderer.setOnSurfaceRenderingStartedCallback(
+        () -> this.dartExecutor.setYieldPlatformMessagesToSyncBarrier(false));
     this.platformViewsController = platformViewsController;
     this.platformViewsController2 = platformViewsController2;
 

@@ -624,10 +624,10 @@ static jboolean EnsureFrameSubmitted(JNIEnv* env,
              : JNI_FALSE;
 }
 
-static void FlushPrewarmFrameTasks(JNIEnv* env,
-                                   jobject jcaller,
-                                   jlong shell_holder) {
-  ANDROID_SHELL_HOLDER->FlushPrewarmFrameTasks();
+static jboolean FlushPrewarmFrameTasks(JNIEnv* env,
+                                       jobject jcaller,
+                                       jlong shell_holder) {
+  return ANDROID_SHELL_HOLDER->FlushPrewarmFrameTasks() ? JNI_TRUE : JNI_FALSE;
 }
 
 static void InvokePlatformMessageResponseCallback(JNIEnv* env,
@@ -925,7 +925,7 @@ bool RegisterApi(JNIEnv* env) {
       },
       {
           .name = "nativeFlushPrewarmFrameTasks",
-          .signature = "(J)V",
+          .signature = "(J)Z",
           .fnPtr = reinterpret_cast<void*>(&FlushPrewarmFrameTasks),
       },
       {

@@ -473,11 +473,11 @@ void AndroidShellHolder::UpdateDisplayMetrics() {
   shell_->OnDisplayUpdates(std::move(displays));
 }
 
-void AndroidShellHolder::FlushPrewarmFrameTasks() {
+bool AndroidShellHolder::FlushPrewarmFrameTasks() {
   if (!IsValid() || !shell_ || !platform_view_) {
-    return;
+    return false;
   }
-  platform_view_->FlushPrewarmFrameTasks([]() {
+  return platform_view_->FlushPrewarmFrameTasks([]() {
     if (fml::MessageLoop::IsInitializedForCurrentThread()) {
       fml::MessageLoop::GetCurrent().RunExpiredTasksNow();
     }

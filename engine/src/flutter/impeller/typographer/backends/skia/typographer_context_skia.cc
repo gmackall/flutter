@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,11 @@
 
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/concurrent_message_loop.h"
+#if defined(FML_OS_ANDROID)
+#include <sched.h>
+#include <sys/resource.h>
+#include "flutter/fml/cpu_affinity.h"
+#endif
 #include "flutter/fml/logging.h"
 #include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/fml/trace_event.h"
@@ -1134,7 +1140,7 @@ CollectAndPrepareNewGlyphs(
   // threads never pay cold FT_Open_Face + af_face_globals_compute_style_coverage
   // on a 65k-glyph font for just a handful of glyphs.
   const size_t min_groups_for_worker_tf = is_color_atlas ? 3u : 12u;
-  const size_t max_groups_per_slice = is_color_atlas ? 1u : 6u;
+  const size_t max_groups_per_slice = is_color_atlas ? 1u : 4u;
   const size_t group_weight = is_color_atlas ? 8u : 1u;
 
   std::vector<WorkSlice> shared_slices;
@@ -1284,6 +1290,39 @@ CollectAndPrepareNewGlyphs(
 
       void ExecuteLoop(bool use_worker_ft) {
         TRACE_EVENT0("impeller", "RasterizeGlyphShard");
+#if defined(FML_OS_ANDROID)
+        // Temporarily inherit the blocked raster thread's priority and
+        // non-efficiency core affinity while executing synchronous Frame-1
+        // glyph shards so background async work (e.g., image decoding on
+        // DartVM workers) never preempts 1.raster's CloseAndWait() barrier.
+        int prev_prio = 0;
+        bool have_prev_prio = false;
+        cpu_set_t prev_affinity;
+        CPU_ZERO(&prev_affinity);
+        bool have_prev_affinity = false;
+        std::optional<fml::ScopedCleanupClosure> restore_sched;
+        if (use_worker_ft) {
+          errno = 0;
+          prev_prio = ::getpriority(PRIO_PROCESS, 0);
+          have_prev_prio = (errno == 0);
+          have_prev_affinity =
+              (::sched_getaffinity(0, sizeof(prev_affinity), &prev_affinity) ==
+               0);
+          fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+          if (::setpriority(PRIO_PROCESS, 0, -5) != 0) {
+            ::setpriority(PRIO_PROCESS, 0, -2);
+          }
+          restore_sched.emplace(
+              [prev_prio, have_prev_prio, prev_affinity, have_prev_affinity]() {
+                if (have_prev_affinity) {
+                  ::sched_setaffinity(0, sizeof(prev_affinity), &prev_affinity);
+                } else {
+                  fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
+                }
+                ::setpriority(PRIO_PROCESS, 0, have_prev_prio ? prev_prio : 0);
+              });
+        }
+#endif
 #if defined(FML_OS_ANDROID) || defined(FML_OS_LINUX)
         std::optional<SkTypeface_FreeType::ScopedWorkerFreeType>
             worker_ft_scope;

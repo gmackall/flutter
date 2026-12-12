@@ -650,6 +650,7 @@ Shell::Shell(
 
 Shell::~Shell() {
   WaitForLaunchMergeIfNeeded();
+  ResumeUIQueueForPrewarmPresent();
 
 #if !SLIMPELLER
   PersistentCache::GetCacheForProcess()->RemoveWorkerTaskRunner(
@@ -780,6 +781,49 @@ void Shell::RunNowAndFlushUITask(const fml::closure& task) const {
   }
 }
 
+void Shell::PauseUIQueueForPrewarmPresent() {
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+  const fml::TaskQueueId platform_q =
+      task_runners_.GetPlatformTaskRunner()->GetTaskQueueId();
+  const fml::TaskQueueId ui_q =
+      task_runners_.GetUITaskRunner()->GetTaskQueueId();
+  if (!ui_q.is_valid() || ui_q == platform_q) {
+    return;
+  }
+  bool expected = false;
+  if (!prewarm_present_ui_paused_->compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel)) {
+    return;
+  }
+  fml::MessageLoopTaskQueues::GetInstance()->PauseAll(ui_q);
+  // Post the bounded 16 ms safety timer on the independent IO task runner
+  // (not the platform runner) so that even if platform code blocks on a
+  // synchronous platform->UI latch during this window, ResumeAll(ui_q) is
+  // guaranteed to fire and permanent deadlock is impossible.
+  auto paused_flag = prewarm_present_ui_paused_;
+  auto resume_runner = task_runners_.GetIOTaskRunner()
+                           ? task_runners_.GetIOTaskRunner()
+                           : task_runners_.GetPlatformTaskRunner();
+  resume_runner->PostDelayedTask(
+      [paused_flag = std::move(paused_flag), ui_q]() {
+        if (paused_flag->exchange(false, std::memory_order_acq_rel)) {
+          fml::MessageLoopTaskQueues::GetInstance()->ResumeAll(ui_q);
+        }
+      },
+      fml::TimeDelta::FromMilliseconds(16));
+}
+
+void Shell::ResumeUIQueueForPrewarmPresent() const {
+  if (!prewarm_present_ui_paused_->exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  const fml::TaskQueueId ui_q =
+      task_runners_.GetUITaskRunner()->GetTaskQueueId();
+  if (ui_q.is_valid()) {
+    fml::MessageLoopTaskQueues::GetInstance()->ResumeAll(ui_q);
+  }
+}
+
 std::unique_ptr<Shell> Shell::Spawn(
     RunConfiguration run_configuration,
     const std::string& initial_route,
@@ -795,6 +839,7 @@ std::unique_ptr<Shell> Shell::Spawn(
     // Wait for any in-flight parent UI->platform merge so the child never
     // shares an unmerged UI queue or unmerges the parent's queue on teardown.
     WaitForLaunchMergeIfNeeded();
+    ResumeUIQueueForPrewarmPresent();
     child_settings.merged_platform_ui_thread =
         Settings::MergedPlatformUIThread::kEnabled;
   }
@@ -1145,6 +1190,7 @@ void Shell::OnPlatformViewCreated(std::unique_ptr<Surface> surface) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  ResumeUIQueueForPrewarmPresent();
   prewarmed_surface_->requested.store(false, std::memory_order_release);
   surface_frame_state_ = SurfaceFrameState::kAwaitingFrame;
 
@@ -1241,6 +1287,7 @@ void Shell::OnPlatformViewCreatedDeferred(
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  ResumeUIQueueForPrewarmPresent();
   prewarmed_surface_->requested.store(false, std::memory_order_release);
   surface_frame_state_ = SurfaceFrameState::kAwaitingFrame;
 
@@ -1344,6 +1391,7 @@ void Shell::OnPlatformViewCreatedWithPrewarmedSurface(
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  ResumeUIQueueForPrewarmPresent();
   prewarmed_surface_->requested.store(false, std::memory_order_release);
   const uint64_t expected_metrics_gen =
       prewarmed_surface_->metrics_generation.load(std::memory_order_acquire);
@@ -1474,6 +1522,7 @@ void Shell::OnPlatformViewDestroyed() {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
+  ResumeUIQueueForPrewarmPresent();
   surface_frame_state_ = SurfaceFrameState::kNoSurface;
   prewarmed_surface_->requested.store(false, std::memory_order_release);
   task_runners_.GetUITaskRunner()->PostTask([engine = engine_->GetWeakPtr()]() {
@@ -1590,14 +1639,14 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted() {
 }
 
 // |PlatformView::Delegate|
-void Shell::OnPlatformViewFlushPrewarmFrameTasks(
+bool Shell::OnPlatformViewFlushPrewarmFrameTasks(
     const fml::closure& flush_tasks) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
   if (!engine_ ||
       !prewarmed_surface_->requested.load(std::memory_order_acquire)) {
-    return;
+    return false;
   }
 
   const uint64_t expected_metrics_gen =
@@ -1605,12 +1654,16 @@ void Shell::OnPlatformViewFlushPrewarmFrameTasks(
   if (expected_metrics_gen == 0 ||
       prewarmed_surface_->committed_generation.load(
           std::memory_order_acquire) == expected_metrics_gen) {
-    return;
+    if (expected_metrics_gen > 0) {
+      PauseUIQueueForPrewarmPresent();
+      return true;
+    }
+    return false;
   }
 
   if (!task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
       Dart_CurrentIsolate() != nullptr) {
-    return;
+    return false;
   }
 
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewFlushPrewarmFrameTasks");
@@ -1642,22 +1695,32 @@ void Shell::OnPlatformViewFlushPrewarmFrameTasks(
           std::memory_order_acquire) ||
       !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
       Dart_CurrentIsolate() != nullptr) {
-    return;
+    return false;
   }
 
   const uint64_t current_metrics_gen =
       prewarmed_surface_->metrics_generation.load(std::memory_order_acquire);
   if (current_metrics_gen == 0 ||
-      prewarmed_surface_->ui_applied_generation != current_metrics_gen ||
-      prewarmed_surface_->committed_generation.load(
-          std::memory_order_acquire) == current_metrics_gen) {
-    return;
+      prewarmed_surface_->ui_applied_generation != current_metrics_gen) {
+    return false;
   }
 
-  if (!engine_->BeginScheduledFrameNow()) {
-    engine_->ScheduleFrame();
-    engine_->BeginScheduledFrameNow();
+  if (prewarmed_surface_->committed_generation.load(
+          std::memory_order_acquire) != current_metrics_gen) {
+    if (!engine_->BeginScheduledFrameNow()) {
+      engine_->ScheduleFrame();
+      engine_->BeginScheduledFrameNow();
+    }
   }
+
+  if (weak_self && engine_ &&
+      prewarmed_surface_->requested.load(std::memory_order_acquire) &&
+      prewarmed_surface_->committed_generation.load(
+          std::memory_order_acquire) == current_metrics_gen) {
+    PauseUIQueueForPrewarmPresent();
+    return true;
+  }
+  return false;
 }
 
 // |PlatformView::Delegate|

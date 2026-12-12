@@ -42,6 +42,7 @@ import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
 import io.flutter.plugin.platform.PlatformPlugin;
 import io.flutter.plugin.view.SensitiveContentPlugin;
+import io.flutter.util.HandlerCompat;
 import java.util.Arrays;
 import java.util.List;
 
@@ -807,7 +808,19 @@ import java.util.List;
         .postAtFrontOfQueue(
             () -> {
               if (flutterEngine == engine && engine.getRenderer() != null) {
-                engine.getRenderer().flushPrewarmFrameTasks();
+                engine.getDartExecutor().setYieldPlatformMessagesToSyncBarrier(true);
+                final boolean committed = engine.getRenderer().flushPrewarmFrameTasks();
+                if (committed) {
+                  HandlerCompat.createAsyncHandler(Looper.getMainLooper())
+                      .postDelayed(
+                          () ->
+                              engine.getDartExecutor().setYieldPlatformMessagesToSyncBarrier(false),
+                          16);
+                } else {
+                  // No prewarm frame committed (e.g. async startup awaiting platform channels
+                  // before runApp()): immediately clear yielding and drain on async handler.
+                  engine.getDartExecutor().setYieldPlatformMessagesToSyncBarrier(false);
+                }
               }
             });
   }
@@ -884,6 +897,9 @@ import java.util.List;
   void onDestroyView() {
     Log.v(TAG, "onDestroyView()");
     ensureAlive();
+    if (flutterEngine != null) {
+      flutterEngine.getDartExecutor().setYieldPlatformMessagesToSyncBarrier(false);
+    }
 
     if (activePreDrawListener != null) {
       flutterView.getViewTreeObserver().removeOnPreDrawListener(activePreDrawListener);

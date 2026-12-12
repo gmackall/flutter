@@ -330,6 +330,38 @@ void MessageLoopTaskQueues::ResumeSecondarySource(TaskQueueId queue_id) {
   }
 }
 
+void MessageLoopTaskQueues::PauseAll(TaskQueueId queue_id) {
+  std::lock_guard guard(queue_mutex_);
+  auto it = queue_entries_.find(queue_id);
+  if (it == queue_entries_.end()) {
+    return;
+  }
+  const auto& entry = it->second;
+  entry->task_source->PauseAll();
+  TaskQueueId loop_to_wake =
+      entry->subsumed_by != kUnmerged ? entry->subsumed_by : queue_id;
+  if (!HasPendingTasksUnlocked(loop_to_wake)) {
+    WakeUpUnlocked(loop_to_wake, fml::TimePoint::Max());
+  } else {
+    WakeUpUnlocked(loop_to_wake, GetNextWakeTimeUnlocked(loop_to_wake));
+  }
+}
+
+void MessageLoopTaskQueues::ResumeAll(TaskQueueId queue_id) {
+  std::lock_guard guard(queue_mutex_);
+  auto it = queue_entries_.find(queue_id);
+  if (it == queue_entries_.end()) {
+    return;
+  }
+  const auto& entry = it->second;
+  entry->task_source->ResumeAll();
+  TaskQueueId loop_to_wake =
+      entry->subsumed_by != kUnmerged ? entry->subsumed_by : queue_id;
+  if (HasPendingTasksUnlocked(loop_to_wake)) {
+    WakeUpUnlocked(loop_to_wake, GetNextWakeTimeUnlocked(loop_to_wake));
+  }
+}
+
 // Subsumed queues will never have pending tasks.
 // Owning queues will consider both their and their subsumed tasks.
 bool MessageLoopTaskQueues::HasPendingTasksUnlocked(
