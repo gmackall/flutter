@@ -606,6 +606,39 @@ TEST_F(ShellTest, AnimatorDefersFrameRequestWhilePrewarmingAndFlushesOnAttach) {
   EXPECT_EQ(counting_vsync_waiter->await_vsync_call_count(), 1);
 }
 
+TEST_F(ShellTest,
+       AnimatorDefersInFlightVsyncWhilePrewarmingAndFlushesOnAttach) {
+  FakeAnimatorDelegate delegate;
+
+  fml::MessageLoop::EnsureInitializedForCurrentThread();
+  auto task_runner = fml::MessageLoop::GetCurrent().GetTaskRunner();
+  TaskRunners task_runners("test", task_runner, task_runner, task_runner,
+                           task_runner);
+
+  auto vsync_waiter = std::make_unique<CountingVsyncWaiter>(task_runners);
+  auto* counting_vsync_waiter = vsync_waiter.get();
+  Animator animator(delegate, task_runners, std::move(vsync_waiter));
+
+  // Arm a VSync before the prewarmed warm-up frame commits.
+  animator.RequestFrame(/*regenerate_layer_trees=*/true);
+  EXPECT_EQ(counting_vsync_waiter->await_vsync_call_count(), 1);
+
+  // Now simulate the warm-up frame committing to the prewarmed surface before
+  // the armed VSync fires.
+  delegate.should_defer_frame_request_while_prewarming_ = true;
+
+  // Firing the stale in-flight VSync must NOT run BeginFrame; it must defer
+  // until window attachment completes.
+  EXPECT_CALL(delegate, OnAnimatorBeginFrame(::testing::_, ::testing::_))
+      .Times(0);
+  EXPECT_TRUE(animator.BeginScheduledFrameNow());
+
+  // Once attachment completes, flushing replays the deferred RequestFrame.
+  delegate.should_defer_frame_request_while_prewarming_ = false;
+  animator.FlushDeferredPrewarmFrameRequest();
+  EXPECT_EQ(counting_vsync_waiter->await_vsync_call_count(), 2);
+}
+
 }  // namespace testing
 }  // namespace flutter
 

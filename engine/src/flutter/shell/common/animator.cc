@@ -325,6 +325,25 @@ void Animator::AwaitVSync() {
       [self = weak_factory_.GetWeakPtr()](
           std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder) {
         if (self) {
+          // A VSync callback armed before an out-of-band warm-up frame
+          // (Animator::Render) committed the prewarmed frame can still fire
+          // right before SurfaceHolder attaches. Defer it just like
+          // RequestFrame() so 1.raster does not rasterize a duplicate
+          // offscreen frame ahead of AttachWindow(); OnPlatformViewCreated
+          // replays it via FlushDeferredPrewarmFrameRequest().
+          if (self->delegate_.ShouldDeferFrameRequestWhilePrewarming()) {
+            if (self->regenerate_layer_trees_) {
+              TRACE_EVENT_ASYNC_END0("flutter", "Frame Request Pending",
+                                     self->frame_request_number_);
+            }
+            self->deferred_prewarm_frame_request_ = true;
+            self->deferred_prewarm_regenerate_layer_trees_ |=
+                self->regenerate_layer_trees_;
+            self->frame_scheduled_ = false;
+            self->regenerate_layer_trees_ = false;
+            self->pending_frame_semaphore_.Signal();
+            return;
+          }
           if (self->CanReuseLastLayerTrees()) {
             self->DrawLastLayerTrees(std::move(frame_timings_recorder));
           } else {
