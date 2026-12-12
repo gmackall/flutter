@@ -36,6 +36,7 @@ import java.util.List;
 public class FlutterEngineGroup {
 
   /* package */ @VisibleForTesting final List<FlutterEngine> activeEngines = new ArrayList<>();
+  @Nullable private final String[] dartVmArgs;
 
   /**
    * Create a FlutterEngineGroup whose child engines will share resources.
@@ -57,10 +58,10 @@ public class FlutterEngineGroup {
    * the individual Android component's context to minimize the chances of leaks.
    */
   public FlutterEngineGroup(@NonNull Context context, @Nullable String[] dartVmArgs) {
+    this.dartVmArgs = dartVmArgs;
     FlutterLoader loader = FlutterInjector.instance().flutterLoader();
     if (!loader.initialized()) {
       loader.startInitialization(context.getApplicationContext());
-      loader.ensureInitializationComplete(context.getApplicationContext(), dartVmArgs);
     }
   }
 
@@ -149,10 +150,6 @@ public class FlutterEngineGroup {
     boolean automaticallyRegisterPlugins = options.getAutomaticallyRegisterPlugins();
     boolean waitForRestorationData = options.getWaitForRestorationData();
 
-    if (dartEntrypoint == null) {
-      dartEntrypoint = DartEntrypoint.createDefault();
-    }
-
     if (activeEngines.size() == 0) {
       engine =
           createEngine(
@@ -160,11 +157,25 @@ public class FlutterEngineGroup {
               platformViewsController,
               automaticallyRegisterPlugins,
               waitForRestorationData);
+      FlutterLoader loader = FlutterInjector.instance().flutterLoader();
+      if (!loader.initialized()) {
+        loader.ensureInitializationComplete(context.getApplicationContext(), dartVmArgs);
+      }
+      if (dartEntrypoint == null) {
+        dartEntrypoint = DartEntrypoint.createDefault();
+      }
       if (initialRoute != null) {
         engine.getNavigationChannel().setInitialRoute(initialRoute);
       }
       engine.getDartExecutor().executeDartEntrypoint(dartEntrypoint, dartEntrypointArgs);
     } else {
+      FlutterLoader loader = FlutterInjector.instance().flutterLoader();
+      if (!loader.initialized()) {
+        loader.ensureInitializationComplete(context.getApplicationContext(), dartVmArgs);
+      }
+      if (dartEntrypoint == null) {
+        dartEntrypoint = DartEntrypoint.createDefault();
+      }
       engine =
           activeEngines
               .get(0)
@@ -208,7 +219,7 @@ public class FlutterEngineGroup {
         null, // FlutterLoader.
         null, // FlutterJNI.
         platformViewsController, // PlatformViewsController.
-        null, // String[]. The Dart VM has already started, this arguments will have no effect.
+        dartVmArgs, // String[]. Deferred from constructor to overlap async FlutterLoader init.
         automaticallyRegisterPlugins, // boolean.
         waitForRestorationData, // boolean.
         this);

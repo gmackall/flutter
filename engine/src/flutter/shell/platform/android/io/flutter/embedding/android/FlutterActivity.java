@@ -45,6 +45,7 @@ import androidx.annotation.VisibleForTesting;
 import androidx.lifecycle.Lifecycle;
 import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.LifecycleRegistry;
+import io.flutter.FlutterInjector;
 import io.flutter.Log;
 import io.flutter.embedding.android.FlutterActivityLaunchConfigs.BackgroundMode;
 import io.flutter.embedding.engine.FlutterEngine;
@@ -631,6 +632,10 @@ public class FlutterActivity extends Activity
 
   @Override
   protected void onCreate(@Nullable Bundle savedInstanceState) {
+    final Context appContext = getApplicationContext();
+    if (appContext != null && !FlutterInjector.instance().flutterLoader().initialized()) {
+      FlutterInjector.instance().flutterLoader().startInitialization(appContext);
+    }
     switchLaunchThemeForNormalTheme();
 
     super.onCreate(savedInstanceState);

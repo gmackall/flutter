@@ -356,6 +356,13 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     }
     this.flutterJNI = flutterJNI;
 
+    if (flutterLoader == null) {
+      flutterLoader = injector.flutterLoader();
+    }
+    if (!flutterJNI.isAttached()) {
+      flutterLoader.startInitialization(context.getApplicationContext());
+    }
+
     this.dartExecutor = new DartExecutor(flutterJNI, assetManager, engineId);
     this.dartExecutor.onAttachedToJNI();
 
@@ -385,15 +392,6 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
 
     this.localizationPlugin = new LocalizationPlugin(context, localizationChannel);
 
-    if (flutterLoader == null) {
-      flutterLoader = injector.flutterLoader();
-    }
-
-    if (!flutterJNI.isAttached()) {
-      flutterLoader.startInitialization(context.getApplicationContext());
-      flutterLoader.ensureInitializationComplete(context, dartVmArgs);
-    }
-
     PlatformViewsController2 platformViewsController2 = new PlatformViewsController2();
     platformViewsController2.setRegistry(platformViewsController.getRegistry());
     platformViewsController2.setFlutterJNI(flutterJNI);
@@ -411,6 +409,7 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     // is already attached to a native shell. In that case, the Java FlutterEngine is created around
     // an existing shell.
     if (!flutterJNI.isAttached()) {
+      flutterLoader.ensureInitializationComplete(context, dartVmArgs);
       attachToJni();
       if (!flutterLoader.getSofwareRenderingEnabledViaManifest()
           && !hasSoftwareOrSkiaArg(dartVmArgs)) {

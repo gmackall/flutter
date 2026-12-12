@@ -202,6 +202,10 @@ import java.util.List;
     // while setUpFlutterEngine() runs FlutterLoader, Shell creation, and Dart
     // isolate initialization on the main thread.
     StartupSettingsPrefetcher.start(context);
+    final Context appContext = context.getApplicationContext();
+    if (appContext != null && !FlutterInjector.instance().flutterLoader().initialized()) {
+      FlutterInjector.instance().flutterLoader().startInitialization(appContext);
+    }
 
     // When "retain instance" is true, the FlutterEngine will survive configuration
     // changes. Therefore, we create a new one only if one does not already exist.
