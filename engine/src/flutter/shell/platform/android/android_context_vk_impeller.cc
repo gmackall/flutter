@@ -4,6 +4,13 @@
 
 #include "flutter/shell/platform/android/android_context_vk_impeller.h"
 
+#include <link.h>
+#include <sys/stat.h>
+#include <algorithm>
+#include <string>
+#include <string_view>
+#include <vector>
+
 #include "flutter/fml/logging.h"
 #include "flutter/fml/paths.h"
 #include "flutter/impeller/entity/vk/entity_shaders_vk.h"
@@ -17,9 +24,67 @@
 
 namespace flutter {
 
+static bool IsVulkanIcdPath(std::string_view path) {
+  if (path.empty() || path.front() != '/' ||
+      path.find('|') != std::string_view::npos ||
+      path.find('\n') != std::string_view::npos) {
+    return false;
+  }
+  const size_t slash = path.rfind('/');
+  const std::string_view base = path.substr(slash + 1);
+  constexpr std::string_view kPrefix = "vulkan.";
+  constexpr std::string_view kSuffix = ".so";
+  return base.size() > kPrefix.size() + kSuffix.size() &&
+         base.compare(0, kPrefix.size(), kPrefix) == 0 &&
+         base.compare(base.size() - kSuffix.size(), kSuffix.size(), kSuffix) ==
+             0;
+}
+
+// Captures stat() identity for any currently loaded Vulkan ICD shared library
+// (e.g. /vendor/lib64/hw/vulkan.adreno.so) so Play/APEX/in-place driver updates
+// invalidate the cached backend decision without loading libvulkan.so.
+static bool CaptureVulkanIcdFingerprint(std::string* out) {
+  out->clear();
+  std::vector<std::string> paths;
+  dl_iterate_phdr(
+      [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
+        if (info && info->dlpi_name && info->dlpi_name[0] != '\0') {
+          std::string_view p(info->dlpi_name);
+          if (IsVulkanIcdPath(p)) {
+            static_cast<std::vector<std::string>*>(data)->emplace_back(p);
+          }
+        }
+        return 0;
+      },
+      &paths);
+  std::sort(paths.begin(), paths.end());
+  paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+  constexpr size_t kMaxIcdEntries = 4u;
+  if (paths.empty() || paths.size() > kMaxIcdEntries) {
+    return false;
+  }
+  for (const std::string& path : paths) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+      out->clear();
+      return false;
+    }
+    *out += "icd|" + path + "|" +
+            std::to_string(static_cast<uint64_t>(st.st_ino)) + "|" +
+            std::to_string(static_cast<uint64_t>(st.st_size)) + "|" +
+            std::to_string(static_cast<int64_t>(st.st_mtim.tv_sec)) + "|" +
+            std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec)) + "\n";
+  }
+  return true;
+}
+
 static std::shared_ptr<impeller::Context> CreateImpellerContext(
     const fml::RefPtr<fml::NativeLibrary>& vulkan_dylib,
-    const AndroidContext::ContextSettings& p_settings) {
+    const AndroidContext::ContextSettings& p_settings,
+    bool* is_deterministic_rejection,
+    std::string* icd_fingerprint) {
+  *is_deterministic_rejection = false;
+  icd_fingerprint->clear();
   if (!vulkan_dylib) {
     VALIDATION_LOG << "Could not open the Vulkan dylib.";
     return nullptr;
@@ -59,11 +124,13 @@ static std::shared_ptr<impeller::Context> CreateImpellerContext(
   if (!selection.ok()) {
     FML_LOG(INFO) << "Could not select a Vulkan device: "
                   << selection.status().message();
+    *is_deterministic_rejection = CaptureVulkanIcdFingerprint(icd_fingerprint);
     return nullptr;
   }
   if (selection->driver_info->IsKnownBadDriver()) {
     FML_LOG(INFO) << "Known bad Vulkan driver encountered.";
     selection->driver_info->DumpToLog();
+    *is_deterministic_rejection = CaptureVulkanIcdFingerprint(icd_fingerprint);
     return nullptr;
   }
 
@@ -105,7 +172,9 @@ AndroidContextVKImpeller::AndroidContextVKImpeller(
     const AndroidContext::ContextSettings& settings)
     : AndroidContext(AndroidRenderingAPI::kImpellerVulkan),
       vulkan_dylib_(fml::NativeLibrary::Create("libvulkan.so")) {
-  auto impeller_context = CreateImpellerContext(vulkan_dylib_, settings);
+  auto impeller_context = CreateImpellerContext(
+      vulkan_dylib_, settings, &is_deterministic_rejection_,
+      &vulkan_icd_fingerprint_);
   is_valid_ = !!impeller_context;
   SetImpellerContext(impeller_context);
 }
@@ -114,6 +183,14 @@ AndroidContextVKImpeller::~AndroidContextVKImpeller() = default;
 
 bool AndroidContextVKImpeller::IsValid() const {
   return is_valid_;
+}
+
+bool AndroidContextVKImpeller::IsDeterministicRejection() const {
+  return is_deterministic_rejection_;
+}
+
+const std::string& AndroidContextVKImpeller::GetVulkanIcdFingerprint() const {
+  return vulkan_icd_fingerprint_;
 }
 
 AndroidRenderingAPI AndroidContextVKImpeller::RenderingApi() const {
