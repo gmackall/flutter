@@ -156,6 +156,13 @@ void Animator::EndFrame() {
         frame_timings_recorder_->GetVsyncTargetTime());
 
     // Commit the pending continuation.
+    if (!producer_continuation_) {
+      // Warm-up frames render without a preceding BeginFrame, so no
+      // continuation was acquired yet. Acquire one when the pipeline is empty
+      // so the warm-up frame commits immediately without waiting for the next
+      // VSync.
+      producer_continuation_ = layer_tree_pipeline_->ProduceIfEmpty();
+    }
     std::vector<std::unique_ptr<LayerTreeTask>> layer_tree_task_list;
     layer_tree_task_list.reserve(layer_trees_tasks_.size());
     for (auto& [view_id, layer_tree_task] : layer_trees_tasks_) {

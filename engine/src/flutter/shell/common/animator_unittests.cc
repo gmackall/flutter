@@ -413,14 +413,23 @@ TEST_F(ShellTest, AnimatorDoesNotNotifyFrameBuiltWhenCommitFails) {
   auto vsync_waiter = std::make_unique<CountingVsyncWaiter>(task_runners);
   Animator animator(delegate, task_runners, std::move(vsync_waiter));
 
-  EXPECT_CALL(delegate, OnAnimatorUpdateLatestFrameTargetTime).Times(1);
-  EXPECT_CALL(delegate, OnAnimatorDraw).Times(0);
-  EXPECT_CALL(delegate, OnAnimatorFrameBuilt).Times(0);
+  EXPECT_CALL(delegate, OnAnimatorUpdateLatestFrameTargetTime).Times(2);
+  EXPECT_CALL(delegate, OnAnimatorDraw).Times(1);
+  EXPECT_CALL(delegate, OnAnimatorFrameBuilt).Times(1);
 
-  // Render and end the frame without a preceding BeginFrame, so there is no
-  // active pipeline continuation and committing to the pipeline fails.
-  auto layer_tree = std::make_unique<LayerTree>(nullptr, DlISize(600, 800));
-  animator.Render(kImplicitViewId, std::move(layer_tree), 1.0);
+  // First warm-up render without a preceding BeginFrame acquires a continuation
+  // via ProduceIfEmpty() and commits to the empty pipeline.
+  auto first_layer_tree =
+      std::make_unique<LayerTree>(nullptr, DlISize(600, 800));
+  animator.Render(kImplicitViewId, std::move(first_layer_tree), 1.0);
+  animator.OnAllViewsRendered();
+
+  // Second render without a preceding BeginFrame while the first frame is still
+  // unconsumed in the pipeline cannot acquire via ProduceIfEmpty(), so
+  // committing fails and OnAnimatorDraw/OnAnimatorFrameBuilt are not called.
+  auto second_layer_tree =
+      std::make_unique<LayerTree>(nullptr, DlISize(600, 800));
+  animator.Render(kImplicitViewId, std::move(second_layer_tree), 1.0);
   animator.OnAllViewsRendered();
 }
 

@@ -1231,6 +1231,14 @@ public class FlutterRenderer implements TextureRegistry {
     }
   }
 
+  /**
+   * Hints to the engine whether to yield pre-surface Dart warm-up tasks until the first rendering
+   * surface and non-empty viewport metrics have been delivered.
+   */
+  public void setDeferWarmUpUntilFirstSurface(boolean defer) {
+    flutterJNI.setDeferWarmUpUntilFirstSurface(defer);
+  }
+
   private void translateFeatureBounds(int[] displayFeatureBounds, int offset, Rect bounds) {
     displayFeatureBounds[offset] = bounds.left;
     displayFeatureBounds[offset + 1] = bounds.top;

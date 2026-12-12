@@ -80,6 +80,8 @@ class PlatformViewAndroid final : public PlatformView {
   // |PlatformView|
   void NotifyDestroyed() override;
 
+  void SetDeferWarmUpUntilFirstSurface(bool defer);
+
   void DispatchPlatformMessage(JNIEnv* env,
                                std::string name,
                                jobject message_data,

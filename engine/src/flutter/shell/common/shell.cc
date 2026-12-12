@@ -619,6 +619,10 @@ Shell::Shell(
 }
 
 Shell::~Shell() {
+  if (warm_up_deferred_until_first_surface_) {
+    ResumeWarmUpAfterFirstSurface();
+  }
+
 #if !SLIMPELLER
   PersistentCache::GetCacheForProcess()->RemoveWorkerTaskRunner(
       task_runners_.GetIOTaskRunner());
@@ -1086,6 +1090,11 @@ void Shell::OnPlatformViewCreated(std::unique_ptr<Surface> surface) {
     // is the raster thread.
     raster_task();
   }
+  has_surface_created_ = true;
+  if (warm_up_deferred_until_first_surface_ &&
+      has_non_empty_viewport_metrics_) {
+    ResumeWarmUpAfterFirstSurface();
+  }
   // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
 }
 
@@ -1141,6 +1150,11 @@ void Shell::OnPlatformViewCreatedDeferred(
   // returns null/invalid, at most one frame is dropped as `kNotSetUp`, matching
   // `PlatformViewAndroid::NotifySurfaceWindowChanged`).
   OnPlatformViewScheduleFrame();
+  has_surface_created_ = true;
+  if (warm_up_deferred_until_first_surface_ &&
+      has_non_empty_viewport_metrics_) {
+    ResumeWarmUpAfterFirstSurface();
+  }
 }
 
 // |PlatformView::Delegate|
@@ -1148,6 +1162,9 @@ void Shell::OnPlatformViewDestroyed() {
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewDestroyed");
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  has_surface_created_ = false;
+  ResumeWarmUpAfterFirstSurface();
 
   // Prevent any request to change the thread configuration for raster and
   // platform queues while the platform view is being destroyed.
@@ -1264,6 +1281,75 @@ void Shell::OnPlatformViewSetViewportMetrics(int64_t view_id,
                        Size(metrics.physical_max_width_constraint,
                             metrics.physical_max_height_constraint));
     device_pixel_ratio_ = metrics.device_pixel_ratio;
+  }
+
+  if (view_id == kFlutterImplicitViewId) {
+    has_non_empty_viewport_metrics_ =
+        metrics.physical_width > 0 && metrics.physical_height > 0;
+    if (warm_up_deferred_until_first_surface_ && has_surface_created_ &&
+        has_non_empty_viewport_metrics_) {
+      ResumeWarmUpAfterFirstSurface();
+    }
+  }
+}
+
+// |PlatformView::Delegate|
+void Shell::OnPlatformViewSetDeferWarmUpUntilFirstSurface(bool defer) {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  if (!defer) {
+    ResumeWarmUpAfterFirstSurface();
+    return;
+  }
+  if (warm_up_deferred_until_first_surface_ ||
+      (has_surface_created_ && has_non_empty_viewport_metrics_)) {
+    return;
+  }
+  auto ui_task_queue_id = task_runners_.GetUITaskRunner()->GetTaskQueueId();
+  if (!ui_task_queue_id.is_valid()) {
+    return;
+  }
+
+  warm_up_deferred_until_first_surface_ = true;
+  const uint64_t token = ++warm_up_defer_token_;
+  TRACE_EVENT_ASYNC_BEGIN0("flutter", "Shell::DeferWarmUpUntilFirstSurface",
+                           token);
+  fml::MessageLoopTaskQueues::GetInstance()->PauseSecondarySource(
+      ui_task_queue_id);
+
+  constexpr fml::TimeDelta kDeferWarmUpFailsafeTimeout =
+      fml::TimeDelta::FromMilliseconds(100);
+  task_runners_.GetPlatformTaskRunner()->PostDelayedTask(
+      [weak = weak_factory_.GetWeakPtr(), token]() {
+        if (weak && weak->warm_up_deferred_until_first_surface_ &&
+            weak->warm_up_defer_token_ == token) {
+          TRACE_EVENT_INSTANT0("flutter", "Shell::DeferWarmUpFailsafeTimeout");
+          weak->ResumeWarmUpAfterFirstSurface();
+        }
+      },
+      kDeferWarmUpFailsafeTimeout);
+}
+
+void Shell::ResumeWarmUpAfterFirstSurface() {
+  if (!warm_up_deferred_until_first_surface_) {
+    return;
+  }
+  warm_up_deferred_until_first_surface_ = false;
+  TRACE_EVENT_ASYNC_END0("flutter", "Shell::DeferWarmUpUntilFirstSurface",
+                         warm_up_defer_token_);
+  auto ui_task_queue_id = task_runners_.GetUITaskRunner()->GetTaskQueueId();
+  if (!ui_task_queue_id.is_valid()) {
+    return;
+  }
+  auto task_queues = fml::MessageLoopTaskQueues::GetInstance();
+  task_queues->ResumeSecondarySource(ui_task_queue_id);
+  auto platform_task_queue_id =
+      task_runners_.GetPlatformTaskRunner()->GetTaskQueueId();
+  if (platform_task_queue_id.is_valid() &&
+      platform_task_queue_id != ui_task_queue_id &&
+      task_queues->Owns(platform_task_queue_id, ui_task_queue_id)) {
+    task_runners_.GetPlatformTaskRunner()->PostTask([] {});
   }
 }
 

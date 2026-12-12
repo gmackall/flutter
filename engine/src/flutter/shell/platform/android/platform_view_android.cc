@@ -257,6 +257,10 @@ void PlatformViewAndroid::NotifyDestroyed() {
   }
 }
 
+void PlatformViewAndroid::SetDeferWarmUpUntilFirstSurface(bool defer) {
+  delegate_.OnPlatformViewSetDeferWarmUpUntilFirstSurface(defer);
+}
+
 void PlatformViewAndroid::NotifyChanged(const DlISize& size) {
   if (!android_surface_) {
     return;

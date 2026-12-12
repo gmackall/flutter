@@ -691,6 +691,21 @@ public class FlutterJNI {
   private native void nativeSurfaceDestroyed(long nativeShellHolderId);
 
   /**
+   * Hints to the native shell whether to yield pre-surface Dart warm-up tasks until the first
+   * rendering surface and non-empty viewport metrics have been delivered.
+   */
+  @UiThread
+  public void setDeferWarmUpUntilFirstSurface(boolean defer) {
+    ensureRunningOnMainThread();
+    if (isAttached()) {
+      nativeSetDeferWarmUpUntilFirstSurface(nativeShellHolderId, defer);
+    }
+  }
+
+  private native void nativeSetDeferWarmUpUntilFirstSurface(
+      long nativeShellHolderId, boolean defer);
+
+  /**
    * Call this method to notify Flutter of the current device viewport metrics that are applies to
    * the Flutter UI that is being rendered.
    *

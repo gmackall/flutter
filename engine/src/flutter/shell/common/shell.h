@@ -521,6 +521,10 @@ class Shell final : public PlatformView::Delegate,
   uint64_t next_pointer_flow_id_ = 0;
 
   bool first_frame_rasterized_ = false;
+  bool warm_up_deferred_until_first_surface_ = false;
+  bool has_surface_created_ = false;
+  bool has_non_empty_viewport_metrics_ = false;
+  uint64_t warm_up_defer_token_ = 0;
 
   // True if a first frame has not yet been rendered.
   //
@@ -614,6 +618,7 @@ class Shell final : public PlatformView::Delegate,
              const std::shared_ptr<ShellIOManager>& io_manager);
 
   void ReportTimings();
+  void ResumeWarmUpAfterFirstSurface();
 
   // |PlatformView::Delegate|
   void OnPlatformViewCreated(std::unique_ptr<Surface> surface) override;
@@ -644,6 +649,9 @@ class Shell final : public PlatformView::Delegate,
   void OnPlatformViewSetViewportMetrics(
       int64_t view_id,
       const ViewportMetrics& metrics) override;
+
+  // |PlatformView::Delegate|
+  void OnPlatformViewSetDeferWarmUpUntilFirstSurface(bool defer) override;
 
   // |PlatformView::Delegate|
   void OnPlatformViewDispatchPlatformMessage(

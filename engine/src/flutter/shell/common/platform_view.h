@@ -176,6 +176,16 @@ class PlatformView {
         const ViewportMetrics& metrics) = 0;
 
     //--------------------------------------------------------------------------
+    /// @brief      Requests that the delegate pause or resume Dart event loop
+    ///             warm-up tasks until the first rendering surface and
+    ///             non-empty viewport metrics have been delivered.
+    ///
+    /// @param[in]  defer  Whether to pause warm-up event loop tasks until the
+    ///                    first surface and viewport metrics arrive.
+    ///
+    virtual void OnPlatformViewSetDeferWarmUpUntilFirstSurface(bool defer) {}
+
+    //--------------------------------------------------------------------------
     /// @brief      Notifies the delegate that the platform has dispatched a
     ///             platform message from the embedder to the Flutter
     ///             application. This message must be forwarded to the running

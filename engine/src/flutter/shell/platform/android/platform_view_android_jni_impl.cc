@@ -297,6 +297,14 @@ static void SurfaceDestroyed(JNIEnv* env, jobject jcaller, jlong shell_holder) {
   ANDROID_SHELL_HOLDER->GetPlatformView()->NotifyDestroyed();
 }
 
+static void SetDeferWarmUpUntilFirstSurface(JNIEnv* env,
+                                            jobject jcaller,
+                                            jlong shell_holder,
+                                            jboolean defer) {
+  ANDROID_SHELL_HOLDER->GetPlatformView()->SetDeferWarmUpUntilFirstSurface(
+      static_cast<bool>(defer));
+}
+
 static void RunBundleAndSnapshotFromLibrary(JNIEnv* env,
                                             jobject jcaller,
                                             jlong shell_holder,
@@ -837,6 +845,11 @@ bool RegisterApi(JNIEnv* env) {
           .name = "nativeSurfaceDestroyed",
           .signature = "(J)V",
           .fnPtr = reinterpret_cast<void*>(&SurfaceDestroyed),
+      },
+      {
+          .name = "nativeSetDeferWarmUpUntilFirstSurface",
+          .signature = "(JZ)V",
+          .fnPtr = reinterpret_cast<void*>(&SetDeferWarmUpUntilFirstSurface),
       },
       {
           .name = "nativeSetViewportMetrics",

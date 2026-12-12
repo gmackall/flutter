@@ -1414,6 +1414,7 @@ public class FlutterView extends FrameLayout
     if (isContentSizingEnabled) {
       flutterRenderer.removeResizingFlutterUiListener(flutterUiResizeListener);
     }
+    flutterRenderer.setDeferWarmUpUntilFirstSurface(false);
     flutterRenderer.stopRenderingToSurface();
     flutterRenderer.setSemanticsEnabled(false);
 

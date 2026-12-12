@@ -99,6 +99,8 @@ import java.util.List;
   private boolean isFlutterUiDisplayed;
   private boolean isFirstFrameRendered;
   private boolean isAttached;
+  private boolean shouldDeferInitialWarmUp;
+  private boolean warmUpDeferred;
   private Integer previousVisibility;
   @Nullable private FlutterEngineGroup engineGroup;
 
@@ -110,6 +112,7 @@ import java.util.List;
           host.onFlutterUiDisplayed();
           isFlutterUiDisplayed = true;
           isFirstFrameRendered = true;
+          warmUpDeferred = false;
           final PlatformPlugin plugin = platformPlugin;
           if (plugin != null) {
             new Handler(Looper.getMainLooper()).post(plugin::flushPendingTaskDescription);
@@ -431,6 +434,14 @@ import java.util.List;
       Log.v(TAG, "Attaching FlutterEngine to FlutterView.");
       flutterView.attachToFlutterEngine(flutterEngine);
     }
+    shouldDeferInitialWarmUp =
+        container == null
+            && host.getRenderMode() == RenderMode.surface
+            && host.attachToEngineAutomatically()
+            && host.getCachedEngineId() == null
+            && flutterEngine != null
+            && flutterEngine.getRenderer() != null
+            && !flutterEngine.getRenderer().isDisplayingFlutterUi();
     flutterView.setId(flutterViewId);
 
     if (shouldDelayFirstAndroidViewDraw) {
@@ -476,6 +487,15 @@ import java.util.List;
     Log.v(TAG, "onStart()");
     ensureAlive();
     doInitialFlutterViewRun();
+    if (shouldDeferInitialWarmUp) {
+      shouldDeferInitialWarmUp = false;
+      if (flutterEngine != null
+          && flutterEngine.getRenderer() != null
+          && !flutterEngine.getRenderer().isDisplayingFlutterUi()) {
+        warmUpDeferred = true;
+        flutterEngine.getRenderer().setDeferWarmUpUntilFirstSurface(true);
+      }
+    }
     // This is a workaround for a bug on some OnePlus phones. The visibility of the application
     // window is still true after locking the screen on some OnePlus phones, and shows a black
     // screen when unlocked. We can work around this by changing the visibility of FlutterView in
@@ -639,6 +659,16 @@ import java.util.List;
     }
   }
 
+  private void cancelWarmUpDeferralIfNeeded() {
+    shouldDeferInitialWarmUp = false;
+    if (warmUpDeferred) {
+      warmUpDeferred = false;
+      if (flutterEngine != null && flutterEngine.getRenderer() != null) {
+        flutterEngine.getRenderer().setDeferWarmUpUntilFirstSurface(false);
+      }
+    }
+  }
+
   /**
    * Invoke this from {@code Activity#onPause()} or {@code Fragment#onPause()}.
    *
@@ -648,6 +678,7 @@ import java.util.List;
   void onPause() {
     Log.v(TAG, "onPause()");
     ensureAlive();
+    cancelWarmUpDeferralIfNeeded();
     if (host.shouldDispatchAppLifecycleState() && flutterEngine != null) {
       flutterEngine.getLifecycleChannel().appIsInactive();
     }
@@ -670,6 +701,7 @@ import java.util.List;
   void onStop() {
     Log.v(TAG, "onStop()");
     ensureAlive();
+    cancelWarmUpDeferralIfNeeded();
 
     if (host.shouldDispatchAppLifecycleState() && flutterEngine != null) {
       flutterEngine.getLifecycleChannel().appIsPaused();
@@ -698,6 +730,7 @@ import java.util.List;
   void onDestroyView() {
     Log.v(TAG, "onDestroyView()");
     ensureAlive();
+    cancelWarmUpDeferralIfNeeded();
 
     if (activePreDrawListener != null) {
       flutterView.getViewTreeObserver().removeOnPreDrawListener(activePreDrawListener);
