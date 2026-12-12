@@ -21,7 +21,7 @@
 
 namespace fml {
 
-static const TaskQueueId kUnmerged = TaskQueueId(TaskQueueId::kUnmerged);
+inline constexpr TaskQueueId kUnmerged = TaskQueueId(TaskQueueId::kUnmerged);
 
 /// A collection of tasks and observers associated with one TaskQueue.
 ///

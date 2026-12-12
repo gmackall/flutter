@@ -123,7 +123,7 @@ GeometryResult LineGeometry::GetPositionBuffer(const ContentContext& renderer,
   Point corners[4];
   if (!ComputeCorners(corners, transform, cap_ == Cap::kSquare, p0, p1,
                       width_)) {
-    return kEmptyResult;
+    return EmptyGeometryResult();
   }
 
   auto& data_host_buffer = renderer.GetTransientsDataBuffer();
