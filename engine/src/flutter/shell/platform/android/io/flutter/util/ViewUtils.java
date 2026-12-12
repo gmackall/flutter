@@ -43,7 +43,12 @@ public final class ViewUtils {
         // instead of WindowManager.getMaximumWindowMetrics(), which makes a synchronous
         // WindowManagerService.getWindowInsets() Binder IPC and contends on WindowManagerGlobalLock
         // during cold-start launch transitions even though we discard the WindowInsets.
-        Display display = activity.getDisplay();
+        Display display = null;
+        try {
+          display = activity.getDisplay();
+        } catch (UnsupportedOperationException ignored) {
+          // Early Add-to-App / Robolectric contexts may not yet be associated with a display.
+        }
         if (display != null) {
           Point size = new Point();
           display.getRealSize(size);
