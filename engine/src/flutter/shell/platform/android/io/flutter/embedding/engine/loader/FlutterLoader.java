@@ -877,7 +877,49 @@ public class FlutterLoader {
           } catch (Throwable ignored) {
             // Best-effort cold-disk readahead; dlopen succeeds regardless.
           }
+          prefetchHwuiShaderCaches(appContext);
         });
+  }
+
+  private static void prefetchHwuiShaderCaches(@NonNull Context appContext) {
+    final File codeCacheDir;
+    try {
+      codeCacheDir = appContext.getCodeCacheDir();
+    } catch (Throwable ignored) {
+      return;
+    }
+    if (codeCacheDir == null) {
+      return;
+    }
+    final String[] names = {
+      "com.android.skia.shaders_cache",
+      "com.android.opengl.shaders_cache",
+    };
+    byte[] buf = null;
+    try (TraceSection e = TraceSection.scoped("FlutterLoader#prefetchHwuiShaderCaches")) {
+      for (String name : names) {
+        final File cacheFile = new File(codeCacheDir, name);
+        if (!cacheFile.isFile() || cacheFile.length() <= 0) {
+          continue;
+        }
+        if (buf == null) {
+          buf = new byte[128 * 1024];
+        }
+        int remaining = PRE_DLOPEN_PREFETCH_MAX_BYTES;
+        try (FileInputStream fis = new FileInputStream(cacheFile)) {
+          while (remaining > 0) {
+            final int n = fis.read(buf, 0, Math.min(buf.length, remaining));
+            if (n <= 0) {
+              break;
+            }
+            remaining -= n;
+          }
+        } catch (IOException ignored) {
+        }
+      }
+    } catch (Throwable ignored) {
+      // Best-effort cold-disk readahead; HWUI loads caches lazily on miss.
+    }
   }
 
   private static long readProcessMajorFaults() {
