@@ -96,7 +96,12 @@ public class PlatformTaskQueue implements DartMessenger.DartMessengerTaskQueue {
       // Async safety fallback ensures deferred messages can never hang if a sync barrier stalls.
       handler.postDelayed(yieldSafetyTimeout, YIELD_SAFETY_TIMEOUT_MS);
     } else if (shouldKickAsyncDrain) {
-      handler.post(this::flushDeferred);
+      if (consumeStartupPriorityBudget()) {
+        handler.sendMessageAtTime(
+            Message.obtain(handler, this::flushDeferred), STARTUP_DISPATCH_UPTIME_MILLIS);
+      } else {
+        handler.post(this::flushDeferred);
+      }
     }
   }
 

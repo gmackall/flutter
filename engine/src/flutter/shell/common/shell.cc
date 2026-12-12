@@ -1680,11 +1680,13 @@ bool Shell::OnPlatformViewFlushPrewarmFrameTasks(
       flush_tasks();
       if (!weak_self || !engine_ ||
           !prewarmed_surface_->requested.load(std::memory_order_acquire) ||
-          prewarmed_surface_->committed_generation.load(
-              std::memory_order_acquire) == expected_metrics_gen ||
           !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
           Dart_CurrentIsolate() != nullptr) {
-        return;
+        return false;
+      }
+      if (prewarmed_surface_->committed_generation.load(
+              std::memory_order_acquire) == expected_metrics_gen) {
+        break;
       }
     }
   }

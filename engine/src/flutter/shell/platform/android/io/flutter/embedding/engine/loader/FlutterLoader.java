@@ -296,18 +296,6 @@ public class FlutterLoader {
                   } catch (Throwable ignored) {
                   }
                 }
-                if (totalMemBytes <= 0) {
-                  try {
-                    ActivityManager activityManager =
-                        (ActivityManager) appContext.getSystemService(Context.ACTIVITY_SERVICE);
-                    if (activityManager != null) {
-                      ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
-                      activityManager.getMemoryInfo(memInfo);
-                      totalMemBytes = memInfo.totalMem;
-                    }
-                  } catch (Throwable ignored) {
-                  }
-                }
 
                 boolean preInitialized = false;
                 boolean softwareRendering = false;
