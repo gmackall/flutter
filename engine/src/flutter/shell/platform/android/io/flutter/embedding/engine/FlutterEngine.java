@@ -97,23 +97,52 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
   @NonNull private final FlutterEngineConnectionRegistry pluginRegistry;
   @NonNull private final LocalizationPlugin localizationPlugin;
 
-  // System channels.
-  @NonNull private final AccessibilityChannel accessibilityChannel;
-  @NonNull private final DeferredComponentChannel deferredComponentChannel;
+  @NonNull private final Context applicationContext;
+  private final boolean waitForRestorationData;
+  private boolean processTextPluginRegistered = false;
+
+  // System channels (non-first-frame channels are initialized lazily on first access or first
+  // incoming Dart message via lazyChannelHandler).
+  @Nullable private AccessibilityChannel accessibilityChannel;
+  @Nullable private DeferredComponentChannel deferredComponentChannel;
   @NonNull private final LifecycleChannel lifecycleChannel;
   @NonNull private final LocalizationChannel localizationChannel;
-  @NonNull private final MouseCursorChannel mouseCursorChannel;
+  @Nullable private MouseCursorChannel mouseCursorChannel;
   @NonNull private final NavigationChannel navigationChannel;
-  @NonNull private final BackGestureChannel backGestureChannel;
-  @NonNull private final RestorationChannel restorationChannel;
+  @Nullable private BackGestureChannel backGestureChannel;
+  @Nullable private RestorationChannel restorationChannel;
   @NonNull private final PlatformChannel platformChannel;
-  @NonNull private final ProcessTextChannel processTextChannel;
-  @NonNull private final ScribeChannel scribeChannel;
-  @NonNull private final SensitiveContentChannel sensitiveContentChannel;
+  @Nullable private ProcessTextChannel processTextChannel;
+  @Nullable private ScribeChannel scribeChannel;
+  @Nullable private SensitiveContentChannel sensitiveContentChannel;
   @NonNull private final SettingsChannel settingsChannel;
-  @NonNull private final SpellCheckChannel spellCheckChannel;
-  @NonNull private final SystemChannel systemChannel;
-  @NonNull private final TextInputChannel textInputChannel;
+  @Nullable private SpellCheckChannel spellCheckChannel;
+  @Nullable private SystemChannel systemChannel;
+  @Nullable private TextInputChannel textInputChannel;
+
+  @NonNull
+  private final DartExecutor.LazyChannelHandler lazyChannelHandler =
+      channel -> {
+        switch (channel) {
+          case "flutter/restoration":
+            getRestorationChannel();
+            break;
+          case "flutter/deferredcomponent":
+            getDeferredComponentChannel();
+            break;
+          case "flutter/processtext":
+            ensureProcessTextPlugin();
+            break;
+          case "flutter/backgesture":
+            getBackGestureChannel();
+            break;
+          case "flutter/system":
+            getSystemChannel();
+            break;
+          default:
+            break;
+        }
+      };
 
   // Platform Views.
   @NonNull private final PlatformViewsController platformViewsController;
@@ -149,7 +178,9 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
 
           platformViewsController.onPreEngineRestart();
           platformViewsController2.onPreEngineRestart();
-          restorationChannel.clearData();
+          if (restorationChannel != null) {
+            restorationChannel.clearData();
+          }
         }
 
         @Override
@@ -337,13 +368,15 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
 
     this.engineId = nextEngineId++;
     idToEngine.put(engineId, this);
+    Context appCtx = context.getApplicationContext();
+    this.applicationContext = appCtx != null ? appCtx : context;
+    this.waitForRestorationData = waitForRestorationData;
 
     FlutterInjector injector = FlutterInjector.instance();
 
     AssetManager assetManager;
     if (injector.deferredComponentManager() == null) {
-      Context appContext = context.getApplicationContext();
-      assetManager = (appContext != null ? appContext : context).getAssets();
+      assetManager = this.applicationContext.getAssets();
     } else {
       assetManager = FlutterStartupPrewarmer.consumePackageAssets(context);
       if (assetManager == null) {
@@ -361,29 +394,23 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     this.flutterJNI = flutterJNI;
 
     this.dartExecutor = new DartExecutor(flutterJNI, assetManager, engineId);
+    this.dartExecutor.addLazyChannelHandler(lazyChannelHandler);
     this.dartExecutor.onAttachedToJNI();
 
     DeferredComponentManager deferredComponentManager =
         FlutterInjector.instance().deferredComponentManager();
 
-    accessibilityChannel = new AccessibilityChannel(dartExecutor, flutterJNI);
-    deferredComponentChannel = new DeferredComponentChannel(dartExecutor);
     lifecycleChannel = new LifecycleChannel(dartExecutor);
     localizationChannel = new LocalizationChannel(dartExecutor);
-    mouseCursorChannel = new MouseCursorChannel(dartExecutor);
     navigationChannel = new NavigationChannel(dartExecutor);
-    backGestureChannel = new BackGestureChannel(dartExecutor);
     platformChannel = new PlatformChannel(dartExecutor);
-    processTextChannel = new ProcessTextChannel(dartExecutor, context.getPackageManager());
-    restorationChannel = new RestorationChannel(dartExecutor, waitForRestorationData);
-    scribeChannel = new ScribeChannel(dartExecutor);
-    sensitiveContentChannel = new SensitiveContentChannel(dartExecutor);
     settingsChannel = new SettingsChannel(dartExecutor);
-    spellCheckChannel = new SpellCheckChannel(dartExecutor);
-    systemChannel = new SystemChannel(dartExecutor);
-    textInputChannel = new TextInputChannel(dartExecutor);
 
+    if (waitForRestorationData) {
+      restorationChannel = new RestorationChannel(dartExecutor, true);
+    }
     if (deferredComponentManager != null) {
+      deferredComponentChannel = new DeferredComponentChannel(dartExecutor);
       deferredComponentManager.setDeferredComponentChannel(deferredComponentChannel);
     }
 
@@ -439,9 +466,37 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     }
 
     ViewUtils.calculateMaximumDisplayMetrics(context, this);
+  }
 
+  /**
+   * Registers {@link ProcessTextPlugin} lazily on first {@code flutter/processtext} message,
+   * plugin registry lookup, or post-first-frame idle.
+   */
+  /* package */ void ensureProcessTextPlugin() {
+    if (processTextPluginRegistered) {
+      return;
+    }
+    processTextPluginRegistered = true;
     ProcessTextPlugin processTextPlugin = new ProcessTextPlugin(this.getProcessTextChannel());
     this.pluginRegistry.add(processTextPlugin);
+  }
+
+  /**
+   * Materializes deferred non-first-frame engine subsystems (such as {@link ProcessTextPlugin})
+   * after the first frame is displayed.
+   */
+  public void ensureDeferredSubsystemsInitialized() {
+    ensureProcessTextPlugin();
+  }
+
+  /**
+   * Notifies native JNI directly that Android accessibility is initially disabled with the given
+   * feature bitmask without eagerly instantiating {@link AccessibilityChannel} or {@link
+   * io.flutter.view.AccessibilityBridge}.
+   */
+  public void setInitialAccessibilityDisabled(int accessibilityFeatureFlags) {
+    flutterJNI.setSemanticsEnabled(false);
+    flutterJNI.setAccessibilityFeatures(accessibilityFeatureFlags);
   }
 
   private void attachToJni() {
@@ -521,13 +576,16 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     pluginRegistry.destroy();
     platformViewsController.onDetachedFromJNI();
     platformViewsController2.onDetachedFromJNI();
+    dartExecutor.removeLazyChannelHandler(lazyChannelHandler);
     dartExecutor.onDetachedFromJNI();
     flutterJNI.removeEngineLifecycleListener(engineLifecycleListener);
     flutterJNI.setDeferredComponentManager(null);
     flutterJNI.detachFromNativeAndReleaseResources();
     if (FlutterInjector.instance().deferredComponentManager() != null) {
       FlutterInjector.instance().deferredComponentManager().destroy();
-      deferredComponentChannel.setDeferredComponentManager(null);
+      if (deferredComponentChannel != null) {
+        deferredComponentChannel.setDeferredComponentManager(null);
+      }
     }
     idToEngine.remove(engineId);
   }
@@ -576,6 +634,9 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
   /** System channel that sends accessibility requests and events from Flutter to Android. */
   @NonNull
   public AccessibilityChannel getAccessibilityChannel() {
+    if (accessibilityChannel == null) {
+      accessibilityChannel = new AccessibilityChannel(dartExecutor, flutterJNI);
+    }
     return accessibilityChannel;
   }
 
@@ -600,6 +661,9 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
   /** System channel that sends back gesture commands from Android to Flutter. */
   @NonNull
   public BackGestureChannel getBackGestureChannel() {
+    if (backGestureChannel == null) {
+      backGestureChannel = new BackGestureChannel(dartExecutor);
+    }
     return backGestureChannel;
   }
 
@@ -615,6 +679,10 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
   /** System channel that sends text processing requests from Flutter to Android. */
   @NonNull
   public ProcessTextChannel getProcessTextChannel() {
+    if (processTextChannel == null) {
+      processTextChannel =
+          new ProcessTextChannel(dartExecutor, applicationContext.getPackageManager());
+    }
     return processTextChannel;
   }
 
@@ -627,6 +695,9 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
    */
   @NonNull
   public RestorationChannel getRestorationChannel() {
+    if (restorationChannel == null) {
+      restorationChannel = new RestorationChannel(dartExecutor, waitForRestorationData);
+    }
     return restorationChannel;
   }
 
@@ -642,42 +713,67 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
   /** System channel that allows manual installation and state querying of deferred components. */
   @NonNull
   public DeferredComponentChannel getDeferredComponentChannel() {
+    if (deferredComponentChannel == null) {
+      deferredComponentChannel = new DeferredComponentChannel(dartExecutor);
+      DeferredComponentManager manager = FlutterInjector.instance().deferredComponentManager();
+      if (manager != null) {
+        manager.setDeferredComponentChannel(deferredComponentChannel);
+      }
+    }
     return deferredComponentChannel;
   }
 
   /** System channel that sends memory pressure warnings from Android to Flutter. */
   @NonNull
   public SystemChannel getSystemChannel() {
+    if (systemChannel == null) {
+      systemChannel = new SystemChannel(dartExecutor);
+    }
     return systemChannel;
   }
 
   /** System channel that sends and receives text input requests and state. */
   @NonNull
   public MouseCursorChannel getMouseCursorChannel() {
+    if (mouseCursorChannel == null) {
+      mouseCursorChannel = new MouseCursorChannel(dartExecutor);
+    }
     return mouseCursorChannel;
   }
 
   /** System channel that sends and receives text input requests and state. */
   @NonNull
   public TextInputChannel getTextInputChannel() {
+    if (textInputChannel == null) {
+      textInputChannel = new TextInputChannel(dartExecutor);
+    }
     return textInputChannel;
   }
 
   /** System channel that sends and receives Scribe requests and results. */
   @NonNull
   public ScribeChannel getScribeChannel() {
+    if (scribeChannel == null) {
+      scribeChannel = new ScribeChannel(dartExecutor);
+    }
     return scribeChannel;
   }
 
   /** System channel that handles getting and setting content sensitivity. */
   @NonNull
   public SensitiveContentChannel getSensitiveContentChannel() {
+    if (sensitiveContentChannel == null) {
+      sensitiveContentChannel = new SensitiveContentChannel(dartExecutor);
+    }
     return sensitiveContentChannel;
   }
 
   /** System channel that sends and receives spell check requests and results. */
   @NonNull
   public SpellCheckChannel getSpellCheckChannel() {
+    if (spellCheckChannel == null) {
+      spellCheckChannel = new SpellCheckChannel(dartExecutor);
+    }
     return spellCheckChannel;
   }
 

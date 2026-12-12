@@ -94,4 +94,24 @@ public class VsyncWaiterTest {
 
     verify(mockFlutterJNI, times(1)).setRefreshRateFPS(90.0f);
   }
+
+  @Test
+  public void itDefersDisplayListenerRegistrationUntilFlushed() {
+    FlutterJNI mockFlutterJNI = mock(FlutterJNI.class);
+    DisplayManager mockDisplayManager = mock(DisplayManager.class);
+    Display mockDisplay = mock(Display.class);
+    when(mockDisplayManager.getDisplay(Display.DEFAULT_DISPLAY)).thenReturn(mockDisplay);
+    when(mockDisplay.getRefreshRate()).thenReturn(120.0f);
+
+    VsyncWaiter.getInstance(
+        mockDisplayManager, mockFlutterJNI, 120.0f, /*deferDisplayListener=*/ true);
+    verify(mockDisplayManager, times(0)).registerDisplayListener(any(), isNull());
+    verify(mockFlutterJNI, times(1)).setRefreshRateFPS(120.0f);
+
+    VsyncWaiter.registerDeferredDisplayListener();
+    verify(mockDisplayManager, times(1)).registerDisplayListener(any(), isNull());
+    // Second call is a no-op.
+    VsyncWaiter.registerDeferredDisplayListener();
+    verify(mockDisplayManager, times(1)).registerDisplayListener(any(), isNull());
+  }
 }

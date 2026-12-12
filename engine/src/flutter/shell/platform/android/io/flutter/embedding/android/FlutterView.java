@@ -17,6 +17,7 @@ import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.MessageQueue;
 import android.provider.Settings;
 import android.text.format.DateFormat;
 import android.util.AttributeSet;
@@ -56,6 +57,7 @@ import androidx.window.layout.WindowInfoTracker;
 import androidx.window.layout.WindowLayoutInfo;
 import io.flutter.Log;
 import io.flutter.embedding.engine.FlutterEngine;
+import io.flutter.embedding.engine.dart.DartExecutor;
 import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.renderer.FlutterRenderer.DisplayFeatureState;
@@ -73,6 +75,7 @@ import io.flutter.plugin.mouse.MouseCursorPlugin;
 import io.flutter.plugin.platform.PlatformViewsController;
 import io.flutter.util.ViewUtils;
 import io.flutter.view.AccessibilityBridge;
+import io.flutter.view.VsyncWaiter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -153,6 +156,10 @@ public class FlutterView extends FrameLayout
   @Nullable private AccessibilityBridge accessibilityBridge;
   @Nullable private TextServicesManager textServicesManager;
   private boolean systemSettingsObserverRegistered = false;
+  @Nullable private FlutterStartupPrewarmer.SettingsSnapshot deferredStartupSettings;
+  @Nullable private DartExecutor.LazyChannelHandler viewLazyChannelHandler;
+  @Nullable private MessageQueue.IdleHandler deferredSubsystemsIdleHandler;
+  private boolean deferredSubsystemsPending = false;
 
   // Provides access to foldable/hinge information
   @Nullable private WindowInfoRepositoryCallbackAdapterWrapper windowInfoRepo;
@@ -974,6 +981,8 @@ public class FlutterView extends FrameLayout
       return super.onCreateInputConnection(outAttrs);
     }
 
+    ensureTextInputPlugin();
+    ensureKeyboardManager();
     return textInputPlugin.createInputConnection(this, keyboardManager, outAttrs);
   }
 
@@ -1016,7 +1025,7 @@ public class FlutterView extends FrameLayout
     // superclass. The key processor will typically handle all events except
     // those where it has re-dispatched the event after receiving a reply from
     // the framework that the framework did not handle it.
-    return (isAttachedToFlutterEngine() && keyboardManager.handleEvent(event))
+    return (isAttachedToFlutterEngine() && ensureKeyboardManager().handleEvent(event))
         || super.dispatchKeyEvent(event);
   }
 
@@ -1034,7 +1043,7 @@ public class FlutterView extends FrameLayout
 
     requestUnbufferedDispatch(event);
 
-    return androidTouchProcessor.onTouchEvent(event);
+    return ensureAndroidTouchProcessor().onTouchEvent(event);
   }
 
   /**
@@ -1048,7 +1057,7 @@ public class FlutterView extends FrameLayout
   public boolean onGenericMotionEvent(@NonNull MotionEvent event) {
     boolean handled =
         isAttachedToFlutterEngine()
-            && androidTouchProcessor.onGenericMotionEvent(event, getContext());
+            && ensureAndroidTouchProcessor().onGenericMotionEvent(event, getContext());
     return handled ? true : super.onGenericMotionEvent(event);
   }
 
@@ -1069,7 +1078,7 @@ public class FlutterView extends FrameLayout
       return super.onHoverEvent(event);
     }
 
-    boolean handled = accessibilityBridge.onAccessibilityHoverEvent(event);
+    boolean handled = ensureAccessibilityBridge().onAccessibilityHoverEvent(event);
     if (!handled) {
       // TODO(ianh): Expose hover events to the platform,
       // implementing ADD, REMOVE, etc.
@@ -1082,6 +1091,13 @@ public class FlutterView extends FrameLayout
   @Override
   @Nullable
   public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+    if (accessibilityBridge == null && deferredSubsystemsPending && isAttachedToFlutterEngine()) {
+      AccessibilityManager am =
+          (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
+      if (am != null && am.isEnabled()) {
+        ensureAccessibilityBridge();
+      }
+    }
     if (accessibilityBridge != null && accessibilityBridge.isAccessibilityEnabled()) {
       return accessibilityBridge;
     } else {
@@ -1196,7 +1212,7 @@ public class FlutterView extends FrameLayout
 
   @Override
   public boolean onTextInputKeyEvent(@NonNull KeyEvent keyEvent) {
-    return textInputPlugin.handleKeyEvent(keyEvent);
+    return isAttachedToFlutterEngine() && ensureTextInputPlugin().handleKeyEvent(keyEvent);
   }
 
   @Override
@@ -1248,77 +1264,137 @@ public class FlutterView extends FrameLayout
 
     // Initialize various components that know how to process Android View I/O
     // in a way that Flutter understands.
-    mouseCursorPlugin = new MouseCursorPlugin(this, this.flutterEngine.getMouseCursorChannel());
-
-    textInputPlugin =
-        new TextInputPlugin(
-            this,
-            this.flutterEngine.getTextInputChannel(),
-            this.flutterEngine.getScribeChannel(),
-            this.flutterEngine
-                .getPlatformViewsController(), // TODO(gmackall): this can be changed to take a pvc
-            // delegator.
-            this.flutterEngine.getPlatformViewsController2());
-
     final FlutterStartupPrewarmer.SettingsSnapshot startupSettings =
         FlutterStartupPrewarmer.consumeSettingsSnapshot(getContext());
 
-    if (startupSettings != null) {
-      textServicesManager = null;
-      spellCheckPlugin =
-          new SpellCheckPlugin(getContext(), this.flutterEngine.getSpellCheckChannel());
-    } else {
-      try {
-        textServicesManager =
-            (TextServicesManager)
-                getContext().getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
-        spellCheckPlugin =
-            new SpellCheckPlugin(textServicesManager, this.flutterEngine.getSpellCheckChannel());
-      } catch (Exception e) {
-        Log.e(TAG, "TextServicesManager not supported by device, spell check disabled.");
-      }
-    }
-
-    scribePlugin =
-        new ScribePlugin(this, textInputPlugin, this.flutterEngine.getScribeChannel());
-
     localizationPlugin = this.flutterEngine.getLocalizationPlugin();
 
-    keyboardManager = new KeyboardManager(this);
-    androidTouchProcessor =
-        new AndroidTouchProcessor(this.flutterEngine.getRenderer(), /*trackMotionEvents=*/ false);
+    if (startupSettings != null && !isFlutterUiDisplayed) {
+      // Cold-start fast path: defer non-first-frame View I/O plugins until first incoming Dart
+      // channel message, first Android View event, or post-first-frame main-thread idle.
+      deferredStartupSettings = startupSettings;
+      deferredSubsystemsPending = true;
+      textServicesManager = null;
 
-    accessibilityBridge =
-        new AccessibilityBridge(
-            this,
-            flutterEngine.getAccessibilityChannel(),
-            (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE),
-            getContext().getContentResolver(),
-            flutterEngine.getPlatformViewsControllerDelegator(),
-            startupSettings);
-    accessibilityBridge.setOnAccessibilityChangeListener(onAccessibilityChangeListener);
-    resetWillNotDraw(
-        accessibilityBridge.isAccessibilityEnabled(),
-        accessibilityBridge.isTouchExplorationEnabled());
+      viewLazyChannelHandler =
+          channel -> {
+            if (!isAttachedToFlutterEngine()) {
+              return;
+            }
+            switch (channel) {
+              case "flutter/mousecursor":
+                ensureMouseCursorPlugin();
+                break;
+              case "flutter/textinput":
+                ensureTextInputPlugin();
+                break;
+              case "flutter/scribe":
+                ensureScribePlugin();
+                break;
+              case "flutter/spellcheck":
+                ensureSpellCheckPlugin();
+                break;
+              case "flutter/keyboard":
+              case "flutter/keyevent":
+                ensureKeyboardManager();
+                break;
+              case "flutter/accessibility":
+                ensureAccessibilityBridge();
+                break;
+              default:
+                break;
+            }
+          };
+      if (this.flutterEngine.getDartExecutor() != null) {
+        this.flutterEngine.getDartExecutor().addLazyChannelHandler(viewLazyChannelHandler);
+      }
 
-    // Connect AccessibilityBridge to the PlatformViewsController within the FlutterEngine.
-    // This allows platform Views to hook into Flutter's overall accessibility system.
-    this.flutterEngine.getPlatformViewsController().attachAccessibilityBridge(accessibilityBridge);
-    this.flutterEngine
-        .getPlatformViewsController()
-        .attachToFlutterRenderer(this.flutterEngine.getRenderer());
+      if (startupSettings.accessibilityEnabled || startupSettings.touchExplorationEnabled) {
+        ensureAccessibilityBridge();
+      } else {
+        this.flutterEngine.setInitialAccessibilityDisabled(
+            computeInitialAccessibilityFeatureFlags(startupSettings));
+        resetWillNotDraw(false, false);
+      }
 
-    this.flutterEngine.getPlatformViewsController2().attachAccessibilityBridge(accessibilityBridge);
-    this.flutterEngine
-        .getPlatformViewsController2()
-        .attachToFlutterRenderer(this.flutterEngine.getRenderer());
+      this.flutterEngine
+          .getPlatformViewsController()
+          .attachToFlutterRenderer(this.flutterEngine.getRenderer());
+      this.flutterEngine
+          .getPlatformViewsController2()
+          .attachToFlutterRenderer(this.flutterEngine.getRenderer());
+    } else {
+      deferredStartupSettings = null;
+      deferredSubsystemsPending = false;
+      mouseCursorPlugin = new MouseCursorPlugin(this, this.flutterEngine.getMouseCursorChannel());
 
-    // Inform the Android framework that it should retrieve a new InputConnection
-    // now that an engine is attached. When this view is not yet attached to a window
-    // (cold start), skip the redundant InputMethodManager lookup and restartInput IPC;
-    // Android initiates input connection setup when the view gains window focus.
-    if (isAttachedToWindow() || startupSettings == null) {
-      textInputPlugin.getInputMethodManager().restartInput(this);
+      textInputPlugin =
+          new TextInputPlugin(
+              this,
+              this.flutterEngine.getTextInputChannel(),
+              this.flutterEngine.getScribeChannel(),
+              this.flutterEngine
+                  .getPlatformViewsController(), // TODO(gmackall): this can be changed to take a
+              // pvc delegator.
+              this.flutterEngine.getPlatformViewsController2());
+
+      if (startupSettings != null) {
+        textServicesManager = null;
+        spellCheckPlugin =
+            new SpellCheckPlugin(getContext(), this.flutterEngine.getSpellCheckChannel());
+      } else {
+        try {
+          textServicesManager =
+              (TextServicesManager)
+                  getContext().getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
+          spellCheckPlugin =
+              new SpellCheckPlugin(textServicesManager, this.flutterEngine.getSpellCheckChannel());
+        } catch (Exception e) {
+          Log.e(TAG, "TextServicesManager not supported by device, spell check disabled.");
+        }
+      }
+
+      scribePlugin =
+          new ScribePlugin(this, textInputPlugin, this.flutterEngine.getScribeChannel());
+
+      keyboardManager = new KeyboardManager(this);
+      androidTouchProcessor =
+          new AndroidTouchProcessor(this.flutterEngine.getRenderer(), /*trackMotionEvents=*/ false);
+
+      accessibilityBridge =
+          new AccessibilityBridge(
+              this,
+              flutterEngine.getAccessibilityChannel(),
+              (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE),
+              getContext().getContentResolver(),
+              flutterEngine.getPlatformViewsControllerDelegator(),
+              startupSettings);
+      accessibilityBridge.setOnAccessibilityChangeListener(onAccessibilityChangeListener);
+      resetWillNotDraw(
+          accessibilityBridge.isAccessibilityEnabled(),
+          accessibilityBridge.isTouchExplorationEnabled());
+
+      // Connect AccessibilityBridge to the PlatformViewsController within the FlutterEngine.
+      // This allows platform Views to hook into Flutter's overall accessibility system.
+      this.flutterEngine.getPlatformViewsController().attachAccessibilityBridge(accessibilityBridge);
+      this.flutterEngine
+          .getPlatformViewsController()
+          .attachToFlutterRenderer(this.flutterEngine.getRenderer());
+
+      this.flutterEngine
+          .getPlatformViewsController2()
+          .attachAccessibilityBridge(accessibilityBridge);
+      this.flutterEngine
+          .getPlatformViewsController2()
+          .attachToFlutterRenderer(this.flutterEngine.getRenderer());
+
+      // Inform the Android framework that it should retrieve a new InputConnection
+      // now that an engine is attached. When this view is not yet attached to a window
+      // (cold start), skip the redundant InputMethodManager lookup and restartInput IPC;
+      // Android initiates input connection setup when the view gains window focus.
+      if (isAttachedToWindow() || startupSettings == null) {
+        textInputPlugin.getInputMethodManager().restartInput(this);
+      }
     }
 
     // Push View and Context related information from Android to Flutter.
@@ -1382,26 +1458,48 @@ public class FlutterView extends FrameLayout
     flutterEngine.getPlatformViewsController().detachAccessibilityBridge();
     flutterEngine.getPlatformViewsController2().detachAccessibilityBridge();
 
+    if (deferredSubsystemsIdleHandler != null) {
+      Looper.myQueue().removeIdleHandler(deferredSubsystemsIdleHandler);
+      deferredSubsystemsIdleHandler = null;
+    }
+    if (viewLazyChannelHandler != null && flutterEngine.getDartExecutor() != null) {
+      flutterEngine.getDartExecutor().removeLazyChannelHandler(viewLazyChannelHandler);
+      viewLazyChannelHandler = null;
+    }
+    deferredSubsystemsPending = false;
+    deferredStartupSettings = null;
+
     // Disconnect and clean up the AccessibilityBridge.
-    accessibilityBridge.release();
-    accessibilityBridge = null;
+    if (accessibilityBridge != null) {
+      accessibilityBridge.release();
+      accessibilityBridge = null;
+    }
 
     // Inform the Android framework that it should retrieve a new InputConnection
     // now that the engine is detached. The new InputConnection will be null, which
     // signifies that this View does not process input (until a new engine is attached).
     // TODO(mattcarroll): once this is proven to work, move this line ot TextInputPlugin
-    if (textInputPlugin.isInputMethodManagerInitialized() || isAttachedToWindow()) {
-      textInputPlugin.getInputMethodManager().restartInput(this);
+    if (textInputPlugin != null) {
+      if (textInputPlugin.isInputMethodManagerInitialized() || isAttachedToWindow()) {
+        textInputPlugin.getInputMethodManager().restartInput(this);
+      }
+      textInputPlugin.destroy();
+      textInputPlugin = null;
     }
-    textInputPlugin.destroy();
-    keyboardManager.destroy();
+    if (keyboardManager != null) {
+      keyboardManager.destroy();
+      keyboardManager = null;
+    }
     if (spellCheckPlugin != null) {
       spellCheckPlugin.destroy();
+      spellCheckPlugin = null;
     }
-
     if (mouseCursorPlugin != null) {
       mouseCursorPlugin.destroy();
+      mouseCursorPlugin = null;
     }
+    scribePlugin = null;
+    androidTouchProcessor = null;
 
     // Instruct our FlutterRenderer that we are no longer interested in being its RenderSurface.
     FlutterRenderer flutterRenderer = flutterEngine.getRenderer();
@@ -1593,13 +1691,164 @@ public class FlutterView extends FrameLayout
             Settings.System.getUriFor(Settings.System.TIME_12_24), false, systemSettingsObserver);
   }
 
+  private int computeInitialAccessibilityFeatureFlags(
+      @NonNull FlutterStartupPrewarmer.SettingsSnapshot startupSettings) {
+    // Matches AccessibilityBridge.AccessibilityFeature bit values:
+    // INVERT_COLORS (1 << 1), DISABLE_ANIMATIONS (1 << 2), BOLD_TEXT (1 << 3),
+    // HIGH_CONTRAST (1 << 5), NO_ANNOUNCE (1 << 7).
+    int flags = 1 << 7; // NO_ANNOUNCE
+    if (startupSettings.disableAnimations) {
+      flags |= 1 << 2; // DISABLE_ANIMATIONS
+    }
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_31 && getResources() != null) {
+      try {
+        int fontWeightAdjustment = getResources().getConfiguration().fontWeightAdjustment;
+        if (fontWeightAdjustment != Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED
+            && fontWeightAdjustment >= 300) {
+          flags |= 1 << 3; // BOLD_TEXT
+        }
+      } catch (NoSuchFieldError ignored) {
+      }
+    }
+    if (startupSettings.invertColors) {
+      flags |= 1 << 1; // INVERT_COLORS
+    }
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34 && startupSettings.highContrast) {
+      flags |= 1 << 5; // HIGH_CONTRAST
+    }
+    return flags;
+  }
+
+  @NonNull
+  private MouseCursorPlugin ensureMouseCursorPlugin() {
+    if (mouseCursorPlugin == null) {
+      mouseCursorPlugin = new MouseCursorPlugin(this, flutterEngine.getMouseCursorChannel());
+    }
+    return mouseCursorPlugin;
+  }
+
+  @NonNull
+  private TextInputPlugin ensureTextInputPlugin() {
+    if (textInputPlugin == null) {
+      textInputPlugin =
+          new TextInputPlugin(
+              this,
+              flutterEngine.getTextInputChannel(),
+              flutterEngine.getScribeChannel(),
+              flutterEngine.getPlatformViewsController(),
+              flutterEngine.getPlatformViewsController2());
+    }
+    return textInputPlugin;
+  }
+
+  @Nullable
+  private SpellCheckPlugin ensureSpellCheckPlugin() {
+    if (spellCheckPlugin == null) {
+      if (deferredStartupSettings != null) {
+        spellCheckPlugin =
+            new SpellCheckPlugin(getContext(), flutterEngine.getSpellCheckChannel());
+      } else {
+        try {
+          textServicesManager =
+              (TextServicesManager)
+                  getContext().getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
+          spellCheckPlugin =
+              new SpellCheckPlugin(textServicesManager, flutterEngine.getSpellCheckChannel());
+        } catch (Exception e) {
+          Log.e(TAG, "TextServicesManager not supported by device, spell check disabled.");
+        }
+      }
+    }
+    return spellCheckPlugin;
+  }
+
+  @NonNull
+  private ScribePlugin ensureScribePlugin() {
+    if (scribePlugin == null) {
+      scribePlugin =
+          new ScribePlugin(this, ensureTextInputPlugin(), flutterEngine.getScribeChannel());
+    }
+    return scribePlugin;
+  }
+
+  @NonNull
+  private KeyboardManager ensureKeyboardManager() {
+    if (keyboardManager == null) {
+      keyboardManager = new KeyboardManager(this);
+    }
+    return keyboardManager;
+  }
+
+  @NonNull
+  private AndroidTouchProcessor ensureAndroidTouchProcessor() {
+    if (androidTouchProcessor == null) {
+      androidTouchProcessor =
+          new AndroidTouchProcessor(flutterEngine.getRenderer(), /*trackMotionEvents=*/ false);
+    }
+    return androidTouchProcessor;
+  }
+
+  @NonNull
+  private AccessibilityBridge ensureAccessibilityBridge() {
+    if (accessibilityBridge == null) {
+      accessibilityBridge =
+          new AccessibilityBridge(
+              this,
+              flutterEngine.getAccessibilityChannel(),
+              (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE),
+              getContext().getContentResolver(),
+              flutterEngine.getPlatformViewsControllerDelegator(),
+              deferredStartupSettings);
+      accessibilityBridge.setOnAccessibilityChangeListener(onAccessibilityChangeListener);
+      resetWillNotDraw(
+          accessibilityBridge.isAccessibilityEnabled(),
+          accessibilityBridge.isTouchExplorationEnabled());
+      flutterEngine.getPlatformViewsController().attachAccessibilityBridge(accessibilityBridge);
+      flutterEngine.getPlatformViewsController2().attachAccessibilityBridge(accessibilityBridge);
+    }
+    return accessibilityBridge;
+  }
+
+  private void ensureAllDeferredSubsystems() {
+    if (!isAttachedToFlutterEngine()) {
+      return;
+    }
+    if (viewLazyChannelHandler != null && flutterEngine.getDartExecutor() != null) {
+      flutterEngine.getDartExecutor().removeLazyChannelHandler(viewLazyChannelHandler);
+      viewLazyChannelHandler = null;
+    }
+    deferredSubsystemsPending = false;
+    ensureMouseCursorPlugin();
+    ensureTextInputPlugin();
+    ensureSpellCheckPlugin();
+    ensureScribePlugin();
+    ensureKeyboardManager();
+    ensureAndroidTouchProcessor();
+    AccessibilityBridge bridge = ensureAccessibilityBridge();
+    bridge.registerDeferredObservers();
+    flutterEngine.ensureDeferredSubsystemsInitialized();
+    deferredStartupSettings = null;
+  }
+
   private void registerDeferredObservers() {
     if (!isAttachedToFlutterEngine()) {
       return;
     }
     registerSystemSettingsObservers();
+    VsyncWaiter.registerDeferredDisplayListener();
     if (accessibilityBridge != null) {
       accessibilityBridge.registerDeferredObservers();
+    }
+    if (deferredSubsystemsPending && deferredSubsystemsIdleHandler == null) {
+      deferredSubsystemsIdleHandler =
+          () -> {
+            deferredSubsystemsIdleHandler = null;
+            ensureAllDeferredSubsystems();
+            return false;
+          };
+      Looper.myQueue().addIdleHandler(deferredSubsystemsIdleHandler);
+    } else if (flutterEngine != null) {
+      flutterEngine.ensureDeferredSubsystemsInitialized();
     }
     FlutterStartupPrewarmer.prewarmInputServicesPostFirstFrame(getContext());
     if (windowInfoListenerDeferred && isAttachedToWindow() && windowInfoRepo == null) {
@@ -1765,19 +2014,15 @@ public class FlutterView extends FrameLayout
   @Override
   public void onProvideAutofillVirtualStructure(@NonNull ViewStructure structure, int flags) {
     super.onProvideAutofillVirtualStructure(structure, flags);
-    // Defensive null check to prevent NPE when textInputPlugin is not yet initialized
-    // (e.g., when attachToEngineAutomatically is false).
-    if (textInputPlugin != null) {
-      textInputPlugin.onProvideAutofillVirtualStructure(structure, flags);
+    if (isAttachedToFlutterEngine()) {
+      ensureTextInputPlugin().onProvideAutofillVirtualStructure(structure, flags);
     }
   }
 
   @Override
   public void autofill(@NonNull SparseArray<AutofillValue> values) {
-    // Defensive null check to prevent NPE when textInputPlugin is not yet initialized
-    // (e.g., when attachToEngineAutomatically is false).
-    if (textInputPlugin != null) {
-      textInputPlugin.autofill(values);
+    if (isAttachedToFlutterEngine()) {
+      ensureTextInputPlugin().autofill(values);
     }
   }
 

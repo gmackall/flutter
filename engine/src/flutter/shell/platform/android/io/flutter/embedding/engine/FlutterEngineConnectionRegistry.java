@@ -33,6 +33,7 @@ import io.flutter.embedding.engine.plugins.lifecycle.HiddenLifecycleReference;
 import io.flutter.embedding.engine.plugins.service.ServiceAware;
 import io.flutter.embedding.engine.plugins.service.ServiceControlSurface;
 import io.flutter.embedding.engine.plugins.service.ServicePluginBinding;
+import io.flutter.plugin.text.ProcessTextPlugin;
 import io.flutter.util.TraceSection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -69,6 +70,8 @@ import java.util.Set;
       new HashMap<>();
 
   @Nullable private ExclusiveAppComponent<Activity> exclusiveActivity;
+  @Nullable private Activity attachedActivityRef;
+  @Nullable private Lifecycle attachedLifecycleRef;
   @Nullable private FlutterEngineActivityPluginBinding activityPluginBinding;
   private boolean isWaitingForActivityReattachment = false;
 
@@ -157,7 +160,7 @@ import java.util.Set;
         activityAwarePlugins.put(plugin.getClass(), activityAware);
 
         if (isAttachedToActivity()) {
-          activityAware.onAttachedToActivity(activityPluginBinding);
+          activityAware.onAttachedToActivity(ensureActivityPluginBinding());
         }
       }
 
@@ -208,11 +211,17 @@ import java.util.Set;
 
   @Override
   public boolean has(@NonNull Class<? extends FlutterPlugin> pluginClass) {
+    if (pluginClass == ProcessTextPlugin.class && !plugins.containsKey(pluginClass)) {
+      flutterEngine.ensureProcessTextPlugin();
+    }
     return plugins.containsKey(pluginClass);
   }
 
   @Override
   public FlutterPlugin get(@NonNull Class<? extends FlutterPlugin> pluginClass) {
+    if (pluginClass == ProcessTextPlugin.class && !plugins.containsKey(pluginClass)) {
+      flutterEngine.ensureProcessTextPlugin();
+    }
     return plugins.get(pluginClass);
   }
 
@@ -327,8 +336,19 @@ import java.util.Set;
     }
   }
 
+  @NonNull
+  private FlutterEngineActivityPluginBinding ensureActivityPluginBinding() {
+    if (activityPluginBinding == null) {
+      activityPluginBinding =
+          new FlutterEngineActivityPluginBinding(attachedActivityRef, attachedLifecycleRef);
+    }
+    return activityPluginBinding;
+  }
+
   private void attachToActivityInternal(@NonNull Activity activity, @NonNull Lifecycle lifecycle) {
-    this.activityPluginBinding = new FlutterEngineActivityPluginBinding(activity, lifecycle);
+    this.attachedActivityRef = activity;
+    this.attachedLifecycleRef = lifecycle;
+    this.activityPluginBinding = null;
 
     boolean useSoftwareRendering =
         flutterLoader.getSofwareRenderingEnabledViaManifest()
@@ -344,12 +364,15 @@ import java.util.Set;
         .getPlatformViewsControllerDelegator()
         .attach(activity, flutterEngine.getRenderer(), flutterEngine.getDartExecutor());
 
-    // Notify all ActivityAware plugins that they are now attached to a new Activity.
-    for (ActivityAware activityAware : activityAwarePlugins.values()) {
-      if (isWaitingForActivityReattachment) {
-        activityAware.onReattachedToActivityForConfigChanges(activityPluginBinding);
-      } else {
-        activityAware.onAttachedToActivity(activityPluginBinding);
+    if (!activityAwarePlugins.isEmpty()) {
+      FlutterEngineActivityPluginBinding binding = ensureActivityPluginBinding();
+      // Notify all ActivityAware plugins that they are now attached to a new Activity.
+      for (ActivityAware activityAware : activityAwarePlugins.values()) {
+        if (isWaitingForActivityReattachment) {
+          activityAware.onReattachedToActivityForConfigChanges(binding);
+        } else {
+          activityAware.onAttachedToActivity(binding);
+        }
       }
     }
     isWaitingForActivityReattachment = false;
@@ -396,6 +419,8 @@ import java.util.Set;
     flutterEngine.getPlatformViewsController2().detach();
 
     exclusiveActivity = null;
+    attachedActivityRef = null;
+    attachedLifecycleRef = null;
     activityPluginBinding = null;
   }
 
@@ -403,6 +428,9 @@ import java.util.Set;
   public boolean onRequestPermissionsResult(
       int requestCode, @NonNull String[] permissions, @NonNull int[] grantResult) {
     if (isAttachedToActivity()) {
+      if (activityPluginBinding == null) {
+        return false;
+      }
       try (TraceSection e =
           TraceSection.scoped("FlutterEngineConnectionRegistry#onRequestPermissionsResult")) {
         return activityPluginBinding.onRequestPermissionsResult(
@@ -420,6 +448,9 @@ import java.util.Set;
   @Override
   public boolean onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
     if (isAttachedToActivity()) {
+      if (activityPluginBinding == null) {
+        return false;
+      }
       try (TraceSection e =
           TraceSection.scoped("FlutterEngineConnectionRegistry#onActivityResult")) {
         return activityPluginBinding.onActivityResult(requestCode, resultCode, data);
@@ -436,6 +467,9 @@ import java.util.Set;
   @Override
   public void onNewIntent(@NonNull Intent intent) {
     if (isAttachedToActivity()) {
+      if (activityPluginBinding == null) {
+        return;
+      }
       try (TraceSection e = TraceSection.scoped("FlutterEngineConnectionRegistry#onNewIntent")) {
         activityPluginBinding.onNewIntent(intent);
       }
@@ -450,6 +484,9 @@ import java.util.Set;
   @Override
   public void onUserLeaveHint() {
     if (isAttachedToActivity()) {
+      if (activityPluginBinding == null) {
+        return;
+      }
       try (TraceSection e =
           TraceSection.scoped("FlutterEngineConnectionRegistry#onUserLeaveHint")) {
         activityPluginBinding.onUserLeaveHint();
@@ -465,6 +502,9 @@ import java.util.Set;
   @Override
   public void onSaveInstanceState(@NonNull Bundle bundle) {
     if (isAttachedToActivity()) {
+      if (activityPluginBinding == null) {
+        return;
+      }
       try (TraceSection e =
           TraceSection.scoped("FlutterEngineConnectionRegistry#onSaveInstanceState")) {
         activityPluginBinding.onSaveInstanceState(bundle);
@@ -480,6 +520,9 @@ import java.util.Set;
   @Override
   public void onRestoreInstanceState(@Nullable Bundle bundle) {
     if (isAttachedToActivity()) {
+      if (activityPluginBinding == null) {
+        return;
+      }
       try (TraceSection e =
           TraceSection.scoped("FlutterEngineConnectionRegistry#onRestoreInstanceState")) {
         activityPluginBinding.onRestoreInstanceState(bundle);

@@ -36,6 +36,7 @@ import androidx.annotation.VisibleForTesting;
 import io.flutter.FlutterInjector;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.android.FlutterEngineProvider;
+import io.flutter.embedding.android.ViewportMetricsMemo;
 import io.flutter.embedding.android.WindowInfoRepositoryCallbackAdapterWrapper;
 import io.flutter.util.TraceSection;
 import java.util.List;
@@ -508,6 +509,16 @@ public final class FlutterStartupPrewarmer {
       if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
         try {
           highContrast = Api34Impl.isHighContrast(appContext);
+        } catch (Throwable ignored) {
+        }
+      }
+
+      // Preload the remembered ViewportMetricsMemo on this existing worker thread (no extra
+      // pthread_create) so FlutterActivityAndFragmentDelegate.onAttach() / predictViewportMetrics()
+      // hits RAM immediately without cold-disk D-state or monitor contention on the main thread.
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+        try {
+          ViewportMetricsMemo.preloadSync(appContext);
         } catch (Throwable ignored) {
         }
       }

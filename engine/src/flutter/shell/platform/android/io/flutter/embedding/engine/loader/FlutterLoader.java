@@ -518,9 +518,14 @@ public class FlutterLoader {
         flutterApplicationInfo =
             preloaded != null ? preloaded : ApplicationInfoLoader.load(appContext);
 
+        float fps = preloadedRefreshRateFps;
+        if (fps <= 0.0f) {
+          fps = FlutterStartupPrewarmer.getCachedRefreshRateFps(appContext);
+        }
         final DisplayManager dm =
             (DisplayManager) appContext.getSystemService(Context.DISPLAY_SERVICE);
-        VsyncWaiter waiter = VsyncWaiter.getInstance(dm, flutterJNI, preloadedRefreshRateFps);
+        VsyncWaiter waiter =
+            VsyncWaiter.getInstance(dm, flutterJNI, fps, /*deferDisplayListener=*/ true);
         waiter.init();
 
         initResultFuture = existingPreload;

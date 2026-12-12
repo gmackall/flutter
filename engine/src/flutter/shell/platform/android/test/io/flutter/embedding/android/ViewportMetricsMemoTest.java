@@ -162,4 +162,25 @@ public class ViewportMetricsMemoTest {
             anyInt(),
             anyInt());
   }
+
+  @Test
+  public void loadAsyncIsIdempotentAndSkipsExecutorAfterLoad() throws Exception {
+    File file = new File(temporaryFolder.getRoot(), ViewportMetricsMemo.FILE_NAME);
+    ViewportMetricsMemo writer = new ViewportMetricsMemo(file);
+    ViewportMetricsMemo.Key key =
+        new ViewportMetricsMemo.Key("com.example.MainActivity", 1080, 2424, 420, 0);
+    writer.store(key, sampleMetrics(1080, 2424, 132), DIRECT_EXECUTOR);
+
+    ViewportMetricsMemo reader = new ViewportMetricsMemo(file);
+    int[] submitted = {0};
+    Executor countingExecutor =
+        r -> {
+          submitted[0]++;
+          r.run();
+        };
+    reader.loadAsync(countingExecutor);
+    reader.loadAsync(countingExecutor);
+    assertEquals(1, submitted[0]);
+    assertNotNull(reader.lookup(key));
+  }
 }

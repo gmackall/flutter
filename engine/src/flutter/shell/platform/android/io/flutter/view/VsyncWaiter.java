@@ -19,8 +19,13 @@ public class VsyncWaiter {
     }
 
     private DisplayManager displayManager;
+    private boolean registered = false;
 
     void register() {
+      if (registered) {
+        return;
+      }
+      registered = true;
       displayManager.registerDisplayListener(this, null);
     }
 
@@ -68,11 +73,22 @@ public class VsyncWaiter {
       @NonNull DisplayManager displayManager,
       @NonNull FlutterJNI flutterJNI,
       float prewarmedFps) {
+    return getInstance(displayManager, flutterJNI, prewarmedFps, /*deferDisplayListener=*/ false);
+  }
+
+  @NonNull
+  public static VsyncWaiter getInstance(
+      @NonNull DisplayManager displayManager,
+      @NonNull FlutterJNI flutterJNI,
+      float prewarmedFps,
+      boolean deferDisplayListener) {
     if (instance == null) {
       instance = new VsyncWaiter(flutterJNI);
     }
     if (listener == null) {
       listener = instance.new DisplayListener(displayManager);
+    }
+    if (!deferDisplayListener && !listener.registered) {
       listener.register();
     }
     if (instance.refreshPeriodNanos == -1) {
@@ -85,6 +101,29 @@ public class VsyncWaiter {
       flutterJNI.setRefreshRateFPS(fps);
     }
     return instance;
+  }
+
+  /**
+   * Registers the {@link DisplayManager.DisplayListener} deferred during cold start and refreshes
+   * the primary display refresh rate in case it changed before the listener was attached.
+   */
+  public static void registerDeferredDisplayListener() {
+    final DisplayListener currentListener = listener;
+    if (currentListener != null && !currentListener.registered) {
+      currentListener.register();
+      final Display primaryDisplay =
+          currentListener.displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+      if (primaryDisplay != null) {
+        final float fps = primaryDisplay.getRefreshRate();
+        if (fps > 0.0f && instance != null) {
+          final long periodNanos = (long) (1000000000.0 / fps);
+          if (instance.refreshPeriodNanos != periodNanos) {
+            instance.refreshPeriodNanos = periodNanos;
+            instance.flutterJNI.setRefreshRateFPS(fps);
+          }
+        }
+      }
+    }
   }
 
   // For tests, to reset the singleton between tests.

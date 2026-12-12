@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Remembers the viewport metrics that a {@link FlutterView} had when it first displayed Flutter UI,
@@ -51,7 +52,7 @@ import java.util.concurrent.Executor;
  * <p>The metrics are stored in the application's code cache directory, which Android clears when
  * the application is updated.
  */
-final class ViewportMetricsMemo {
+public final class ViewportMetricsMemo {
   private static final String TAG = "ViewportMetricsMemo";
 
   @VisibleForTesting static final String FILE_NAME = "flutter_viewport_metrics_memo";
@@ -144,6 +145,21 @@ final class ViewportMetricsMemo {
 
   @Nullable private static ViewportMetricsMemo instance;
 
+  /**
+   * Synchronously reads the remembered metrics from disk on a background pre-warm thread during
+   * application birth so {@link #lookup(Key)} hits RAM without spawning an extra thread or
+   * contending on a monitor lock during {@code Activity.onCreate}.
+   */
+  public static void preloadSync(@NonNull Context context) {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_34) {
+      return;
+    }
+    final ViewportMetricsMemo memo = getInstance(context);
+    if (memo != null && memo.loadStarted.compareAndSet(false, true)) {
+      memo.ensureLoaded();
+    }
+  }
+
   /** Returns the memo of the application, or null if no code cache directory is available. */
   @Nullable
   static synchronized ViewportMetricsMemo getInstance(@NonNull Context context) {
@@ -163,8 +179,9 @@ final class ViewportMetricsMemo {
 
   // The most recently stored entry is last. Guarded by this.
   @NonNull private final LinkedHashMap<Key, ViewportMetrics> entries = new LinkedHashMap<>();
-  // Guarded by this.
-  private boolean isLoaded;
+  // Guarded by this for writes; volatile for lock-free fast-path checks in loadAsync.
+  private volatile boolean isLoaded;
+  private final AtomicBoolean loadStarted = new AtomicBoolean(false);
 
   @VisibleForTesting
   ViewportMetricsMemo(@NonNull File file) {
@@ -173,6 +190,9 @@ final class ViewportMetricsMemo {
 
   /** Reads the remembered metrics from disk on the given executor. */
   void loadAsync(@NonNull Executor executor) {
+    if (isLoaded || !loadStarted.compareAndSet(false, true)) {
+      return;
+    }
     executor.execute(this::ensureLoaded);
   }
 
@@ -218,29 +238,32 @@ final class ViewportMetricsMemo {
     if (isLoaded) {
       return;
     }
-    isLoaded = true;
-    if (!file.exists()) {
-      return;
-    }
-    try (DataInputStream in =
-        new DataInputStream(new BufferedInputStream(new FileInputStream(file)))) {
-      if (in.readInt() != MAGIC || in.readInt() != VERSION) {
+    try {
+      if (!file.exists()) {
         return;
       }
-      final int count = in.readInt();
-      if (count < 0 || count > MAX_ENTRIES) {
-        return;
+      try (DataInputStream in =
+          new DataInputStream(new BufferedInputStream(new FileInputStream(file)))) {
+        if (in.readInt() != MAGIC || in.readInt() != VERSION) {
+          return;
+        }
+        final int count = in.readInt();
+        if (count < 0 || count > MAX_ENTRIES) {
+          return;
+        }
+        final Map<Key, ViewportMetrics> read = new LinkedHashMap<>();
+        for (int i = 0; i < count; i++) {
+          final Key key =
+              new Key(in.readUTF(), in.readInt(), in.readInt(), in.readInt(), in.readInt());
+          read.put(key, readMetrics(in));
+        }
+        entries.putAll(read);
+      } catch (IOException | RuntimeException e) {
+        // The file is unreadable. There is nothing to predict from until metrics are stored again.
+        Log.w(TAG, "Could not read the remembered viewport metrics: " + e);
       }
-      final Map<Key, ViewportMetrics> read = new LinkedHashMap<>();
-      for (int i = 0; i < count; i++) {
-        final Key key =
-            new Key(in.readUTF(), in.readInt(), in.readInt(), in.readInt(), in.readInt());
-        read.put(key, readMetrics(in));
-      }
-      entries.putAll(read);
-    } catch (IOException | RuntimeException e) {
-      // The file is unreadable. There is nothing to predict from until metrics are stored again.
-      Log.w(TAG, "Could not read the remembered viewport metrics: " + e);
+    } finally {
+      isLoaded = true;
     }
   }
 

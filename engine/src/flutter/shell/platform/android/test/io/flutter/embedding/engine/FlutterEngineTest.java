@@ -33,6 +33,7 @@ import io.flutter.embedding.engine.loader.FlutterLoader;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.PluginRegistry;
 import io.flutter.plugin.platform.PlatformViewsController;
+import io.flutter.plugin.text.ProcessTextPlugin;
 import io.flutter.plugins.GeneratedPluginRegistrant;
 import java.util.List;
 import org.junit.After;
@@ -389,5 +390,25 @@ public class FlutterEngineTest {
     verify(mockPlugin).onAttachedToEngine(pluginBindingCaptor.capture());
     assertNotNull(pluginBindingCaptor.getValue());
     assertEquals(mockGroup, pluginBindingCaptor.getValue().getEngineGroup());
+  }
+
+  @Test
+  public void lazilyMaterializesProcessTextPluginOnLookupOrPostFrameInit() {
+    FlutterLoader mockFlutterLoader = mock(FlutterLoader.class);
+    when(mockFlutterLoader.automaticallyRegisterPlugins()).thenReturn(false);
+    FlutterEngine engineUnderTest =
+        new FlutterEngine(
+            ctx,
+            mockFlutterLoader,
+            flutterJNI,
+            /*dartVmArgs=*/ new String[] {},
+            /*automaticallyRegisterPlugins=*/ false);
+
+    assertTrue(engineUnderTest.getPlugins().has(ProcessTextPlugin.class));
+    assertNotNull(engineUnderTest.getPlugins().get(ProcessTextPlugin.class));
+    assertNotNull(engineUnderTest.getTextInputChannel());
+    assertNotNull(engineUnderTest.getMouseCursorChannel());
+    assertNotNull(engineUnderTest.getAccessibilityChannel());
+    engineUnderTest.destroy();
   }
 }
