@@ -24,6 +24,8 @@ import io.flutter.FlutterInjector;
 import io.flutter.util.TraceSection;
 import java.util.List;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -83,6 +85,7 @@ public final class StartupSettingsPrefetcher {
   }
 
   private static final long MAX_SNAPSHOT_AGE_MS = 2000L;
+  private static final long CONSUME_TIMEOUT_MS = 50L;
 
   private static final AtomicReference<PendingPrefetch> pendingPrefetch =
       new AtomicReference<>(null);
@@ -137,7 +140,13 @@ public final class StartupSettingsPrefetcher {
       return null;
     }
     try {
-      return pending.future.get();
+      return pending.future.get(CONSUME_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (TimeoutException e) {
+      pending.future.cancel(false);
+      return null;
     } catch (Throwable ignored) {
       return null;
     }
