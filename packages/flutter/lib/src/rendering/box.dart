@@ -1582,7 +1582,7 @@ abstract class RenderBox extends RenderObject {
     }
   }
 
-  final _LayoutCacheStorage _layoutCacheStorage = _LayoutCacheStorage();
+  _LayoutCacheStorage? _layoutCacheStorage;
 
   static int _debugIntrinsicsDepth = 0;
   Output _computeIntrinsics<Input extends Object, Output>(
@@ -1622,7 +1622,11 @@ abstract class RenderBox extends RenderObject {
       }
       _debugIntrinsicsDepth += 1;
     }
-    final Output result = type.memoize(_layoutCacheStorage, input, computer);
+    final Output result = type.memoize(
+      _layoutCacheStorage ??= _LayoutCacheStorage(),
+      input,
+      computer,
+    );
     if (!kReleaseMode) {
       _debugIntrinsicsDepth -= 1;
       if (debugProfileLayoutsEnabled || _debugIntrinsicsDepth == 0) {
@@ -2858,7 +2862,7 @@ abstract class RenderBox extends RenderObject {
     // Some calculations may fail (dry baseline, for example). The layout
     // dependency is still established, but only from the RenderBox that failed
     // to compute the dry baseline to the ancestor that queried the dry baseline.
-    if (_layoutCacheStorage.clear() && parent != null) {
+    if ((_layoutCacheStorage?.clear() ?? false) && parent != null) {
       markParentNeedsLayout();
       return;
     }

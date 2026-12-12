@@ -1050,7 +1050,7 @@ class GestureDetector extends StatelessWidget {
   Widget build(BuildContext context) {
     final gestures = <Type, GestureRecognizerFactory>{};
     final DeviceGestureSettings? gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
-    final ScrollBehavior configuration = ScrollConfiguration.of(context);
+    ScrollBehavior? scrollConfiguration;
 
     if (onTapDown != null ||
         onTapUp != null ||
@@ -1157,6 +1157,7 @@ class GestureDetector extends StatelessWidget {
         onVerticalDragUpdate != null ||
         onVerticalDragEnd != null ||
         onVerticalDragCancel != null) {
+      final ScrollBehavior configuration = scrollConfiguration ??= ScrollConfiguration.of(context);
       gestures[VerticalDragGestureRecognizer] =
           GestureRecognizerFactoryWithHandlers<VerticalDragGestureRecognizer>(
             () =>
@@ -1181,6 +1182,7 @@ class GestureDetector extends StatelessWidget {
         onHorizontalDragUpdate != null ||
         onHorizontalDragEnd != null ||
         onHorizontalDragCancel != null) {
+      final ScrollBehavior configuration = scrollConfiguration ??= ScrollConfiguration.of(context);
       gestures[HorizontalDragGestureRecognizer] =
           GestureRecognizerFactoryWithHandlers<HorizontalDragGestureRecognizer>(
             () => HorizontalDragGestureRecognizer(
@@ -1207,6 +1209,7 @@ class GestureDetector extends StatelessWidget {
         onPanUpdate != null ||
         onPanEnd != null ||
         onPanCancel != null) {
+      final ScrollBehavior configuration = scrollConfiguration ??= ScrollConfiguration.of(context);
       gestures[PanGestureRecognizer] = GestureRecognizerFactoryWithHandlers<PanGestureRecognizer>(
         () => PanGestureRecognizer(debugOwner: this, supportedDevices: supportedDevices),
         (PanGestureRecognizer instance) {
@@ -1536,21 +1539,33 @@ class RawGestureDetectorState extends State<RawGestureDetector> {
   void _syncAll(Map<Type, GestureRecognizerFactory> gestures) {
     assert(_recognizers != null);
     final Map<Type, GestureRecognizer> oldRecognizers = _recognizers!;
-    _recognizers = <Type, GestureRecognizer>{};
-    for (final Type type in gestures.keys) {
-      assert(gestures[type] != null);
-      assert(gestures[type]!._debugAssertTypeMatches(type));
-      assert(!_recognizers!.containsKey(type));
-      _recognizers![type] = oldRecognizers[type] ?? gestures[type]!.constructor();
-      assert(
-        _recognizers![type].runtimeType == type,
-        'GestureRecognizerFactory of type $type created a GestureRecognizer of type ${_recognizers![type].runtimeType}. The GestureRecognizerFactory must be specialized with the type of the class that it returns from its constructor method.',
-      );
-      gestures[type]!.initializer(_recognizers![type]!);
+    if (gestures.isEmpty) {
+      _recognizers = const <Type, GestureRecognizer>{};
+      for (final GestureRecognizer recognizer in oldRecognizers.values) {
+        recognizer.dispose();
+      }
+      return;
     }
-    for (final Type type in oldRecognizers.keys) {
-      if (!_recognizers!.containsKey(type)) {
-        oldRecognizers[type]!.dispose();
+    final newRecognizers = <Type, GestureRecognizer>{};
+    _recognizers = newRecognizers;
+    for (final MapEntry<Type, GestureRecognizerFactory> entry in gestures.entries) {
+      final Type type = entry.key;
+      final GestureRecognizerFactory factory = entry.value;
+      assert(factory._debugAssertTypeMatches(type));
+      assert(!newRecognizers.containsKey(type));
+      final GestureRecognizer recognizer = oldRecognizers[type] ?? factory.constructor();
+      newRecognizers[type] = recognizer;
+      assert(
+        recognizer.runtimeType == type,
+        'GestureRecognizerFactory of type $type created a GestureRecognizer of type ${recognizer.runtimeType}. The GestureRecognizerFactory must be specialized with the type of the class that it returns from its constructor method.',
+      );
+      factory.initializer(recognizer);
+    }
+    if (oldRecognizers.isNotEmpty) {
+      for (final MapEntry<Type, GestureRecognizer> entry in oldRecognizers.entries) {
+        if (!newRecognizers.containsKey(entry.key)) {
+          entry.value.dispose();
+        }
       }
     }
   }
