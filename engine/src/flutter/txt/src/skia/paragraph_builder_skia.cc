@@ -37,6 +37,7 @@ ParagraphBuilderSkia::ParagraphBuilderSkia(
     const std::shared_ptr<FontCollection>& font_collection,
     const bool impeller_enabled)
     : base_style_(style.GetTextStyle()), impeller_enabled_(impeller_enabled) {
+  dl_paints_.reserve(2);
   builder_ = skt::ParagraphBuilder::make(
       TxtToSkia(style), font_collection->CreateSktFontCollection(),
       GetSharedFastSkUnicode());
@@ -46,16 +47,16 @@ ParagraphBuilderSkia::~ParagraphBuilderSkia() = default;
 
 void ParagraphBuilderSkia::PushStyle(const TextStyle& style) {
   builder_->pushStyle(TxtToSkia(style));
-  txt_style_stack_.push(style);
+  txt_style_stack_.push_back(style);
 }
 
 void ParagraphBuilderSkia::Pop() {
   builder_->pop();
-  txt_style_stack_.pop();
+  txt_style_stack_.pop_back();
 }
 
 const TextStyle& ParagraphBuilderSkia::PeekStyle() {
-  return txt_style_stack_.empty() ? base_style_ : txt_style_stack_.top();
+  return txt_style_stack_.empty() ? base_style_ : txt_style_stack_.back();
 }
 
 void ParagraphBuilderSkia::AddText(const std::u16string& text) {
@@ -98,8 +99,8 @@ skt::ParagraphPainter::PaintID ParagraphBuilderSkia::CreatePaintID(
 }
 
 skt::ParagraphStyle ParagraphBuilderSkia::TxtToSkia(const ParagraphStyle& txt) {
-  skt::ParagraphStyle skia;
-  skt::TextStyle text_style;
+  skt::ParagraphStyle skia(skt::ParagraphStyle::EmptyTextStyleTag{});
+  skt::TextStyle text_style(skt::TextStyle::EmptyFamiliesTag{});
 
   // Convert the default color of an SkParagraph text style into a DlPaint.
   flutter::DlPaint dl_paint;
@@ -110,13 +111,18 @@ skt::ParagraphStyle ParagraphBuilderSkia::TxtToSkia(const ParagraphStyle& txt) {
   text_style.setFontSize(SkDoubleToScalar(txt.font_size));
   text_style.setHeight(SkDoubleToScalar(txt.height));
   text_style.setHeightOverride(txt.has_height_override);
-  text_style.setFontFamilies({SkString(txt.font_family.c_str())});
-  text_style.setLocale(SkString(txt.locale.c_str()));
+  std::vector<SkString> default_families;
+  default_families.reserve(1);
+  default_families.emplace_back(txt.font_family.data(), txt.font_family.size());
+  text_style.setFontFamilies(std::move(default_families));
+  if (!txt.locale.empty()) {
+    text_style.setLocale(SkString(txt.locale.data(), txt.locale.size()));
+  }
   SkFontArguments::VariationPosition::Coordinate weight_coord{
       GetFourByteTag(kWeightAxisTag), static_cast<float>(txt.font_weight)};
   text_style.setFontArguments(
       SkFontArguments().setVariationDesignPosition({&weight_coord, 1}));
-  skia.setTextStyle(text_style);
+  skia.setTextStyle(std::move(text_style));
 
   skt::StrutStyle strut_style;
   strut_style.setFontStyle(
@@ -126,20 +132,25 @@ skt::ParagraphStyle ParagraphBuilderSkia::TxtToSkia(const ParagraphStyle& txt) {
   strut_style.setHeightOverride(txt.strut_has_height_override);
   strut_style.setHalfLeading(txt.strut_half_leading);
 
-  std::vector<SkString> strut_fonts;
-  std::transform(txt.strut_font_families.begin(), txt.strut_font_families.end(),
-                 std::back_inserter(strut_fonts),
-                 [](const std::string& f) { return SkString(f.c_str()); });
-  strut_style.setFontFamilies(strut_fonts);
+  if (!txt.strut_font_families.empty()) {
+    std::vector<SkString> strut_fonts;
+    strut_fonts.reserve(txt.strut_font_families.size());
+    for (const std::string& f : txt.strut_font_families) {
+      strut_fonts.emplace_back(f.data(), f.size());
+    }
+    strut_style.setFontFamilies(std::move(strut_fonts));
+  }
   strut_style.setLeading(txt.strut_leading);
   strut_style.setForceStrutHeight(txt.force_strut_height);
   strut_style.setStrutEnabled(txt.strut_enabled);
-  skia.setStrutStyle(strut_style);
+  skia.setStrutStyle(std::move(strut_style));
 
   skia.setTextAlign(static_cast<skt::TextAlign>(txt.text_align));
   skia.setTextDirection(static_cast<skt::TextDirection>(txt.text_direction));
   skia.setMaxLines(txt.max_lines);
-  skia.setEllipsis(txt.ellipsis);
+  if (!txt.ellipsis.empty()) {
+    skia.setEllipsis(txt.ellipsis);
+  }
   skia.setTextHeightBehavior(
       static_cast<skt::TextHeightBehavior>(txt.text_height_behavior));
 
@@ -155,7 +166,7 @@ skt::ParagraphStyle ParagraphBuilderSkia::TxtToSkia(const ParagraphStyle& txt) {
 }
 
 skt::TextStyle ParagraphBuilderSkia::TxtToSkia(const TextStyle& txt) {
-  skt::TextStyle skia;
+  skt::TextStyle skia(skt::TextStyle::EmptyFamiliesTag{});
 
   skia.setColor(txt.color);
   skia.setDecoration(static_cast<skt::TextDecoration>(txt.decoration));
@@ -167,11 +178,14 @@ skt::TextStyle ParagraphBuilderSkia::TxtToSkia(const TextStyle& txt) {
   skia.setFontStyle(MakeSkFontStyle(txt.font_weight, txt.font_style));
   skia.setTextBaseline(static_cast<skt::TextBaseline>(txt.text_baseline));
 
-  std::vector<SkString> skia_fonts;
-  std::transform(txt.font_families.begin(), txt.font_families.end(),
-                 std::back_inserter(skia_fonts),
-                 [](const std::string& f) { return SkString(f.c_str()); });
-  skia.setFontFamilies(skia_fonts);
+  if (!txt.font_families.empty()) {
+    std::vector<SkString> skia_fonts;
+    skia_fonts.reserve(txt.font_families.size());
+    for (const std::string& f : txt.font_families) {
+      skia_fonts.emplace_back(f.data(), f.size());
+    }
+    skia.setFontFamilies(std::move(skia_fonts));
+  }
 
   skia.setFontSize(SkDoubleToScalar(txt.font_size));
   skia.setLetterSpacing(SkDoubleToScalar(txt.letter_spacing));
@@ -180,7 +194,9 @@ skt::TextStyle ParagraphBuilderSkia::TxtToSkia(const TextStyle& txt) {
   skia.setHeightOverride(txt.has_height_override);
   skia.setHalfLeading(txt.half_leading);
 
-  skia.setLocale(SkString(txt.locale.c_str()));
+  if (!txt.locale.empty()) {
+    skia.setLocale(SkString(txt.locale.data(), txt.locale.size()));
+  }
   if (txt.background.has_value()) {
     skia.setBackgroundPaintID(CreatePaintID(txt.background.value()));
   }
@@ -192,15 +208,33 @@ skt::TextStyle ParagraphBuilderSkia::TxtToSkia(const TextStyle& txt) {
     skia.setForegroundPaintID(CreatePaintID(dl_paint));
   }
 
-  skia.resetFontFeatures();
-  for (const auto& ff : txt.font_features.GetFontFeatures()) {
-    skia.addFontFeature(SkString(ff.first.c_str()), ff.second);
+  if (!txt.font_features.GetFontFeatures().empty()) {
+    skia.resetFontFeatures();
+    for (const auto& ff : txt.font_features.GetFontFeatures()) {
+      skia.addFontFeature(SkString(ff.first.data(), ff.first.size()), ff.second);
+    }
   }
 
-  std::vector<SkFontArguments::VariationPosition::Coordinate> coordinates;
-  bool weight_axis_set = false;
-  if (!txt.font_variations.GetAxisValues().empty()) {
-    for (const auto& it : txt.font_variations.GetAxisValues()) {
+  const auto& axis_values = txt.font_variations.GetAxisValues();
+  if (axis_values.empty()) {
+    SkFontArguments::VariationPosition::Coordinate weight_coord{
+        GetFourByteTag(kWeightAxisTag),
+        static_cast<float>(txt.font_weight),
+    };
+    skia.setFontArguments(
+        SkFontArguments().setVariationDesignPosition({&weight_coord, 1}));
+  } else {
+    constexpr size_t kStackCoords = 4;
+    SkFontArguments::VariationPosition::Coordinate stack_coords[kStackCoords];
+    std::vector<SkFontArguments::VariationPosition::Coordinate> heap_coords;
+    SkFontArguments::VariationPosition::Coordinate* coords_ptr = stack_coords;
+    if (axis_values.size() + 1 > kStackCoords) {
+      heap_coords.resize(axis_values.size() + 1);
+      coords_ptr = heap_coords.data();
+    }
+    int coord_count = 0;
+    bool weight_axis_set = false;
+    for (const auto& it : axis_values) {
       const std::string& axis = it.first;
       if (axis.length() != 4) {
         continue;
@@ -208,26 +242,27 @@ skt::TextStyle ParagraphBuilderSkia::TxtToSkia(const TextStyle& txt) {
       if (axis == kWeightAxisTag) {
         weight_axis_set = true;
       }
-      coordinates.push_back({GetFourByteTag(axis), it.second});
+      coords_ptr[coord_count++] = {GetFourByteTag(axis), it.second};
     }
+    if (!weight_axis_set) {
+      coords_ptr[coord_count++] = {
+          GetFourByteTag(kWeightAxisTag),
+          static_cast<float>(txt.font_weight),
+      };
+    }
+    SkFontArguments::VariationPosition position = {coords_ptr, coord_count};
+    skia.setFontArguments(SkFontArguments().setVariationDesignPosition(position));
   }
-  if (!weight_axis_set) {
-    coordinates.push_back({
-        GetFourByteTag(kWeightAxisTag),
-        static_cast<float>(txt.font_weight),
-    });
-  }
-  SkFontArguments::VariationPosition position = {
-      coordinates.data(), static_cast<int>(coordinates.size())};
-  skia.setFontArguments(SkFontArguments().setVariationDesignPosition(position));
 
-  skia.resetShadows();
-  for (const txt::TextShadow& txt_shadow : txt.text_shadows) {
-    skt::TextShadow shadow;
-    shadow.fOffset = txt_shadow.offset;
-    shadow.fBlurSigma = txt_shadow.blur_sigma;
-    shadow.fColor = txt_shadow.color;
-    skia.addShadow(shadow);
+  if (!txt.text_shadows.empty()) {
+    skia.resetShadows();
+    for (const txt::TextShadow& txt_shadow : txt.text_shadows) {
+      skt::TextShadow shadow;
+      shadow.fOffset = txt_shadow.offset;
+      shadow.fBlurSigma = txt_shadow.blur_sigma;
+      shadow.fColor = txt_shadow.color;
+      skia.addShadow(shadow);
+    }
   }
 
   return skia;

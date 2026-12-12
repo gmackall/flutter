@@ -19,7 +19,6 @@
 #include "flutter/txt/src/txt/text_baseline.h"
 #include "flutter/txt/src/txt/text_decoration.h"
 #include "flutter/txt/src/txt/text_style.h"
-#include "third_party/icu/source/common/unicode/ustring.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/tonic/converter/dart_converter.h"
 #include "third_party/tonic/dart_args.h"
@@ -151,6 +150,33 @@ const int kSHeightMask = 1 << kSHeightIndex;
 const int kSLeadingMask = 1 << kSLeadingIndex;
 const int kSForceStrutHeightMask = 1 << kSForceStrutHeightIndex;
 
+void DecodeStringListInto(Dart_Handle list_handle,
+                          std::vector<std::string>& out) {
+  out.clear();
+  if (!Dart_IsList(list_handle)) {
+    return;
+  }
+  intptr_t length = 0;
+  Dart_ListLength(list_handle, &length);
+  if (length <= 0) {
+    return;
+  }
+  out.reserve(static_cast<size_t>(length));
+  constexpr intptr_t kStackItems = 8;
+  Dart_Handle stack_items[kStackItems];
+  std::vector<Dart_Handle> heap_items;
+  Dart_Handle* items = stack_items;
+  if (length > kStackItems) {
+    heap_items.resize(static_cast<size_t>(length));
+    items = heap_items.data();
+  }
+  Dart_Handle result = Dart_ListGetRange(list_handle, 0, length, items);
+  FML_DCHECK(!Dart_IsError(result));
+  for (intptr_t i = 0; i < length; ++i) {
+    out.emplace_back(tonic::DartConverter<std::string>::FromDart(items[i]));
+  }
+}
+
 }  // namespace
 
 IMPLEMENT_WRAPPERTYPEINFO(ui, ParagraphBuilder);
@@ -158,13 +184,13 @@ IMPLEMENT_WRAPPERTYPEINFO(ui, ParagraphBuilder);
 void ParagraphBuilder::Create(Dart_Handle wrapper,
                               Dart_Handle encoded_handle,
                               Dart_Handle strutData,
-                              const std::string& fontFamily,
-                              const std::vector<std::string>& strutFontFamilies,
+                              Dart_Handle fontFamily,
+                              Dart_Handle strutFontFamilies,
                               double fontSize,
                               double height,
-                              const std::u16string& ellipsis,
-                              const std::string& locale,
-                              const std::u16string& softHyphenString) {
+                              Dart_Handle ellipsis,
+                              Dart_Handle locale,
+                              Dart_Handle softHyphenString) {
   UIDartState::ThrowIfUIOperationsProhibited();
   auto res = fml::MakeRefCounted<ParagraphBuilder>(
       encoded_handle, strutData, fontFamily, strutFontFamilies, fontSize,
@@ -175,7 +201,7 @@ void ParagraphBuilder::Create(Dart_Handle wrapper,
 // returns true if there is a font family defined. Font family is the only
 // parameter passed directly.
 void decodeStrut(Dart_Handle strut_data,
-                 const std::vector<std::string>& strut_font_families,
+                 Dart_Handle strut_font_families,
                  txt::ParagraphStyle& paragraph_style) {  // NOLINT
   if (strut_data == Dart_Null()) {
     return;
@@ -201,19 +227,20 @@ void decodeStrut(Dart_Handle strut_data,
 
   paragraph_style.strut_half_leading = mask & kSLeadingDistributionMask;
 
-  std::vector<float> float_data;
-  float_data.resize((byte_data.length_in_bytes() / 4) - int32_count);
-  memcpy(float_data.data(), int32_data + int32_count, float_data.size() * 4);
-  size_t float_count = 0;
+  auto read_next_float = [&]() {
+    float val = 0.0f;
+    memcpy(&val, int32_data + int32_count++, sizeof(float));
+    return val;
+  };
   if (mask & kSFontSizeMask) {
-    paragraph_style.strut_font_size = float_data[float_count++];
+    paragraph_style.strut_font_size = read_next_float();
   }
   if (mask & kSHeightMask) {
-    paragraph_style.strut_height = float_data[float_count++];
+    paragraph_style.strut_height = read_next_float();
     paragraph_style.strut_has_height_override = true;
   }
   if (mask & kSLeadingMask) {
-    paragraph_style.strut_leading = float_data[float_count++];
+    paragraph_style.strut_leading = read_next_float();
   }
 
   // The boolean is stored as the last bit in the bitmask, as null
@@ -221,7 +248,8 @@ void decodeStrut(Dart_Handle strut_data,
   paragraph_style.force_strut_height = mask & kSForceStrutHeightMask;
 
   if (mask & kSFontFamilyMask) {
-    paragraph_style.strut_font_families = strut_font_families;
+    DecodeStringListInto(strut_font_families,
+                         paragraph_style.strut_font_families);
   } else {
     // Provide an empty font name so that the platform default font will be
     // used.
@@ -229,16 +257,15 @@ void decodeStrut(Dart_Handle strut_data,
   }
 }
 
-ParagraphBuilder::ParagraphBuilder(
-    Dart_Handle encoded_data,
-    Dart_Handle strutData,
-    const std::string& fontFamily,
-    const std::vector<std::string>& strutFontFamilies,
-    double fontSize,
-    double height,
-    const std::u16string& ellipsis,
-    const std::string& locale,
-    const std::u16string& softHyphenString) {
+ParagraphBuilder::ParagraphBuilder(Dart_Handle encoded_data,
+                                   Dart_Handle strutData,
+                                   Dart_Handle fontFamily,
+                                   Dart_Handle strutFontFamilies,
+                                   double fontSize,
+                                   double height,
+                                   Dart_Handle ellipsis,
+                                   Dart_Handle locale,
+                                   Dart_Handle softHyphenString) {
   int32_t mask = 0;
   txt::ParagraphStyle style;
   {
@@ -266,7 +293,8 @@ ParagraphBuilder::ParagraphBuilder(
     }
 
     if (mask & kPSFontFamilyMask) {
-      style.font_family = fontFamily;
+      style.font_family =
+          tonic::DartConverter<std::string>::FromDart(fontFamily);
     }
 
     if (mask & kPSFontSizeMask) {
@@ -298,15 +326,16 @@ ParagraphBuilder::ParagraphBuilder(
   }
 
   if (mask & kPSEllipsisMask) {
-    style.ellipsis = ellipsis;
+    style.ellipsis = tonic::DartConverter<std::u16string>::FromDart(ellipsis);
   }
 
   if (mask & kPSLocaleMask) {
-    style.locale = locale;
+    style.locale = tonic::DartConverter<std::string>::FromDart(locale);
   }
 
   if (mask & kPSSoftHyphenStringMask) {
-    style.soft_hyphen_string = softHyphenString;
+    style.soft_hyphen_string =
+        tonic::DartConverter<std::u16string>::FromDart(softHyphenString);
   }
 
   FontCollection& font_collection = UIDartState::Current()
@@ -383,13 +412,13 @@ void decodeFontVariations(Dart_Handle font_variations_data,
 }
 
 void ParagraphBuilder::pushStyle(const tonic::Int32List& encoded,
-                                 const std::vector<std::string>& fontFamilies,
+                                 Dart_Handle fontFamilies,
                                  double fontSize,
                                  double letterSpacing,
                                  double wordSpacing,
                                  double height,
                                  double decorationThickness,
-                                 const std::string& locale,
+                                 Dart_Handle locale,
                                  Dart_Handle background_objects,
                                  Dart_Handle background_data,
                                  Dart_Handle foreground_objects,
@@ -465,7 +494,7 @@ void ParagraphBuilder::pushStyle(const tonic::Int32List& encoded,
   }
 
   if (mask & kTSLocaleMask) {
-    style.locale = locale;
+    style.locale = tonic::DartConverter<std::string>::FromDart(locale);
   }
 
   if (mask & kTSBackgroundMask) {
@@ -496,7 +525,7 @@ void ParagraphBuilder::pushStyle(const tonic::Int32List& encoded,
     // The child style's font families override the parent's font families.
     // If the child's fonts are not available, then the font collection will
     // use the system fallback fonts (not the parent's fonts).
-    style.font_families = fontFamilies;
+    DecodeStringListInto(fontFamilies, style.font_families);
   }
 
   if (mask & kTSFontFeaturesMask) {
@@ -514,23 +543,113 @@ void ParagraphBuilder::pop() {
   m_paragraph_builder_->Pop();
 }
 
-Dart_Handle ParagraphBuilder::addText(const std::u16string& text) {
-  if (text.empty()) {
+Dart_Handle ParagraphBuilder::addText(Dart_Handle text) {
+  intptr_t char_size = 0;
+  intptr_t str_len = 0;
+  void* peer = nullptr;
+  Dart_Handle props = Dart_StringGetProperties(text, &char_size, &str_len, &peer);
+  if (Dart_IsError(props) || str_len <= 0) {
     return Dart_Null();
   }
 
-  // Use ICU to validate the UTF-16 input.  Calling u_strToUTF8 with a null
-  // output buffer will return U_BUFFER_OVERFLOW_ERROR if the input is well
-  // formed.
-  const UChar* text_ptr = reinterpret_cast<const UChar*>(text.data());
-  UErrorCode error_code = U_ZERO_ERROR;
-  u_strToUTF8(nullptr, 0, nullptr, text_ptr, text.size(), &error_code);
-  if (error_code != U_BUFFER_OVERFLOW_ERROR) {
-    return tonic::ToDart("string is not well-formed UTF-16");
+  if (char_size == 1) {
+    constexpr intptr_t kStackLatin1 = 256;
+    uint8_t stack_latin1[kStackLatin1];
+    std::vector<uint8_t> heap_latin1;
+    uint8_t* latin1 = stack_latin1;
+    if (str_len > kStackLatin1) {
+      heap_latin1.resize(static_cast<size_t>(str_len));
+      latin1 = heap_latin1.data();
+    }
+    intptr_t len = str_len;
+    Dart_Handle res = Dart_StringToLatin1(text, latin1, &len);
+    if (Dart_IsError(res) || len <= 0) {
+      return Dart_Null();
+    }
+    uint8_t or_all = 0;
+    for (intptr_t i = 0; i < len; ++i) {
+      or_all |= latin1[i];
+    }
+    if ((or_all & 0x80u) == 0) {
+      // Pure ASCII: already valid UTF-8 and cannot contain surrogates.
+      m_paragraph_builder_->AddText(latin1, static_cast<size_t>(len));
+      return Dart_Null();
+    }
+    // Latin-1 (0x00..0xFF): cannot contain UTF-16 surrogates; encode to UTF-8.
+    uint8_t stack_utf8[kStackLatin1 * 2];
+    std::vector<uint8_t> heap_utf8;
+    uint8_t* utf8 = stack_utf8;
+    if (len > kStackLatin1) {
+      heap_utf8.resize(static_cast<size_t>(len) * 2);
+      utf8 = heap_utf8.data();
+    }
+    size_t out_len = 0;
+    for (intptr_t i = 0; i < len; ++i) {
+      const uint8_t b = latin1[i];
+      if (b < 0x80u) {
+        utf8[out_len++] = b;
+      } else {
+        utf8[out_len++] = static_cast<uint8_t>(0xC0u | (b >> 6));
+        utf8[out_len++] = static_cast<uint8_t>(0x80u | (b & 0x3Fu));
+      }
+    }
+    m_paragraph_builder_->AddText(utf8, out_len);
+    return Dart_Null();
   }
 
-  m_paragraph_builder_->AddText(text);
+  // Two-byte UTF-16 string: validate surrogate pairs and convert to UTF-8 in one pass.
+  constexpr intptr_t kStackUtf16 = 128;
+  uint16_t stack_utf16[kStackUtf16];
+  std::vector<uint16_t> heap_utf16;
+  uint16_t* utf16 = stack_utf16;
+  if (str_len > kStackUtf16) {
+    heap_utf16.resize(static_cast<size_t>(str_len));
+    utf16 = heap_utf16.data();
+  }
+  intptr_t len = str_len;
+  Dart_Handle res = Dart_StringToUTF16(text, utf16, &len);
+  if (Dart_IsError(res) || len <= 0) {
+    return Dart_Null();
+  }
 
+  uint8_t stack_utf8[kStackUtf16 * 3];
+  std::vector<uint8_t> heap_utf8;
+  uint8_t* utf8 = stack_utf8;
+  if (len > kStackUtf16) {
+    heap_utf8.resize(static_cast<size_t>(len) * 3);
+    utf8 = heap_utf8.data();
+  }
+  size_t out_len = 0;
+  for (intptr_t i = 0; i < len; ++i) {
+    const uint32_t c = utf16[i];
+    if (c < 0x80u) {
+      utf8[out_len++] = static_cast<uint8_t>(c);
+    } else if (c < 0x800u) {
+      utf8[out_len++] = static_cast<uint8_t>(0xC0u | (c >> 6));
+      utf8[out_len++] = static_cast<uint8_t>(0x80u | (c & 0x3Fu));
+    } else if (c >= 0xD800u && c <= 0xDBFFu) {
+      if (i + 1 >= len) {
+        return tonic::ToDart("string is not well-formed UTF-16");
+      }
+      const uint32_t low = utf16[++i];
+      if (low < 0xDC00u || low > 0xDFFFu) {
+        return tonic::ToDart("string is not well-formed UTF-16");
+      }
+      const uint32_t cp =
+          0x10000u + (((c - 0xD800u) << 10) | (low - 0xDC00u));
+      utf8[out_len++] = static_cast<uint8_t>(0xF0u | (cp >> 18));
+      utf8[out_len++] = static_cast<uint8_t>(0x80u | ((cp >> 12) & 0x3Fu));
+      utf8[out_len++] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+      utf8[out_len++] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+    } else if (c >= 0xDC00u && c <= 0xDFFFu) {
+      return tonic::ToDart("string is not well-formed UTF-16");
+    } else {
+      utf8[out_len++] = static_cast<uint8_t>(0xE0u | (c >> 12));
+      utf8[out_len++] = static_cast<uint8_t>(0x80u | ((c >> 6) & 0x3Fu));
+      utf8[out_len++] = static_cast<uint8_t>(0x80u | (c & 0x3Fu));
+    }
+  }
+  m_paragraph_builder_->AddText(utf8, out_len);
   return Dart_Null();
 }
 

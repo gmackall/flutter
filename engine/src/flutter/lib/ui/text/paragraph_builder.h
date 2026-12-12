@@ -25,24 +25,24 @@ class ParagraphBuilder : public RefCountedDartWrappable<ParagraphBuilder> {
   static void Create(Dart_Handle wrapper,
                      Dart_Handle encoded_handle,
                      Dart_Handle strutData,
-                     const std::string& fontFamily,
-                     const std::vector<std::string>& strutFontFamilies,
+                     Dart_Handle fontFamily,
+                     Dart_Handle strutFontFamilies,
                      double fontSize,
                      double height,
-                     const std::u16string& ellipsis,
-                     const std::string& locale,
-                     const std::u16string& softHyphenString);
+                     Dart_Handle ellipsis,
+                     Dart_Handle locale,
+                     Dart_Handle softHyphenString);
 
   ~ParagraphBuilder() override;
 
   void pushStyle(const tonic::Int32List& encoded,
-                 const std::vector<std::string>& fontFamilies,
+                 Dart_Handle fontFamilies,
                  double fontSize,
                  double letterSpacing,
                  double wordSpacing,
                  double height,
                  double decorationThickness,
-                 const std::string& locale,
+                 Dart_Handle locale,
                  Dart_Handle background_objects,
                  Dart_Handle background_data,
                  Dart_Handle foreground_objects,
@@ -53,7 +53,7 @@ class ParagraphBuilder : public RefCountedDartWrappable<ParagraphBuilder> {
 
   void pop();
 
-  Dart_Handle addText(const std::u16string& text);
+  Dart_Handle addText(Dart_Handle text);
 
   // Pushes the information required to leave an open space, where Flutter may
   // draw a custom placeholder into.
@@ -72,13 +72,13 @@ class ParagraphBuilder : public RefCountedDartWrappable<ParagraphBuilder> {
  private:
   explicit ParagraphBuilder(Dart_Handle encoded,
                             Dart_Handle strutData,
-                            const std::string& fontFamily,
-                            const std::vector<std::string>& strutFontFamilies,
+                            Dart_Handle fontFamily,
+                            Dart_Handle strutFontFamilies,
                             double fontSize,
                             double height,
-                            const std::u16string& ellipsis,
-                            const std::string& locale,
-                            const std::u16string& softHyphenString);
+                            Dart_Handle ellipsis,
+                            Dart_Handle locale,
+                            Dart_Handle softHyphenString);
 
   std::unique_ptr<txt::ParagraphBuilder> m_paragraph_builder_;
 };

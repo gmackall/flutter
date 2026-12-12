@@ -14,6 +14,8 @@
 #include "skia/paragraph_builder_skia.h"
 #include "testing/canvas_test.h"
 #include "testing/testing.h"
+#include "third_party/skia/modules/skshaper/include/SkShaper_harfbuzz.h"
+#include "third_party/skia/modules/skunicode/include/SkUnicode_icu.h"
 #include "txt/platform.h"
 
 namespace flutter {
@@ -392,6 +394,173 @@ TEST_F(PainterTest, CoalescesAdjacentSameBackgroundSpans) {
 
   EXPECT_EQ(distinct_recorder.rectCount(), 2);
   EXPECT_EQ(distinct_recorder.blobCount(), 1);
+}
+
+namespace {
+struct CapturedRun {
+  std::vector<SkGlyphID> glyphs;
+  std::vector<SkPoint> positions;
+  std::vector<SkPoint> offsets;
+  std::vector<uint32_t> clusters;
+  SkVector advance{0, 0};
+  uint8_t bidi_level = 0;
+  SkFourByteTag script = 0;
+  size_t utf8_begin = 0;
+  size_t utf8_size = 0;
+};
+
+class RecordingRunHandler final : public SkShaper::RunHandler {
+ public:
+  void beginLine() override {}
+  void runInfo(const RunInfo&) override {}
+  void commitRunInfo() override {}
+  Buffer runBuffer(const RunInfo& info) override {
+    runs.emplace_back();
+    auto& r = runs.back();
+    r.glyphs.resize(info.glyphCount);
+    r.positions.resize(info.glyphCount);
+    r.offsets.resize(info.glyphCount);
+    r.clusters.resize(info.glyphCount);
+    r.advance = info.fAdvance;
+    r.bidi_level = info.fBidiLevel;
+    r.script = info.fScript;
+    r.utf8_begin = info.utf8Range.begin();
+    r.utf8_size = info.utf8Range.size();
+    return {r.glyphs.data(), r.positions.data(), r.offsets.data(),
+            r.clusters.data(), {0, 0}};
+  }
+  void commitRunBuffer(const RunInfo&) override {}
+  void commitLine() override {}
+
+  std::vector<CapturedRun> runs;
+};
+}  // namespace
+
+TEST_F(PainterTest, ScopedShaperZeroCopyParityAndPurge) {
+  sk_sp<SkUnicode> unicode = SkUnicodes::ICU::Make();
+  ASSERT_NE(unicode, nullptr);
+  auto test_fonts = GetTestFontData();
+  ASSERT_FALSE(test_fonts.empty());
+
+  SkFont font(test_fonts[0], 16.0f);
+  font.setSubpixel(true);
+  font.setHinting(SkFontHinting::kNone);
+
+  auto ref_shaper = SkShapers::HB::ShapeThenWrap(unicode, SkFontMgr::RefEmpty());
+  ASSERT_NE(ref_shaper, nullptr);
+
+  const std::vector<std::pair<std::string, uint8_t>> cases = {
+      {"Hello World!", 0},
+      {"$49.99", 0},
+      {"AVToWa fi fl", 0},
+      {"\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D", 1},  // RTL Hebrew
+      {"Hello \xE4\xB8\x96\xE7\x95\x8C", 0},    // Multi-script run
+  };
+
+  for (int pass = 0; pass < 3; ++pass) {
+    if (pass == 2) {
+      SkShapers::HB::PurgeCaches();
+    }
+    SkShapers::HB::ScopedShapeDontWrapOrReorder scoped_shaper(
+        unicode, SkFontMgr::RefEmpty());
+    ASSERT_TRUE(scoped_shaper);
+    // Also exercise re-entrant checkout while outer scoped_shaper is held.
+    SkShapers::HB::ScopedShapeDontWrapOrReorder nested_shaper(
+        unicode, SkFontMgr::RefEmpty());
+    ASSERT_TRUE(nested_shaper);
+
+    for (const auto& [text, level] : cases) {
+      RecordingRunHandler got, expected;
+      SkShaper::TrivialFontRunIterator font_it1(font, text.size());
+      SkShaper::TrivialBiDiRunIterator bidi_it1(level, text.size());
+      SkShapers::HB::InlineScriptRunIterator script_it1(text.data(), text.size());
+      SkShaper::TrivialLanguageRunIterator lang_it1("en", text.size());
+      scoped_shaper->shape({text.data(), text.size()}, font_it1, bidi_it1,
+                           script_it1, lang_it1, {}, {.width = 1e9f}, &got);
+
+      SkShaper::TrivialFontRunIterator font_it2(font, text.size());
+      SkShaper::TrivialBiDiRunIterator bidi_it2(level, text.size());
+      auto script_it2 = SkShapers::HB::ScriptRunIterator(text.data(), text.size());
+      SkShaper::TrivialLanguageRunIterator lang_it2("en", text.size());
+      ref_shaper->shape({text.data(), text.size()}, font_it2, bidi_it2,
+                        *script_it2, lang_it2, {}, {.width = 1e9f}, &expected);
+
+      ASSERT_EQ(got.runs.size(), expected.runs.size()) << "text=" << text;
+      for (size_t r = 0; r < got.runs.size(); ++r) {
+        EXPECT_EQ(got.runs[r].glyphs, expected.runs[r].glyphs) << "text=" << text;
+        EXPECT_EQ(got.runs[r].clusters, expected.runs[r].clusters) << "text=" << text;
+        EXPECT_EQ(got.runs[r].positions.size(), expected.runs[r].positions.size());
+        for (size_t i = 0; i < got.runs[r].positions.size(); ++i) {
+          EXPECT_FLOAT_EQ(got.runs[r].positions[i].fX, expected.runs[r].positions[i].fX);
+          EXPECT_FLOAT_EQ(got.runs[r].positions[i].fY, expected.runs[r].positions[i].fY);
+          EXPECT_FLOAT_EQ(got.runs[r].offsets[i].fX, expected.runs[r].offsets[i].fX);
+          EXPECT_FLOAT_EQ(got.runs[r].offsets[i].fY, expected.runs[r].offsets[i].fY);
+        }
+        EXPECT_NEAR(got.runs[r].advance.fX, expected.runs[r].advance.fX, 1e-4f);
+        EXPECT_NEAR(got.runs[r].advance.fY, expected.runs[r].advance.fY, 1e-4f);
+      }
+    }
+  }
+}
+
+TEST_F(PainterTest, ParagraphCacheViewAndBuilderEdgeCases) {
+  PretendImpellerIsEnabled(false);
+
+  // Empty paragraph without PushStyle.
+  {
+    auto pb = makeParagraphBuilder();
+    auto p = pb.Build();
+    p->Layout(200);
+    EXPECT_GE(p->GetHeight(), 0.0);
+  }
+  // Empty paragraph with PushStyle.
+  {
+    auto pb = makeParagraphBuilder();
+    pb.PushStyle(makeStyle());
+    auto p = pb.Build();
+    p->Layout(200);
+    EXPECT_GE(p->GetHeight(), 0.0);
+  }
+  // Nested PushStyle (>2 levels to exercise STArray<2> spill) + >2 font variations.
+  {
+    auto pb = makeParagraphBuilder();
+    auto s1 = makeStyle();
+    s1.font_variations.SetAxisValue("wght", 500.0f);
+    s1.font_variations.SetAxisValue("opsz", 14.0f);
+    s1.font_variations.SetAxisValue("wdth", 100.0f);
+    auto s2 = makeStyle();
+    s2.font_size = 20.0;
+    auto s3 = makeStyle();
+    s3.font_size = 12.0;
+    pb.PushStyle(s1);
+    const std::string utf8 = "Price: $49.99 caf\xC3\xA9";
+    pb.AddText(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size());
+    pb.PushStyle(s2);
+    pb.AddText(u" bold");
+    pb.PushStyle(s3);
+    pb.AddText(u" small");
+    pb.Pop();
+    pb.Pop();
+    pb.Pop();
+    auto p1 = pb.Build();
+    p1->Layout(500);
+
+    // Repeat to verify ParagraphCache view-key hit produces identical layout metrics.
+    auto pb2 = makeParagraphBuilder();
+    pb2.PushStyle(s1);
+    pb2.AddText(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size());
+    pb2.PushStyle(s2);
+    pb2.AddText(u" bold");
+    pb2.PushStyle(s3);
+    pb2.AddText(u" small");
+    pb2.Pop();
+    pb2.Pop();
+    pb2.Pop();
+    auto p2 = pb2.Build();
+    p2->Layout(500);
+    EXPECT_DOUBLE_EQ(p1->GetMaxIntrinsicWidth(), p2->GetMaxIntrinsicWidth());
+    EXPECT_DOUBLE_EQ(p1->GetHeight(), p2->GetHeight());
+  }
 }
 
 }  // namespace testing
