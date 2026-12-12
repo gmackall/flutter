@@ -235,7 +235,6 @@ public class FlutterLoader {
   }
 
   private InitResult runPreloadTask(@NonNull Context appContext, long preloadStartMillis) {
-    final int prevPreloadPriority = Process.getThreadPriority(Process.myTid());
     try (TraceSection e = TraceSection.scoped("FlutterLoader preloadAsync")) {
                 // Load libflutter.so FIRST on a high-priority thread so its INIT_ARRAY
                 // constructors finish before ActivityThread.activityStart() calls dlopen(),
@@ -392,7 +391,7 @@ public class FlutterLoader {
                     softwareRendering);
     } finally {
       try {
-        Process.setThreadPriority(prevPreloadPriority);
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT);
       } catch (Throwable ignored) {
       }
     }
@@ -1149,9 +1148,6 @@ public class FlutterLoader {
                   Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
                 } catch (Throwable ignored) {
                 }
-                if (!hasMoreThanTwoFastCores()) {
-                  return;
-                }
                 long usage =
                     HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
                         | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
@@ -1175,64 +1171,6 @@ public class FlutterLoader {
                 }
               }
             });
-  }
-
-  private static boolean hasMoreThanTwoFastCores() {
-    final int cpuCount = Runtime.getRuntime().availableProcessors();
-    if (cpuCount <= 2) {
-      return false;
-    }
-    long minFreq = Long.MAX_VALUE;
-    long maxFreq = Long.MIN_VALUE;
-    final long[] freqs = new long[cpuCount];
-    int readable = 0;
-    final byte[] buf = new byte[32];
-    for (int i = 0; i < cpuCount; i++) {
-      long freq = -1;
-      try (FileInputStream fis =
-          new FileInputStream(
-              "/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq")) {
-        final int n = fis.read(buf);
-        long val = 0;
-        boolean sawDigit = false;
-        for (int j = 0; j < n; j++) {
-          final byte b = buf[j];
-          if (b >= '0' && b <= '9') {
-            val = val * 10 + (b - '0');
-            sawDigit = true;
-          } else if (sawDigit) {
-            break;
-          }
-        }
-        if (sawDigit && val > 0) {
-          freq = val;
-        }
-      } catch (IOException ignored) {
-      }
-      freqs[i] = freq;
-      if (freq > 0) {
-        readable++;
-        if (freq < minFreq) {
-          minFreq = freq;
-        }
-        if (freq > maxFreq) {
-          maxFreq = freq;
-        }
-      }
-    }
-    if (readable <= 2) {
-      return false;
-    }
-    if (maxFreq == minFreq) {
-      return true;
-    }
-    int fastCount = 0;
-    for (int i = 0; i < cpuCount; i++) {
-      if (freqs[i] > minFreq) {
-        fastCount++;
-      }
-    }
-    return fastCount > 2;
   }
 
   /**
