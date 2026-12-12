@@ -192,6 +192,15 @@ public class DartExecutor implements BinaryMessenger {
   }
 
   /**
+   * Enables or disables pre-first-frame startup prioritization on platform-thread channel
+   * dispatches and installs an optional coalesced callback invoked after each platform-channel
+   * reply is submitted so async {@code main()} continuations drain ahead of the first VSync.
+   */
+  public void setPreFirstFrameStartupOptimization(@Nullable Runnable replyFlushCallback) {
+    dartMessenger.setPreFirstFrameStartupOptimization(replyFlushCallback);
+  }
+
+  /**
    * Returns a {@link BinaryMessenger} that can be used to send messages to, and receive messages
    * from, Dart code that this {@code DartExecutor} is executing.
    */

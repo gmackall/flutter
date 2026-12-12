@@ -21,6 +21,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Message conduit for 2-way communication between Android and Dart.
@@ -55,7 +56,12 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
   @NonNull private final Map<Integer, BinaryMessenger.BinaryReply> pendingReplies = new HashMap<>();
   private int nextReplyId = 1;
 
-  @NonNull private final DartMessengerTaskQueue platformTaskQueue = new PlatformTaskQueue();
+  private static final int MAX_PRE_FIRST_FRAME_FLUSHES = 16;
+
+  @NonNull private final PlatformTaskQueue platformTaskQueue = new PlatformTaskQueue();
+  @Nullable private volatile Runnable preFirstFrameReplyFlushCallback;
+  @NonNull private final AtomicBoolean preFirstFrameFlushScheduled = new AtomicBoolean(false);
+  @NonNull private final AtomicInteger preFirstFrameFlushCount = new AtomicInteger(0);
 
   @NonNull
   private WeakHashMap<TaskQueue, DartMessengerTaskQueue> createdTaskQueues =
@@ -277,22 +283,55 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
     }
   }
 
+  void setPreFirstFrameStartupOptimization(@Nullable Runnable replyFlushCallback) {
+    final boolean enabled = replyFlushCallback != null;
+    platformTaskQueue.setPrioritizeForStartup(enabled);
+    preFirstFrameReplyFlushCallback = replyFlushCallback;
+    if (!enabled) {
+      preFirstFrameFlushScheduled.set(false);
+    }
+  }
+
+  private void maybeSchedulePreFirstFrameFlush() {
+    final Runnable callback = preFirstFrameReplyFlushCallback;
+    if (callback == null
+        || !platformTaskQueue.isPrioritizingForStartup()
+        || preFirstFrameFlushCount.get() >= MAX_PRE_FIRST_FRAME_FLUSHES) {
+      return;
+    }
+    if (!preFirstFrameFlushScheduled.compareAndSet(false, true)) {
+      return;
+    }
+    platformTaskQueue.dispatchAtStartupPriority(
+        () -> {
+          preFirstFrameFlushScheduled.set(false);
+          final Runnable currentCallback = preFirstFrameReplyFlushCallback;
+          if (currentCallback != null
+              && preFirstFrameFlushCount.incrementAndGet() <= MAX_PRE_FIRST_FRAME_FLUSHES) {
+            currentCallback.run();
+          }
+        });
+  }
+
   private void invokeHandler(
       @Nullable HandlerInfo handlerInfo, @Nullable ByteBuffer message, final int replyId) {
     // Called from any thread.
     if (handlerInfo != null) {
       try {
         Log.v(TAG, "Deferring to registered handler to process message.");
-        handlerInfo.handler.onMessage(message, new Reply(flutterJNI, replyId));
+        handlerInfo.handler.onMessage(
+            message, new Reply(flutterJNI, replyId, this::maybeSchedulePreFirstFrameFlush));
       } catch (Exception ex) {
         Log.e(TAG, "Uncaught exception in binary message listener", ex);
         flutterJNI.invokePlatformMessageEmptyResponseCallback(replyId);
+        maybeSchedulePreFirstFrameFlush();
       } catch (Error err) {
         handleError(err);
       }
     } else {
       Log.v(TAG, "No registered handler for message. Responding to Dart with empty reply message.");
       flutterJNI.invokePlatformMessageEmptyResponseCallback(replyId);
+      maybeSchedulePreFirstFrameFlush();
     }
   }
 
@@ -412,11 +451,20 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
   static class Reply implements BinaryMessenger.BinaryReply {
     @NonNull private final FlutterJNI flutterJNI;
     private final int replyId;
+    @Nullable private final Runnable onReplySubmitted;
     private final AtomicBoolean done = new AtomicBoolean(false);
 
     Reply(@NonNull FlutterJNI flutterJNI, int replyId) {
+      this(flutterJNI, replyId, null);
+    }
+
+    Reply(
+        @NonNull FlutterJNI flutterJNI,
+        int replyId,
+        @Nullable Runnable onReplySubmitted) {
       this.flutterJNI = flutterJNI;
       this.replyId = replyId;
+      this.onReplySubmitted = onReplySubmitted;
     }
 
     @Override
@@ -428,6 +476,9 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
         flutterJNI.invokePlatformMessageEmptyResponseCallback(replyId);
       } else {
         flutterJNI.invokePlatformMessageResponseCallback(replyId, reply, reply.position());
+      }
+      if (onReplySubmitted != null) {
+        onReplySubmitted.run();
       }
     }
   }

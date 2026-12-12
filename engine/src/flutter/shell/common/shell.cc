@@ -1617,7 +1617,23 @@ void Shell::OnPlatformViewFlushPrewarmFrameTasks(
 
   auto weak_self = weak_factory_.GetWeakPtr();
   if (flush_tasks) {
-    flush_tasks();
+    // Re-drain a bounded number of passes so immediately-due tasks posted while
+    // flushing (e.g. synchronous flutter/assets replies or warm-up frame timers
+    // whose target_time exceeds FlushTasks()' initial TimePoint::Now snapshot)
+    // execute within the same prewarm flush instead of waiting for ALooper's
+    // timer_fd behind Choreographer#doFrame.
+    constexpr int kMaxFlushPasses = 4;
+    for (int pass = 0; pass < kMaxFlushPasses; ++pass) {
+      flush_tasks();
+      if (!weak_self || !engine_ ||
+          !prewarmed_surface_->requested.load(std::memory_order_acquire) ||
+          prewarmed_surface_->committed_generation.load(
+              std::memory_order_acquire) == expected_metrics_gen ||
+          !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
+          Dart_CurrentIsolate() != nullptr) {
+        return;
+      }
+    }
   }
 
   if (!weak_self || !engine_ ||

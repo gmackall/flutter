@@ -100,6 +100,7 @@ import java.util.List;
   private boolean isFlutterEngineFromHost;
   private boolean isFlutterUiDisplayed;
   private boolean isFirstFrameRendered;
+  private boolean hasEnabledPreFirstFrameStartupOptimization;
   private boolean isAttached;
   private Integer previousVisibility;
   @Nullable private FlutterEngineGroup engineGroup;
@@ -120,6 +121,7 @@ import java.util.List;
           host.onFlutterUiDisplayed();
           isFlutterUiDisplayed = true;
           isFirstFrameRendered = true;
+          disablePreFirstFrameStartupOptimization();
           rememberViewportMetrics();
           final PlatformPlugin plugin = platformPlugin;
           if (plugin != null) {
@@ -156,6 +158,7 @@ import java.util.List;
    * io.flutter.embedding.engine.FlutterEngine} can be found in {@link #onDetach()}.
    */
   void release() {
+    disablePreFirstFrameStartupOptimization();
     this.host = null;
     this.flutterEngine = null;
     this.flutterView = null;
@@ -492,6 +495,7 @@ import java.util.List;
     flutterEngine
         .getRenderer()
         .prewarmSurface(predictedViewportMetrics.width, predictedViewportMetrics.height);
+    enablePreFirstFrameStartupOptimization();
   }
 
   private void rememberViewportMetrics() {
@@ -723,6 +727,41 @@ import java.util.List;
     }
   }
 
+  private void enablePreFirstFrameStartupOptimization() {
+    final FlutterEngine engine = flutterEngine;
+    if (isFirstFrameRendered
+        || hasEnabledPreFirstFrameStartupOptimization
+        || engine == null
+        || engine.getRenderer() == null
+        || engine.getDartExecutor() == null
+        || !engine.getRenderer().isPrewarmSurfaceRequested()) {
+      return;
+    }
+    hasEnabledPreFirstFrameStartupOptimization = true;
+    engine
+        .getDartExecutor()
+        .setPreFirstFrameStartupOptimization(
+            () -> {
+              if (flutterEngine == engine
+                  && !isFirstFrameRendered
+                  && engine.getRenderer() != null
+                  && engine.getRenderer().isPrewarmSurfaceRequested()) {
+                engine.getRenderer().flushPrewarmFrameTasks();
+              }
+            });
+  }
+
+  private void disablePreFirstFrameStartupOptimization() {
+    if (!hasEnabledPreFirstFrameStartupOptimization) {
+      return;
+    }
+    hasEnabledPreFirstFrameStartupOptimization = false;
+    final FlutterEngine engine = flutterEngine;
+    if (engine != null && engine.getDartExecutor() != null) {
+      engine.getDartExecutor().setPreFirstFrameStartupOptimization(null);
+    }
+  }
+
   private void schedulePrewarmFrameFlush() {
     final FlutterEngine engine = flutterEngine;
     if (engine == null
@@ -730,6 +769,7 @@ import java.util.List;
         || !engine.getRenderer().isPrewarmSurfaceRequested()) {
       return;
     }
+    enablePreFirstFrameStartupOptimization();
     // Post at the front of the main Looper queue so ActivityThread.handleResumeActivity()
     // finishes wm.addView(decor, l) (and schedules the first Choreographer VSync) without
     // delay, then our flush runs immediately upon return—strictly ahead of ViewRootImpl's
@@ -822,6 +862,7 @@ import java.util.List;
       flutterView.getViewTreeObserver().removeOnPreDrawListener(activePreDrawListener);
       activePreDrawListener = null;
     }
+    disablePreFirstFrameStartupOptimization();
 
     // flutterView can be null in instances where a delegate.onDestroyView is called without
     // onCreateView being called. See https://github.com/flutter/engine/pull/41082 for more detail.
@@ -894,6 +935,7 @@ import java.util.List;
     }
     Log.v(TAG, "onDetach()");
     ensureAlive();
+    disablePreFirstFrameStartupOptimization();
 
     // Give the host an opportunity to cleanup any references that were created in
     // configureFlutterEngine().

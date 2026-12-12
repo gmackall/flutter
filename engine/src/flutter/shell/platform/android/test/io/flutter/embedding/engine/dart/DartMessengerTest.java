@@ -5,6 +5,7 @@
 package io.flutter.embedding.engine.dart;
 
 import static junit.framework.TestCase.assertEquals;
+import static junit.framework.TestCase.assertFalse;
 import static junit.framework.TestCase.assertNotNull;
 import static junit.framework.TestCase.assertTrue;
 import static org.junit.Assert.assertArrayEquals;
@@ -23,7 +24,10 @@ import io.flutter.embedding.engine.dart.DartMessenger.DartMessengerTaskQueue;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.BinaryMessenger.BinaryMessageHandler;
 import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -32,6 +36,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import org.robolectric.shadows.ShadowSystemClock;
 
 @RunWith(AndroidJUnit4.class)
 public class DartMessengerTest {
@@ -343,5 +348,43 @@ public class DartMessengerTest {
     for (int i = 0; i < count - 1; ++i) {
       assertEquals((int) ints.get(i), ints.get(i + 1) - 1);
     }
+  }
+
+  @Test
+  public void startupPriorityExpiresAfterWallClockDeadline() {
+    final PlatformTaskQueue queue = new PlatformTaskQueue();
+    queue.setPrioritizeForStartup(true);
+    assertTrue(queue.isPrioritizingForStartup());
+
+    // Advance past the wall-clock startup cutoff so a headless engine or delayed F1
+    // cannot starve Choreographer#doFrame or input events indefinitely.
+    ShadowSystemClock.advanceBy(
+        Duration.ofMillis(PlatformTaskQueue.STARTUP_PRIORITY_MAX_DURATION_MS + 1));
+    assertFalse(queue.isPrioritizingForStartup());
+
+    final List<String> order = new ArrayList<>();
+    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> order.add("normal"));
+    queue.dispatch(() -> order.add("after_deadline"));
+    shadowMainLooper().idle();
+    assertEquals(List.of("normal", "after_deadline"), order);
+  }
+
+  @Test
+  public void startupPriorityExpiresAfterMaxDispatchBudget() {
+    final PlatformTaskQueue queue = new PlatformTaskQueue();
+    queue.setPrioritizeForStartup(true);
+    assertTrue(queue.isPrioritizingForStartup());
+
+    // Exhaust the pre-F1 dispatch budget (simulating a chatty EventChannel).
+    for (int i = 0; i < PlatformTaskQueue.MAX_STARTUP_PRIORITIZED_DISPATCHES; ++i) {
+      queue.dispatch(() -> {});
+    }
+    assertFalse(queue.isPrioritizingForStartup());
+
+    final List<String> order = new ArrayList<>();
+    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> order.add("normal"));
+    queue.dispatch(() -> order.add("after_budget"));
+    shadowMainLooper().idle();
+    assertEquals(List.of("normal", "after_budget"), order);
   }
 }
