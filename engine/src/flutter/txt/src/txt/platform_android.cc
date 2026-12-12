@@ -35,6 +35,7 @@
 #include "third_party/skia/src/core/SkTHash.h"
 #include "third_party/skia/src/ports/SkFontMgr_android_parser.h"
 #include "third_party/skia/src/ports/SkTypeface_proxy.h"
+#include "txt/android_fonts_xml_parser.h"
 #endif
 
 #if defined(SK_FONTMGR_FREETYPE_EMPTY_AVAILABLE)
@@ -493,8 +494,9 @@ struct LazyNameToFamily {
 };
 
 // A drop-in replacement for SkFontMgr_New_Android that parses Android's
-// fonts.xml once up front and defers per-family file opening and FreeType
-// header scanning until a family is actually queried.
+// fonts.xml once up front via a single-read streaming XML parser and defers
+// per-family file opening and FreeType header scanning until a family is
+// actually queried.
 class LazySkFontMgrAndroid : public SkFontMgr {
  public:
   explicit LazySkFontMgrAndroid(std::unique_ptr<SkFontScanner> scanner)
@@ -502,7 +504,12 @@ class LazySkFontMgrAndroid : public SkFontMgr {
         lazy_streams_(std::make_shared<ThreadSafeLazyStreamCache>()) {
     TRACE_EVENT0("flutter", "LazySkFontMgrAndroid::Create");
     std::vector<std::unique_ptr<FontFamily>> families;
-    SkFontMgr_Android_Parser::GetSystemFontFamilies(families);
+    {
+      TRACE_EVENT0("flutter", "ParseAndroidSystemFontsXml");
+      if (!LoadAndroidSystemFontFamiliesFast(families)) {
+        SkFontMgr_Android_Parser::GetSystemFontFamilies(families);
+      }
+    }
     BuildNameToFamilyMap(families);
     FindDefaultStyleSet();
   }
@@ -857,12 +864,13 @@ class LazySkFontMgrAndroid : public SkFontMgr {
       }
     }
 
-    // Copy names before moving family ownership into LazyFontStyleSetAndroid.
-    TArray<SkString, true> names = family->fNames;
+    // Read names directly from the moved-in pending_family_ (not initialized
+    // until first query) to avoid copying the TArray<SkString>.
+    const FontFamily* raw_family = family.get();
     sk_sp<LazyFontStyleSetAndroid> new_set =
         sk_make_sp<LazyFontStyleSetAndroid>(std::move(family), scanner_,
                                             lazy_streams_);
-    for (const SkString& name : names) {
+    for (const SkString& name : raw_family->fNames) {
       name_to_family->emplace_back(LazyNameToFamily{name, new_set.get()});
     }
     style_sets_.emplace_back(std::move(new_set));
@@ -870,6 +878,10 @@ class LazySkFontMgrAndroid : public SkFontMgr {
 
   void BuildNameToFamilyMap(
       std::vector<std::unique_ptr<FontFamily>>& families) {
+    const int family_count = static_cast<int>(families.size());
+    style_sets_.reserve(family_count + 64);
+    name_to_family_map_.reserve(128);
+    fallback_name_to_family_map_.reserve(family_count + 64);
     int family_index = 0;
     for (std::unique_ptr<FontFamily>& family : families) {
       if (!family) {
