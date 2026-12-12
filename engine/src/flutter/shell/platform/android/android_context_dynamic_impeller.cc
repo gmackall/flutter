@@ -761,13 +761,33 @@ void AndroidContextDynamicImpeller::SetupImpellerContext() {
   {
     PrewarmState& state = GetPrewarmState();
     bool should_wait = false;
+    std::shared_ptr<AndroidContextVKImpeller> discard_vk;
+    std::shared_ptr<AndroidContextGLImpeller> discard_gl;
+    std::unique_ptr<impeller::egl::Display> discard_egl;
+    std::shared_ptr<SwappableBasicTaskRunner> discard_runner;
     {
       std::scoped_lock lock(state.mutex);
       if (state.started && !state.consumed_or_discarded &&
           ContextSettingsEqual(state.settings, settings_)) {
         should_wait = true;
+      } else if (!state.consumed_or_discarded) {
+        // Claim the one-shot slot even when SetupImpellerContext() arrives
+        // before PrewarmImpellerContext() starts (or with mismatched settings),
+        // preventing a late ghost duplicate GPU context from racing 1.raster.
+        state.consumed_or_discarded = true;
+        discard_vk = std::move(state.vk_context);
+        discard_gl = std::move(state.gl_context);
+        discard_egl = std::move(state.egl_display);
+        discard_runner = std::move(state.swappable_io_runner);
+        state.done_with_slot.Signal();
       }
     }
+    if (discard_runner) {
+      discard_runner->Cancel();
+    }
+    discard_vk.reset();
+    discard_gl.reset();
+    discard_egl.reset();
     if (should_wait) {
       TRACE_EVENT0("flutter", "WaitForPrewarmedImpellerContext");
       state.ready.Wait();

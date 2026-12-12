@@ -111,8 +111,13 @@ PrewarmedRootIsolate TakePrewarmedRootIsolate(const uint8_t* data_mapping,
                                               const uint8_t* instr_mapping,
                                               const Dart_IsolateFlags* flags) {
   PrewarmState& state = GetPrewarmState();
-  const int fast = state.fast_status.load(std::memory_order_acquire);
-  if (fast == 0 || fast == 3) {
+  int fast = state.fast_status.load(std::memory_order_acquire);
+  if (fast == 0 && state.fast_status.compare_exchange_strong(
+                       fast, 3, std::memory_order_acq_rel,
+                       std::memory_order_acquire)) {
+    return {};
+  }
+  if (fast == 3) {
     return {};
   }
   std::unique_lock<std::mutex> lock(state.mutex);

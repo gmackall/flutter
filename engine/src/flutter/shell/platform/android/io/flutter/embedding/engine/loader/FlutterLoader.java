@@ -1145,7 +1145,7 @@ public class FlutterLoader {
               try (TraceSection e =
                   TraceSection.scoped("FlutterLoader#prewarmHardwareBufferAllocator")) {
                 try {
-                  Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT);
                 } catch (Throwable ignored) {
                 }
                 long usage =
