@@ -412,6 +412,10 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     // an existing shell.
     if (!flutterJNI.isAttached()) {
       attachToJni();
+      if (!flutterLoader.getSofwareRenderingEnabledViaManifest()
+          && !hasSoftwareOrSkiaArg(dartVmArgs)) {
+        FlutterLoader.prewarmHardwareBufferAllocator();
+      }
     }
 
     this.renderer = new FlutterRenderer(flutterJNI);
@@ -437,6 +441,18 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
 
     ProcessTextPlugin processTextPlugin = new ProcessTextPlugin(this.getProcessTextChannel());
     this.pluginRegistry.add(processTextPlugin);
+  }
+
+  private static boolean hasSoftwareOrSkiaArg(@Nullable String[] dartVmArgs) {
+    if (dartVmArgs == null) {
+      return false;
+    }
+    for (String arg : dartVmArgs) {
+      if ("--enable-software-rendering".equals(arg) || "--enable-impeller=false".equals(arg)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private void attachToJni() {

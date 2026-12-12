@@ -4,11 +4,14 @@
 
 package io.flutter.embedding.engine.loader;
 
+import static io.flutter.Build.API_LEVELS;
+
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
+import android.hardware.HardwareBuffer;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -140,6 +143,7 @@ public class FlutterLoader {
 
   @VisibleForTesting boolean initialized = false;
   private static final AtomicBoolean preDlopenPrefetchStarted = new AtomicBoolean(false);
+  private static final AtomicBoolean hardwareBufferPrewarmStarted = new AtomicBoolean(false);
   private static final long COLD_PAGE_CACHE_MIN_MAJOR_FAULTS = 4L;
   private static final int PRE_DLOPEN_PREFETCH_MAX_BYTES = 4 * 1024 * 1024;
   private static final int PRE_DLOPEN_PREFETCH_CHUNK_BYTES = 256 * 1024;
@@ -1053,6 +1057,116 @@ public class FlutterLoader {
     } catch (IOException ignored) {
     }
     return false;
+  }
+
+  /**
+   * Best-effort background 1x1 {@link HardwareBuffer} allocation to trigger lazy gralloc/mapper HAL
+   * initialization (e.g., {@code dlopen(mapper.pixel.so)}) off the raster thread ahead of the first
+   * swapchain allocation. Skips API &lt; 28, software rendering, overridden test injectors, and
+   * heterogeneous SoCs with &lt;= 2 non-efficiency cores (where 2 big cores are easily contended and
+   * RenderThread already initializes the mapper). Call only after {@code libflutter.so} is loaded.
+   */
+  public static void prewarmHardwareBufferAllocator() {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_28
+        || FlutterInjector.isInstanceOverridden()
+        || !hardwareBufferPrewarmStarted.compareAndSet(false, true)) {
+      return;
+    }
+    FlutterInjector.instance()
+        .executorService()
+        .execute(
+            () -> {
+              final int prevPriority = Process.getThreadPriority(Process.myTid());
+              try (TraceSection e =
+                  TraceSection.scoped("FlutterLoader#prewarmHardwareBufferAllocator")) {
+                try {
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {
+                }
+                if (!hasMoreThanTwoFastCores()) {
+                  return;
+                }
+                long usage =
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                        | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+                        | HardwareBuffer.USAGE_COMPOSER_OVERLAY;
+                if (Build.VERSION.SDK_INT >= API_LEVELS.API_29
+                    && !HardwareBuffer.isSupported(1, 1, HardwareBuffer.RGBA_8888, 1, usage)) {
+                  usage =
+                      HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                          | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT;
+                }
+                try (HardwareBuffer buffer =
+                    HardwareBuffer.create(1, 1, HardwareBuffer.RGBA_8888, 1, usage)) {
+                  // Closed immediately; only process-wide allocator/mapper initialization persists.
+                }
+              } catch (Throwable ignored) {
+                // Best-effort startup optimization; fallback is lazy init on first allocation.
+              } finally {
+                try {
+                  Process.setThreadPriority(prevPriority);
+                } catch (Throwable ignored) {
+                }
+              }
+            });
+  }
+
+  private static boolean hasMoreThanTwoFastCores() {
+    final int cpuCount = Runtime.getRuntime().availableProcessors();
+    if (cpuCount <= 2) {
+      return false;
+    }
+    long minFreq = Long.MAX_VALUE;
+    long maxFreq = Long.MIN_VALUE;
+    final long[] freqs = new long[cpuCount];
+    int readable = 0;
+    final byte[] buf = new byte[32];
+    for (int i = 0; i < cpuCount; i++) {
+      long freq = -1;
+      try (FileInputStream fis =
+          new FileInputStream(
+              "/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq")) {
+        final int n = fis.read(buf);
+        long val = 0;
+        boolean sawDigit = false;
+        for (int j = 0; j < n; j++) {
+          final byte b = buf[j];
+          if (b >= '0' && b <= '9') {
+            val = val * 10 + (b - '0');
+            sawDigit = true;
+          } else if (sawDigit) {
+            break;
+          }
+        }
+        if (sawDigit && val > 0) {
+          freq = val;
+        }
+      } catch (IOException ignored) {
+      }
+      freqs[i] = freq;
+      if (freq > 0) {
+        readable++;
+        if (freq < minFreq) {
+          minFreq = freq;
+        }
+        if (freq > maxFreq) {
+          maxFreq = freq;
+        }
+      }
+    }
+    if (readable <= 2) {
+      return false;
+    }
+    if (maxFreq == minFreq) {
+      return true;
+    }
+    int fastCount = 0;
+    for (int i = 0; i < cpuCount; i++) {
+      if (freqs[i] > minFreq) {
+        fastCount++;
+      }
+    }
+    return fastCount > 2;
   }
 
   public static class Settings {
