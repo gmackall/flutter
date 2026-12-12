@@ -49,7 +49,7 @@ bool SetUpCPUTracker() {
 
 std::optional<size_t> AndroidEfficiencyCoreCount() {
   if (!SetUpCPUTracker()) {
-    return true;
+    return std::nullopt;
   }
   auto result = gCPUTracker->GetIndices(CpuAffinity::kEfficiency).size();
   FML_DCHECK(result > 0);
