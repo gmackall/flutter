@@ -27,6 +27,11 @@ class LazyGlyphAtlas {
 
   void ResetTextFrames();
 
+  /// Pre-allocates the initial 4096x1024 alpha glyph atlas texture off the
+  /// first-frame critical path. Safe to call on the raster thread during
+  /// prewarm; adopted directly by the first CreateGlyphAtlas() call.
+  void PreallocateInitialAlphaAtlas(Context& context);
+
   const std::shared_ptr<GlyphAtlas>& CreateOrGetGlyphAtlas(
       Context& context,
       HostBuffer& host_buffer,

@@ -51,6 +51,10 @@ void AndroidSurfaceVKImpeller::PrewarmImpellerSurface() {
   if (aiks_context && aiks_context->IsValid()) {
     aiks_context_ = std::move(aiks_context);
     aiks_color_format_ = color_format;
+    if (const auto& lazy_glyph_atlas =
+            aiks_context_->GetContentContext().GetLazyGlyphAtlas()) {
+      lazy_glyph_atlas->PreallocateInitialAlphaAtlas(*surface_context_vk_);
+    }
   }
 }
 

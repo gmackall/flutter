@@ -46,6 +46,25 @@ void GlyphAtlasContext::UpdateRectPacker(
   rect_packer_ = std::move(rect_packer);
 }
 
+void GlyphAtlasContext::SetPreallocatedTexture(
+    std::shared_ptr<Texture> texture) {
+  preallocated_texture_ = std::move(texture);
+}
+
+std::shared_ptr<Texture> GlyphAtlasContext::TakePreallocatedTexture(
+    ISize size,
+    PixelFormat format) {
+  std::shared_ptr<Texture> texture = std::move(preallocated_texture_);
+  if (!texture) {
+    return nullptr;
+  }
+  const TextureDescriptor& desc = texture->GetTextureDescriptor();
+  if (desc.size == size && desc.format == format) {
+    return texture;
+  }
+  return nullptr;
+}
+
 GlyphAtlas::GlyphAtlas(Type type, size_t initial_generation)
     : type_(type), generation_(initial_generation) {}
 
