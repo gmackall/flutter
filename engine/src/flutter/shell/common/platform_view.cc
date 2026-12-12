@@ -96,6 +96,10 @@ void PlatformView::ScheduleFrame() {
   delegate_.OnPlatformViewScheduleFrame();
 }
 
+bool PlatformView::EnsureFrameSubmitted() {
+  return delegate_.OnPlatformViewEnsureFrameSubmitted();
+}
+
 void PlatformView::AddView(int64_t view_id,
                            const ViewportMetrics& viewport_metrics,
                            AddViewCallback callback) {

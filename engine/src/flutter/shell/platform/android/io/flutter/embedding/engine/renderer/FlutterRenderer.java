@@ -150,6 +150,21 @@ public class FlutterRenderer implements TextureRegistry {
   }
 
   /**
+   * Returns true if a Flutter frame is on its way to the surface this {@code FlutterRenderer}
+   * renders to: the frame has been built and handed to the raster thread, which presents it
+   * without further work on the main thread.
+   *
+   * <p>If no frame has been built since the surface was connected, but one is scheduled, this
+   * builds it before returning instead of leaving it to the next vsync. The first frame for a
+   * surface has nothing on screen to stay in step with, so the vsync would only delay it.
+   *
+   * <p>{@link #isDisplayingFlutterUi()} becomes true once that frame has been presented.
+   */
+  public boolean ensureFrameSubmitted() {
+    return surface != null && flutterJNI.ensureFrameSubmitted();
+  }
+
+  /**
    * Adds a listener that is invoked whenever this {@code FlutterRenderer} starts and stops painting
    * pixels to an Android {@code View} hierarchy.
    */

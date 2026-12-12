@@ -5,7 +5,10 @@
 package io.flutter.embedding.android;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
 import android.graphics.Region;
 import android.util.AttributeSet;
 import android.view.SurfaceHolder;
@@ -38,6 +41,14 @@ public class FlutterSurfaceView extends SurfaceView implements RenderSurface {
   private final boolean renderTransparently;
   private boolean isSurfaceAvailableForRendering = false;
   private boolean isPaused = false;
+  // Whether a Flutter frame has been submitted for rasterization since the surface was created.
+  private boolean isFirstFrameSubmitted = false;
+  // Whether this view sits above its window, in which case there is no hole to punch for it.
+  private boolean isZOrderedOnTop = false;
+  // Whether the drawing pass that last recorded this view punched the hole for the surface itself.
+  private boolean isHolePunchedEarly = false;
+  // Whether calls to invalidate() are dropped. See finishRedraw().
+  private boolean isInvalidateSuppressed = false;
   @Nullable private FlutterRenderer flutterRenderer;
 
   private boolean isContentSizingEnabled = false;
@@ -57,6 +68,7 @@ public class FlutterSurfaceView extends SurfaceView implements RenderSurface {
         public void surfaceCreated(@NonNull SurfaceHolder holder) {
           Log.v(TAG, "SurfaceHolder.Callback.startRenderingToSurface()");
           isSurfaceAvailableForRendering = true;
+          isFirstFrameSubmitted = false;
 
           if (shouldNotify()) {
             connectSurfaceToRenderer();
@@ -76,6 +88,7 @@ public class FlutterSurfaceView extends SurfaceView implements RenderSurface {
         public void surfaceDestroyed(@NonNull SurfaceHolder holder) {
           Log.v(TAG, "SurfaceHolder.Callback.stopRenderingToSurface()");
           isSurfaceAvailableForRendering = false;
+          isFirstFrameSubmitted = false;
 
           if (shouldNotify()) {
             disconnectSurfaceFromRenderer();
@@ -166,6 +179,92 @@ public class FlutterSurfaceView extends SurfaceView implements RenderSurface {
   /* package */ boolean isSurfaceAvailableForRendering() {
     return isSurfaceAvailableForRendering;
   }
+
+  /**
+   * Returns true if Flutter's first frame for the current surface is on its way to the screen and
+   * the Android framework waits for it before presenting the window.
+   *
+   * <p>If Flutter has a frame scheduled but not built yet, this builds it first, instead of leaving
+   * it to the next vsync.
+   *
+   * <p>When this returns true, the Android view hierarchy can draw at the same time as Flutter
+   * renders that frame: the window is not shown until both are done. This view then punches the
+   * hole for the surface into the window in that drawing pass. See {@link #dispatchDraw(Canvas)}.
+   */
+  /* package */ boolean ensureFirstFrameInFlight() {
+    if (flutterRenderer == null
+        || !isSurfaceAvailableForRendering
+        || !surfaceHolderCallbackCompat.isRedrawPending()) {
+      return false;
+    }
+    if (!isFirstFrameSubmitted) {
+      isFirstFrameSubmitted = flutterRenderer.ensureFrameSubmitted();
+    }
+    return isFirstFrameSubmitted;
+  }
+
+  @Override
+  public void setZOrderOnTop(boolean onTop) {
+    super.setZOrderOnTop(onTop);
+    isZOrderedOnTop = onTop;
+  }
+
+  /**
+   * Punches the hole for the surface into the window while Flutter's first frame is in flight.
+   *
+   * <p>A surface that sits behind its window is only visible through a hole in the window. {@link
+   * SurfaceView} starts to punch that hole once the surface has been redrawn, so that the window
+   * never reveals a surface without content. The window is therefore drawn a second time right
+   * after the first frame: the first pass paints over the surface, the second one uncovers it.
+   *
+   * <p>When {@link #ensureFirstFrameInFlight()} holds, the content is certain to be there by the
+   * time the window is presented, because the Android framework holds the window back until this
+   * view reports the redraw as finished. Punching the hole in the very first drawing pass makes
+   * that pass final: the window is presented once, with Flutter's frame visible in it.
+   */
+  @Override
+  protected void dispatchDraw(@NonNull Canvas canvas) {
+    isHolePunchedEarly =
+        isFirstFrameSubmitted
+            && surfaceHolderCallbackCompat.isRedrawPending()
+            && !isZOrderedOnTop
+            && getAlpha() == 1.0f;
+    if (isHolePunchedEarly) {
+      canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+    }
+    super.dispatchDraw(canvas);
+  }
+
+  /**
+   * Runs {@code finishDrawing}, the callback that tells the Android framework that the surface has
+   * been redrawn.
+   *
+   * <p>{@link SurfaceView} invalidates itself from that callback, so that the next drawing pass
+   * punches the hole for the surface into the window. If this view already punched the hole itself,
+   * that pass would redraw the whole window, and have it allocate another buffer, to change
+   * nothing. The invalidation is dropped in that case.
+   */
+  /* package */ void finishRedraw(@NonNull Runnable finishDrawing) {
+    isInvalidateSuppressed = isHolePunchedEarly;
+    try {
+      finishDrawing.run();
+    } finally {
+      isInvalidateSuppressed = false;
+    }
+  }
+
+  @Override
+  public void invalidate() {
+    if (isInvalidateSuppressed) {
+      return;
+    }
+    super.invalidate();
+  }
+
+  @VisibleForTesting
+  /* package */ boolean isInvalidateSuppressed() {
+    return isInvalidateSuppressed;
+  }
   /**
    * Invoked by the owner of this {@code FlutterSurfaceView} when it wants to begin rendering a
    * Flutter UI to this {@code FlutterSurfaceView}.
@@ -216,6 +315,7 @@ public class FlutterSurfaceView extends SurfaceView implements RenderSurface {
 
       surfaceHolderCallbackCompat.onDetachFromRenderer();
       flutterRenderer = null;
+      isFirstFrameSubmitted = false;
 
     } else {
       Log.w(TAG, "detachFromRenderer() invoked when no FlutterRenderer was attached.");

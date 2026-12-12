@@ -16,6 +16,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNotNull;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -23,6 +24,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Activity;
 import android.content.ComponentName;
@@ -31,7 +33,9 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.view.SurfaceHolder;
 import android.view.View;
+import android.view.ViewTreeObserver.OnPreDrawListener;
 import android.window.BackEvent;
 import androidx.annotation.NonNull;
 import androidx.lifecycle.Lifecycle;
@@ -1497,6 +1501,67 @@ public class FlutterActivityAndFragmentDelegateTest {
     delegate.onCreateView(null, null, null, 0, shouldDelayFirstAndroidViewDraw);
 
     assertNotNull(delegate.activePreDrawListener);
+  }
+
+  @Test
+  public void itDelaysFirstDrawUntilFlutterUiIsDisplayed() {
+    // ---- Test setup ----
+    FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
+    delegate.onAttach(ctx);
+    delegate.onCreateView(null, null, null, 0, true);
+    OnPreDrawListener preDrawListener = delegate.activePreDrawListener;
+
+    // --- Execute the behavior under test ---
+    // Flutter has neither displayed nor submitted a frame: the Android draw is cancelled.
+    assertFalse(preDrawListener.onPreDraw());
+    assertNotNull(delegate.activePreDrawListener);
+
+    ArgumentCaptor<FlutterUiDisplayListener> listenerCaptor =
+        ArgumentCaptor.forClass(FlutterUiDisplayListener.class);
+    verify(mockFlutterEngine.getRenderer(), atLeastOnce())
+        .addIsDisplayingFlutterUiListener(listenerCaptor.capture());
+    for (FlutterUiDisplayListener listener : listenerCaptor.getAllValues()) {
+      listener.onFlutterUiDisplayed();
+    }
+
+    assertTrue(preDrawListener.onPreDraw());
+    assertNull(delegate.activePreDrawListener);
+  }
+
+  @Test
+  public void itStopsDelayingFirstDrawOnceFirstFrameIsInFlight() {
+    // ---- Test setup ----
+    FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
+    delegate.onAttach(ctx);
+    delegate.onCreateView(null, null, null, 0, true);
+    OnPreDrawListener preDrawListener = delegate.activePreDrawListener;
+    FlutterRenderer renderer = mockFlutterEngine.getRenderer();
+    FlutterSurfaceView surfaceView = (FlutterSurfaceView) delegate.flutterView.renderSurface;
+    SurfaceHolder holder = surfaceView.getHolder();
+    Runnable finishDrawing = mock(Runnable.class);
+
+    // --- Execute the behavior under test ---
+    // There is no surface yet.
+    when(renderer.ensureFrameSubmitted()).thenReturn(true);
+    assertFalse(preDrawListener.onPreDraw());
+
+    // The surface exists and the framework waits for it to be redrawn, but the engine has no
+    // frame to submit yet.
+    when(renderer.ensureFrameSubmitted()).thenReturn(false);
+    for (SurfaceHolder.Callback callback :
+        shadowOf(surfaceView).getFakeSurfaceHolder().getCallbacks()) {
+      callback.surfaceCreated(holder);
+      ((SurfaceHolder.Callback2) callback).surfaceRedrawNeededAsync(holder, finishDrawing);
+    }
+    assertFalse(preDrawListener.onPreDraw());
+    assertNotNull(delegate.activePreDrawListener);
+
+    // The frame is on its way to the screen. Android can draw while it is rasterized. The
+    // framework still waits for `finishDrawing` before it presents the window.
+    when(renderer.ensureFrameSubmitted()).thenReturn(true);
+    assertTrue(preDrawListener.onPreDraw());
+    assertNull(delegate.activePreDrawListener);
+    verify(finishDrawing, never()).run();
   }
 
   @Test
