@@ -14,6 +14,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1300,27 +1301,46 @@ CollectAndPrepareNewGlyphs(
         cpu_set_t prev_affinity;
         CPU_ZERO(&prev_affinity);
         bool have_prev_affinity = false;
+        bool changed_affinity = false;
         std::optional<fml::ScopedCleanupClosure> restore_sched;
         if (use_worker_ft) {
           errno = 0;
           prev_prio = ::getpriority(PRIO_PROCESS, 0);
           have_prev_prio = (errno == 0);
-          have_prev_affinity =
-              (::sched_getaffinity(0, sizeof(prev_affinity), &prev_affinity) ==
-               0);
-          fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
-          if (::setpriority(PRIO_PROCESS, 0, -5) != 0) {
-            ::setpriority(PRIO_PROCESS, 0, -2);
+          // Avoid pinning 3-4 parallel glyph workers onto just 2 cores on 2+N
+          // topologies (e.g. Moto G85 2+6, Galaxy S25 2+6), where R3-6 Perfetto
+          // showed ~10.2 ms runnable starvation while 6 cores sat idle. On
+          // topologies with >2 non-efficiency cores, steer off LITTLE cores.
+          static const bool kPinWorkersOffEfficiency = []() {
+            const auto eff_count = fml::EfficiencyCoreCount();
+            const auto total_cpus = std::thread::hardware_concurrency();
+            return !eff_count.has_value() || total_cpus <= eff_count.value() ||
+                   (total_cpus - eff_count.value()) > 2u;
+          }();
+          if (kPinWorkersOffEfficiency) {
+            have_prev_affinity = (::sched_getaffinity(0, sizeof(prev_affinity),
+                                                      &prev_affinity) == 0);
+            fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+            changed_affinity = true;
           }
-          restore_sched.emplace(
-              [prev_prio, have_prev_prio, prev_affinity, have_prev_affinity]() {
-                if (have_prev_affinity) {
-                  ::sched_setaffinity(0, sizeof(prev_affinity), &prev_affinity);
-                } else {
-                  fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
-                }
-                ::setpriority(PRIO_PROCESS, 0, have_prev_prio ? prev_prio : 0);
-              });
+          if (!have_prev_prio || prev_prio > -5) {
+            if (::setpriority(PRIO_PROCESS, 0, -5) != 0) {
+              ::setpriority(PRIO_PROCESS, 0, -2);
+            }
+          }
+          restore_sched.emplace([prev_prio, have_prev_prio, prev_affinity,
+                                 have_prev_affinity, changed_affinity]() {
+            if (changed_affinity) {
+              if (have_prev_affinity) {
+                ::sched_setaffinity(0, sizeof(prev_affinity), &prev_affinity);
+              } else {
+                fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
+              }
+            }
+            if (have_prev_prio) {
+              ::setpriority(PRIO_PROCESS, 0, prev_prio);
+            }
+          });
         }
 #endif
 #if defined(FML_OS_ANDROID) || defined(FML_OS_LINUX)
