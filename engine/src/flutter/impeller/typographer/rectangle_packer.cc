@@ -65,25 +65,49 @@ bool SkylineRectanglePacker::AddRect(int p_width, int p_height, IPoint16* loc) {
     return false;
   }
 
-  // find position for new rectangle
+  // Find position for new rectangle (minimizing y first, then skyline segment
+  // width). Exploits strictly-increasing x_ and monotonic y >= seg.y_ to prune
+  // dominated candidates early while preserving bit-exact placement.
+  const int max_x = width() - p_width;
+  const int max_y = height() - p_height;
   int bestWidth = width() + 1;
   int bestX = 0;
   int bestY = height() + 1;
   int bestIndex = -1;
-  for (auto i = 0u; i < skyline_.size(); ++i) {
-    const auto& seg = skyline_[i];
-    if (seg.y_ > bestY || (seg.y_ == bestY && seg.width_ >= bestWidth)) {
+  const SkylineSegment* segs = skyline_.data();
+  const size_t seg_count = skyline_.size();
+  for (size_t i = 0; i < seg_count; ++i) {
+    const int seg_x = segs[i].x_;
+    if (seg_x > max_x) {
+      break;
+    }
+    const int seg_y = segs[i].y_;
+    const int seg_w = segs[i].width_;
+    if (seg_y > max_y || seg_y > bestY ||
+        (seg_y == bestY && seg_w >= bestWidth)) {
       continue;
     }
-    int y;
-    if (RectangleFits(i, p_width, p_height, &y)) {
-      // minimize y position first, then width of skyline
-      if (y < bestY || (y == bestY && seg.width_ < bestWidth)) {
-        bestIndex = i;
-        bestWidth = seg.width_;
-        bestX = seg.x_;
-        bestY = y;
+    int y = seg_y;
+    int width_left = p_width - seg_w;
+    size_t j = i + 1;
+    bool fits = true;
+    while (width_left > 0) {
+      FML_CHECK(j < seg_count);
+      if (segs[j].y_ > y) {
+        y = segs[j].y_;
+        if (y > max_y || y > bestY || (y == bestY && seg_w >= bestWidth)) {
+          fits = false;
+          break;
+        }
       }
+      width_left -= segs[j].width_;
+      ++j;
+    }
+    if (fits) {
+      bestIndex = static_cast<int>(i);
+      bestWidth = seg_w;
+      bestX = seg_x;
+      bestY = y;
     }
   }
 
@@ -133,52 +157,85 @@ void SkylineRectanglePacker::AddSkylineLevel(size_t skyline_index,
                                              int y,
                                              int p_width,
                                              int p_height) {
-  SkylineSegment newSegment{};
-  newSegment.x_ = x;
-  newSegment.y_ = y + p_height;
-  newSegment.width_ = p_width;
-  skyline_.insert(skyline_.begin() + skyline_index, newSegment);
+  const int new_y = y + p_height;
+  const int right = x + p_width;
+  FML_DCHECK(right <= width());
+  FML_DCHECK(new_y <= height());
 
-  FML_DCHECK(newSegment.x_ + newSegment.width_ <= width());
-  FML_DCHECK(newSegment.y_ <= height());
-
-  // delete width of the new skyline segment from following ones
-  for (auto i = skyline_index + 1; i < skyline_.size(); ++i) {
-    // The new segment subsumes all or part of skyline_[i]
-    FML_DCHECK(skyline_[i - 1].x_ <= skyline_[i].x_);
-
-    if (skyline_[i].x_ < skyline_[i - 1].x_ + skyline_[i - 1].width_) {
-      int shrink = skyline_[i - 1].x_ + skyline_[i - 1].width_ - skyline_[i].x_;
-
-      skyline_[i].x_ += shrink;
-      skyline_[i].width_ -= shrink;
-
-      if (skyline_[i].width_ <= 0) {
-        // fully consumed
-        skyline_.erase(skyline_.begin() + i);
-        --i;
-      } else {
-        // only partially consumed
-        break;
-      }
-    } else {
-      break;
+  if (p_width == 0) {
+    skyline_.insert(skyline_.begin() + skyline_index,
+                    SkylineSegment{x, new_y, 0});
+    if (skyline_index + 1 < skyline_.size() &&
+        skyline_[skyline_index].y_ == skyline_[skyline_index + 1].y_) {
+      skyline_[skyline_index].width_ += skyline_[skyline_index + 1].width_;
+      skyline_.erase(skyline_.begin() + skyline_index + 1);
     }
+    if (skyline_index > 0 &&
+        skyline_[skyline_index - 1].y_ == skyline_[skyline_index].y_) {
+      skyline_[skyline_index - 1].width_ += skyline_[skyline_index].width_;
+      skyline_.erase(skyline_.begin() + skyline_index);
+    }
+    return;
   }
 
-  // merge adjacent skylines around skyline_index (only neighbors of the new
-  // segment can now share equal height).
-  size_t merge_idx = skyline_index > 0 ? skyline_index - 1 : 0;
-  size_t merge_end = std::min(skyline_index + 1, skyline_.size() - 1);
-  for (size_t i = merge_idx; i < merge_end && i + 1 < skyline_.size(); ++i) {
-    if (skyline_[i].y_ == skyline_[i + 1].y_) {
-      skyline_[i].width_ += skyline_[i + 1].width_;
-      skyline_.erase(skyline_.begin() + i + 1);
-      if (merge_end > 0) {
-        --merge_end;
+  // Find the range [skyline_index, end_idx) of segments completely subsumed by
+  // [x, right).
+  size_t end_idx = skyline_index;
+  while (end_idx < skyline_.size() && skyline_[end_idx].x_ < right &&
+         skyline_[end_idx].x_ + skyline_[end_idx].width_ <= right) {
+    ++end_idx;
+  }
+
+  if (end_idx == skyline_index) {
+    // New rectangle is strictly narrower than skyline_[skyline_index]: shrink
+    // the right remainder in place, and fast-path same-height extension of the
+    // left neighbor with zero vector shift.
+    skyline_[skyline_index].x_ = right;
+    skyline_[skyline_index].width_ -= p_width;
+    if (skyline_index > 0 && skyline_[skyline_index - 1].y_ == new_y) {
+      skyline_[skyline_index - 1].width_ += p_width;
+      if (skyline_[skyline_index - 1].y_ == skyline_[skyline_index].y_) {
+        skyline_[skyline_index - 1].width_ += skyline_[skyline_index].width_;
+        skyline_.erase(skyline_.begin() + skyline_index);
       }
-      --i;
+      return;
     }
+    skyline_.insert(skyline_.begin() + skyline_index,
+                    SkylineSegment{x, new_y, p_width});
+    if (skyline_index + 1 < skyline_.size() &&
+        skyline_[skyline_index].y_ == skyline_[skyline_index + 1].y_) {
+      skyline_[skyline_index].width_ += skyline_[skyline_index + 1].width_;
+      skyline_.erase(skyline_.begin() + skyline_index + 1);
+    }
+    return;
+  }
+
+  // Partially shrink the first segment after the subsumed range, if overlapped.
+  if (end_idx < skyline_.size() && skyline_[end_idx].x_ < right) {
+    const int shrink = right - skyline_[end_idx].x_;
+    skyline_[end_idx].x_ = right;
+    skyline_[end_idx].width_ -= shrink;
+  }
+
+  // Overwrite skyline_[skyline_index] in place and batch-erase any remaining
+  // subsumed segments in a single shift.
+  skyline_[skyline_index] = SkylineSegment{x, new_y, p_width};
+  if (end_idx > skyline_index + 1) {
+    skyline_.erase(skyline_.begin() + skyline_index + 1,
+                   skyline_.begin() + end_idx);
+  }
+
+  // Local 2-edge merge: only boundaries adjacent to skyline_index can now share
+  // an equal y_. Merge right first, then left.
+  if (skyline_index + 1 < skyline_.size() &&
+      skyline_[skyline_index].y_ == skyline_[skyline_index + 1].y_) {
+    skyline_[skyline_index].width_ += skyline_[skyline_index + 1].width_;
+    skyline_.erase(skyline_.begin() + skyline_index + 1);
+  }
+  if (skyline_index > 0 &&
+      skyline_[skyline_index - 1].y_ == skyline_[skyline_index].y_) {
+    skyline_[skyline_index - 1].width_ += skyline_[skyline_index].width_;
+    skyline_.erase(skyline_.begin() + skyline_index);
   }
 }
 

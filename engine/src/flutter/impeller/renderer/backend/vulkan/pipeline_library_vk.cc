@@ -88,10 +88,18 @@ std::unique_ptr<ComputePipelineVK> PipelineLibraryVK::CreateComputePipeline(
     return nullptr;
   }
 
+  const vk::ShaderModule& shader_module =
+      ShaderFunctionVK::Cast(entrypoint.get())->GetModule();
+  if (!shader_module) {
+    VALIDATION_LOG << "Could not create compute shader module for pipeline: "
+                   << desc.GetLabel();
+    return nullptr;
+  }
+
   vk::PipelineShaderStageCreateInfo info;
   info.setStage(vk::ShaderStageFlagBits::eCompute);
   info.setPName("main");
-  info.setModule(ShaderFunctionVK::Cast(entrypoint.get())->GetModule());
+  info.setModule(shader_module);
   pipeline_info.setStage(info);
 
   //----------------------------------------------------------------------------

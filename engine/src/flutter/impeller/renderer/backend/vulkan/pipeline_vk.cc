@@ -328,11 +328,19 @@ absl::StatusOr<vk::UniquePipeline> MakePipeline(
     specialization_info.setPData(constants.data());
     specialization_info.setDataSize(sizeof(Scalar) * constants.size());
 
+    const vk::ShaderModule& shader_module =
+        ShaderFunctionVK::Cast(entrypoint.second.get())->GetModule();
+    if (!shader_module) {
+      VALIDATION_LOG << "Could not create shader module for pipeline: "
+                     << desc.GetLabel();
+      return {absl::Status(absl::StatusCode::kUnknown,
+                           "Could not create shader module for pipeline.")};
+    }
+
     vk::PipelineShaderStageCreateInfo info;
     info.setStage(stage.value());
     info.setPName("main");
-    info.setModule(
-        ShaderFunctionVK::Cast(entrypoint.second.get())->GetModule());
+    info.setModule(shader_module);
     info.setPSpecializationInfo(&specialization_info);
     shader_stages.push_back(info);
     entrypoint_count++;

@@ -5,9 +5,13 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SHADER_FUNCTION_VK_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SHADER_FUNCTION_VK_H_
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+
+#include "flutter/fml/mapping.h"
 #include "impeller/base/backend_cast.h"
 #include "impeller/renderer/backend/vulkan/device_holder_vk.h"
-#include "impeller/renderer/backend/vulkan/shader_function_vk.h"
 #include "impeller/renderer/backend/vulkan/vk.h"
 #include "impeller/renderer/shader_function.h"
 
@@ -25,7 +29,10 @@ class ShaderFunctionVK final
  private:
   friend class ShaderLibraryVK;
 
-  vk::UniqueShaderModule module_;
+  mutable std::once_flag compile_once_;
+  mutable std::atomic<bool> compiled_{true};
+  mutable std::shared_ptr<fml::Mapping> code_;
+  mutable vk::UniqueShaderModule module_;
   std::weak_ptr<DeviceHolderVK> device_holder_;
 
   ShaderFunctionVK(const std::weak_ptr<DeviceHolderVK>& device_holder,
@@ -33,6 +40,12 @@ class ShaderFunctionVK final
                    std::string name,
                    ShaderStage stage,
                    vk::UniqueShaderModule module);
+
+  ShaderFunctionVK(const std::weak_ptr<DeviceHolderVK>& device_holder,
+                   UniqueID parent_library_id,
+                   std::string name,
+                   ShaderStage stage,
+                   std::shared_ptr<fml::Mapping> code);
 
   ShaderFunctionVK(const ShaderFunctionVK&) = delete;
 
