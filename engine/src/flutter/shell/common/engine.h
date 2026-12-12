@@ -441,7 +441,10 @@ class Engine final : public RuntimeDelegate {
       const std::string& initial_route,
       const fml::WeakPtr<IOManager>& io_manager,
       fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate,
-      const std::shared_ptr<fml::SyncSwitch>& gpu_disabled_switch) const;
+      const std::shared_ptr<fml::SyncSwitch>& gpu_disabled_switch,
+      const std::optional<TaskRunners>& task_runners = std::nullopt) const;
+
+  void SetRootIsolateOwnerToCurrentThread();
 
   //----------------------------------------------------------------------------
   /// @brief      Destroys the engine engine. Called by the shell on the UI task

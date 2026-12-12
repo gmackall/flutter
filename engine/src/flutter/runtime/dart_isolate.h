@@ -21,6 +21,7 @@
 namespace flutter {
 
 class DartVM;
+class DartVMRef;
 class DartIsolateGroupData;
 class IsolateConfiguration;
 
@@ -219,6 +220,14 @@ class DartIsolate : public UIDartState {
       const DartIsolate* spawning_isolate = nullptr,
       std::shared_ptr<NativeAssetsManager> native_assets_manager = nullptr);
 
+  //----------------------------------------------------------------------------
+  /// @brief      Asynchronously pre-deserializes the AOT isolate snapshot into
+  ///             a ready-to-adopt root Dart_Isolate off the UI/platform thread.
+  ///             Zero Dart code executes during prewarm; the isolate is bound
+  ///             and entered on the platform/UI thread when CreateRootIsolate
+  ///             adopts it. Idempotent; auto-reclaims after 5s if unclaimed.
+  static void PrewarmRootIsolate(DartVMRef vm_ref);
+
   // |UIDartState|
   ~DartIsolate() override;
 
@@ -335,6 +344,12 @@ class DartIsolate : public UIDartState {
   /// @return     If the isolate successfully transitioned to the running phase
   ///             and the main entrypoint was invoked.
   ///
+  [[nodiscard]] bool ValidateEntrypoint(
+      const std::optional<std::string>& library_name,
+      const std::optional<std::string>& entrypoint);
+
+  bool HasPendingEntrypoint() const { return pending_entrypoint_.has_value(); }
+
   [[nodiscard]] bool RunFromLibrary(std::optional<std::string> library_name,
                                     std::optional<std::string> entrypoint,
                                     const std::vector<std::string>& args);
@@ -436,6 +451,13 @@ class DartIsolate : public UIDartState {
   const bool may_insecurely_connect_to_all_domains_;
   const bool is_platform_isolate_;
   const bool is_spawning_in_group_;
+  bool owner_claimed_ = false;
+  struct PendingEntrypoint {
+    std::optional<std::string> library;
+    std::optional<std::string> entrypoint;
+    std::vector<std::string> args;
+  };
+  std::optional<PendingEntrypoint> pending_entrypoint_;
   std::string domain_network_policy_;
   std::shared_ptr<PlatformIsolateManager> platform_isolate_manager_;
 

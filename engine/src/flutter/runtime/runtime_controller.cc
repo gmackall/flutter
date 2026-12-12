@@ -59,9 +59,10 @@ std::unique_ptr<RuntimeController> RuntimeController::Spawn(
     fml::TaskRunnerAffineWeakPtr<ImageDecoder> image_decoder,
     fml::TaskRunnerAffineWeakPtr<ImageGeneratorRegistry>
         image_generator_registry,
-    fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate) const {
+    fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate,
+    const std::optional<TaskRunners>& task_runners) const {
   UIDartState::Context spawned_context{
-      context_.task_runners,
+      task_runners.value_or(context_.task_runners),
       std::move(snapshot_delegate),
       std::move(io_manager),
       context_.unref_queue,
@@ -106,6 +107,15 @@ bool RuntimeController::IsRootIsolateRunning() const {
   std::shared_ptr<DartIsolate> root_isolate = root_isolate_.lock();
   if (root_isolate) {
     return root_isolate->GetPhase() == DartIsolate::Phase::Running;
+  }
+  return false;
+}
+
+bool RuntimeController::IsRootIsolateRunningOrPending() const {
+  std::shared_ptr<DartIsolate> root_isolate = root_isolate_.lock();
+  if (root_isolate) {
+    return root_isolate->GetPhase() == DartIsolate::Phase::Running ||
+           root_isolate->HasPendingEntrypoint();
   }
   return false;
 }

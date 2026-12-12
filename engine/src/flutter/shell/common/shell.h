@@ -5,7 +5,10 @@
 #ifndef FLUTTER_SHELL_COMMON_SHELL_H_
 #define FLUTTER_SHELL_COMMON_SHELL_H_
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -173,6 +176,10 @@ class Shell final : public PlatformView::Delegate,
       const CreateCallback<PlatformView>& on_create_platform_view,
       const CreateCallback<Rasterizer>& on_create_rasterizer,
       bool is_gpu_disabled = false);
+
+  /// Performs one-time process-wide initialization (SkGraphics, SkCodecs, ICU)
+  /// safely from a background prewarm thread before Shell::Create runs.
+  static void PrewarmGlobalInitialization(Settings& settings);
 
   //----------------------------------------------------------------------------
   /// @brief      Destroys the shell. This is a synchronous operation and
@@ -911,6 +918,23 @@ class Shell final : public PlatformView::Delegate,
   std::unique_ptr<DirectoryAssetBundle> RestoreOriginalAssetResolver();
 
   BoxConstraints ExpectedFrameConstraints(int64_t view_id);
+
+  struct LaunchMergeState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool pending = false;
+    bool completed = false;
+    uint64_t pending_pre_merge_tasks = 0;
+    bool draining = false;
+    std::atomic<bool> ready_for_sync_dispatch{true};
+  };
+
+  void WaitForLaunchMergeIfNeeded() const;
+  void PostPreMergeUITask(const fml::closure& task) const;
+  void RunNowOrPostUITask(const fml::closure& task) const;
+  void RunNowAndFlushUITask(const fml::closure& task) const;
+
+  std::shared_ptr<LaunchMergeState> launch_merge_state_;
 
   // For accessing the Shell via the raster thread, necessary for various
   // rasterizer callbacks.

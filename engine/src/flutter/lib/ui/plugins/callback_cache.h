@@ -43,9 +43,11 @@ class DartCallbackCache {
                                        const std::string& library_path);
 
   static void SaveCacheToDisk();
+  static void LoadCacheFromDiskLocked();
 
   static std::mutex mutex_;
   static std::string cache_path_;
+  static bool loaded_;
 
   static std::map<int64_t, DartCallbackRepresentation> cache_;
 

@@ -4,6 +4,8 @@
 
 #include "flutter/runtime/dart_snapshot.h"
 
+#include <algorithm>
+#include <condition_variable>
 #include <mutex>
 #include <sstream>
 #include <utility>
@@ -78,26 +80,39 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
   }
 
   // Look in application specified native library if specified.
-  // Cache resolved NativeLibrary handles by path so VM/Isolate data and
-  // instructions lookups don't repeat dlopen("libapp.so") 4x on startup.
+  // Cache resolved NativeLibrary handles by path with single-flight gating so
+  // concurrent lookups (e.g., background prewarm + Shell::Create) share a
+  // single dlopen("libapp.so") instead of racing on bionic's g_dl_mutex.
   static std::mutex& cached_libs_mutex = *new std::mutex();
+  static std::condition_variable& cached_libs_cv =
+      *new std::condition_variable();
   static auto* cached_libs = new std::vector<
       std::pair<std::string, fml::RefPtr<fml::NativeLibrary>>>();
+  static auto* in_flight_paths = new std::vector<std::string>();
   for (const std::string& path : native_library_paths) {
     if (path.empty()) {
       continue;
     }
     fml::RefPtr<fml::NativeLibrary> native_library;
+    bool should_load = false;
     {
-      std::lock_guard<std::mutex> lock(cached_libs_mutex);
+      std::unique_lock<std::mutex> lock(cached_libs_mutex);
+      cached_libs_cv.wait(lock, [&path]() {
+        return std::find(in_flight_paths->begin(), in_flight_paths->end(),
+                         path) == in_flight_paths->end();
+      });
       for (const auto& entry : *cached_libs) {
         if (entry.first == path) {
           native_library = entry.second;
           break;
         }
       }
+      if (!native_library) {
+        in_flight_paths->push_back(path);
+        should_load = true;
+      }
     }
-    if (!native_library) {
+    if (should_load) {
       native_library = fml::NativeLibrary::Create(path.c_str());
       if (!native_library) {
         auto directory = fml::paths::GetExecutableDirectoryPath();
@@ -114,9 +129,14 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
           }
         }
       }
-      if (native_library) {
+      {
         std::lock_guard<std::mutex> lock(cached_libs_mutex);
-        if (cached_libs->size() < 8) {
+        auto it =
+            std::find(in_flight_paths->begin(), in_flight_paths->end(), path);
+        if (it != in_flight_paths->end()) {
+          in_flight_paths->erase(it);
+        }
+        if (native_library && cached_libs->size() < 8) {
           bool already_cached = false;
           for (const auto& entry : *cached_libs) {
             if (entry.first == path) {
@@ -129,6 +149,7 @@ static std::shared_ptr<const fml::Mapping> SearchMapping(
           }
         }
       }
+      cached_libs_cv.notify_all();
     }
     if (!native_library) {
       continue;
@@ -257,6 +278,17 @@ fml::RefPtr<const DartSnapshot> DartSnapshot::IsolateSnapshotFromSettings(
   return nullptr;
 }
 
+std::pair<fml::RefPtr<const DartSnapshot>, fml::RefPtr<const DartSnapshot>>
+DartSnapshot::VMAndIsolateSnapshotsFromSettings(const Settings& settings) {
+  TRACE_EVENT0("flutter", "DartSnapshot::VMAndIsolateSnapshotsFromSettings");
+  auto vm_snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveVMData(settings), ResolveVMInstructions(settings));
+  auto isolate_snapshot = fml::MakeRefCounted<DartSnapshot>(
+      ResolveIsolateData(settings), ResolveIsolateInstructions(settings));
+  return {vm_snapshot->IsValid() ? vm_snapshot : nullptr,
+          isolate_snapshot->IsValid() ? isolate_snapshot : nullptr};
+}
+
 fml::RefPtr<DartSnapshot> DartSnapshot::IsolateSnapshotFromMappings(
     const std::shared_ptr<const fml::Mapping>& snapshot_data,
     const std::shared_ptr<const fml::Mapping>& snapshot_instructions) {
@@ -271,9 +303,9 @@ fml::RefPtr<DartSnapshot> DartSnapshot::IsolateSnapshotFromMappings(
 
 fml::RefPtr<DartSnapshot> DartSnapshot::VMServiceIsolateSnapshotFromSettings(
     const Settings& settings) {
-#if DART_SNAPSHOT_STATIC_LINK
+#if DART_SNAPSHOT_STATIC_LINK || FLUTTER_RELEASE
   return nullptr;
-#else  // DART_SNAPSHOT_STATIC_LINK
+#else  // DART_SNAPSHOT_STATIC_LINK || FLUTTER_RELEASE
   if (!Dart_IsPrecompiledRuntime()) {
     return nullptr;
   }

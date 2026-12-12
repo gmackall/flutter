@@ -12,25 +12,44 @@ std::shared_ptr<const DartVMData> DartVMData::Create(
     const Settings& settings,
     fml::RefPtr<const DartSnapshot> vm_snapshot,
     fml::RefPtr<const DartSnapshot> isolate_snapshot) {
-  if (!vm_snapshot || !vm_snapshot->IsValid()) {
-    // Caller did not provide a valid VM snapshot. Attempt to infer one
-    // from the settings.
-    vm_snapshot = DartSnapshot::VMSnapshotFromSettings(settings);
+  const bool need_vm = !vm_snapshot || !vm_snapshot->IsValid();
+  const bool need_isolate = !isolate_snapshot || !isolate_snapshot->IsValid();
+  if (need_vm && need_isolate) {
+    auto [resolved_vm, resolved_isolate] =
+        DartSnapshot::VMAndIsolateSnapshotsFromSettings(settings);
+    vm_snapshot = std::move(resolved_vm);
+    isolate_snapshot = std::move(resolved_isolate);
     if (!vm_snapshot) {
       FML_LOG(ERROR)
           << "VM snapshot invalid and could not be inferred from settings.";
       return {};
     }
-  }
-
-  if (!isolate_snapshot || !isolate_snapshot->IsValid()) {
-    // Caller did not provide a valid isolate snapshot. Attempt to infer one
-    // from the settings.
-    isolate_snapshot = DartSnapshot::IsolateSnapshotFromSettings(settings);
     if (!isolate_snapshot) {
       FML_LOG(ERROR) << "Isolate snapshot invalid and could not be inferred "
                         "from settings.";
       return {};
+    }
+  } else {
+    if (need_vm) {
+      // Caller did not provide a valid VM snapshot. Attempt to infer one
+      // from the settings.
+      vm_snapshot = DartSnapshot::VMSnapshotFromSettings(settings);
+      if (!vm_snapshot) {
+        FML_LOG(ERROR)
+            << "VM snapshot invalid and could not be inferred from settings.";
+        return {};
+      }
+    }
+
+    if (need_isolate) {
+      // Caller did not provide a valid isolate snapshot. Attempt to infer one
+      // from the settings.
+      isolate_snapshot = DartSnapshot::IsolateSnapshotFromSettings(settings);
+      if (!isolate_snapshot) {
+        FML_LOG(ERROR) << "Isolate snapshot invalid and could not be inferred "
+                          "from settings.";
+        return {};
+      }
     }
   }
 

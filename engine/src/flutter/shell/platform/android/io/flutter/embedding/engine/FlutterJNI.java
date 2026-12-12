@@ -191,6 +191,16 @@ public class FlutterJNI {
 
   private static boolean prefetchDefaultFontManagerCalled = false;
 
+  private static native void nativePrewarmEngine(int apiLevel);
+
+  /**
+   * Pre-creates ThreadHost, resolves AOT snapshots, starts Impeller context initialization, and
+   * warms global engine state, DartVM, and the AOT root isolate off the main thread.
+   */
+  public void prewarmEngine(int apiLevel) {
+    FlutterJNI.nativePrewarmEngine(apiLevel);
+  }
+
   private static native void nativeInit(
       @NonNull Context context,
       @NonNull String[] args,
@@ -230,7 +240,7 @@ public class FlutterJNI {
     FlutterJNI.initCalled = true;
   }
 
-  private static boolean initCalled = false;
+  private static volatile boolean initCalled = false;
   // END methods related to FlutterLoader
 
   @Nullable private static AsyncWaitForVsyncDelegate asyncWaitForVsyncDelegate;

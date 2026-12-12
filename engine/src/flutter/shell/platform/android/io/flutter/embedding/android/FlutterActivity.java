@@ -31,6 +31,7 @@ import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -628,6 +629,18 @@ public class FlutterActivity extends Activity
   @Override
   public ExclusiveAppComponent<Activity> getExclusiveAppComponent() {
     return delegate;
+  }
+
+  @Override
+  protected void attachBaseContext(@NonNull Context newBase) {
+    super.attachBaseContext(newBase);
+    final Context appContext = newBase.getApplicationContext();
+    if (appContext != null
+        && Looper.myLooper() == Looper.getMainLooper()
+        && !FlutterInjector.isInstanceOverridden()
+        && !FlutterInjector.instance().flutterLoader().initialized()) {
+      FlutterInjector.instance().flutterLoader().startInitialization(appContext);
+    }
   }
 
   @Override

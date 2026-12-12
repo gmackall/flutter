@@ -126,7 +126,8 @@ class RuntimeController : public PlatformConfigurationClient,
       fml::TaskRunnerAffineWeakPtr<ImageDecoder> image_decoder,
       fml::TaskRunnerAffineWeakPtr<ImageGeneratorRegistry>
           image_generator_registry,
-      fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate) const;
+      fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate,
+      const std::optional<TaskRunners>& task_runners = std::nullopt) const;
 
   // |PlatformConfigurationClient|
   ~RuntimeController() override;
@@ -454,6 +455,8 @@ class RuntimeController : public PlatformConfigurationClient,
   /// @return     True if root isolate running, False otherwise.
   ///
   virtual bool IsRootIsolateRunning() const;
+
+  virtual bool IsRootIsolateRunningOrPending() const;
 
   //----------------------------------------------------------------------------
   /// @brief      Dispatch the specified platform message to running root
