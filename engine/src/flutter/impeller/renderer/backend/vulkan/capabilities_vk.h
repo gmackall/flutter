@@ -389,6 +389,15 @@ class CapabilitiesVK final : public Capabilities,
   std::vector<std::string> embedder_instance_extensions_;
   std::vector<std::string> embedder_device_extensions_;
 
+  // Cache of supported relevant device extensions for the last queried
+  // physical device so repeated calls across device selection and setup avoid
+  // redundant vkEnumerateDeviceExtensionProperties driver queries.
+  mutable vk::PhysicalDevice cached_device_exts_physical_device_;
+  mutable std::optional<std::set<std::string>> cached_device_exts_;
+
+  const std::set<std::string>* GetSupportedDeviceExtensions(
+      const vk::PhysicalDevice& physical_device) const;
+
   bool HasExtension(const std::string& ext) const;
 
   bool HasLayer(const std::string& layer) const;
