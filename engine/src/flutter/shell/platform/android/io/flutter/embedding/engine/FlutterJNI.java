@@ -404,6 +404,7 @@ public class FlutterJNI {
   @Nullable private Long nativeShellHolderId;
   @Nullable private AccessibilityDelegate accessibilityDelegate;
   @Nullable private PlatformMessageHandler platformMessageHandler;
+  private boolean drainingForEnsureFrame = false;
   @Nullable private LocalizationPlugin localizationPlugin;
   @Nullable private PlatformViewsController platformViewsController;
   @Nullable private PlatformViewsController2 platformViewsController2;
@@ -1080,16 +1081,55 @@ public class FlutterJNI {
    * been submitted yet but one is scheduled, and Dart runs on this thread, the engine builds that
    * frame before returning instead of waiting for the next vsync.
    */
+  private static final int ENSURE_FRAME_NOT_ELIGIBLE = 0;
+  private static final int ENSURE_FRAME_AWAITING = 1;
+  private static final int ENSURE_FRAME_SUBMITTED = 2;
+
   @UiThread
   public boolean ensureFrameSubmitted() {
     ensureRunningOnMainThread();
     if (!isAttached()) {
       return false;
     }
-    return nativeEnsureFrameSubmitted(nativeShellHolderId);
+    int status = nativeEnsureFrameSubmitted(nativeShellHolderId);
+    if (status == ENSURE_FRAME_SUBMITTED) {
+      return true;
+    }
+    if (status != ENSURE_FRAME_AWAITING) {
+      return false;
+    }
+    // Strictly pre-first-frame and natively eligible (surface created, UI
+    // thread merged & ready_for_sync_dispatch, not inside Dart): if Dart's
+    // async main() dispatched main-thread MethodChannel bootstrap calls (e.g.
+    // prefs/platform config) that are queued behind Choreographer#doFrame #1,
+    // drain pending FIFO platform tasks in bounded passes so replies can feed
+    // back into Dart and submit Frame 1 without triggering VRI draw cancel.
+    if (platformMessageHandler != null && !drainingForEnsureFrame) {
+      drainingForEnsureFrame = true;
+      try {
+        for (int pass = 0; pass < 4; pass++) {
+          if (!platformMessageHandler.drainPendingPlatformTasks()) {
+            break;
+          }
+          if (!isAttached()) {
+            return false;
+          }
+          status = nativeEnsureFrameSubmitted(nativeShellHolderId);
+          if (status == ENSURE_FRAME_SUBMITTED) {
+            return true;
+          }
+          if (status != ENSURE_FRAME_AWAITING) {
+            return false;
+          }
+        }
+      } finally {
+        drainingForEnsureFrame = false;
+      }
+    }
+    return false;
   }
 
-  private native boolean nativeEnsureFrameSubmitted(long nativeShellHolderId);
+  private native int nativeEnsureFrameSubmitted(long nativeShellHolderId);
 
   /**
    * Unregisters a texture that was registered with {@link #registerTexture(long,

@@ -106,10 +106,21 @@ class AndroidShellHolder {
 
   void UpdateDisplayMetrics();
 
-  bool EnsureFrameSubmitted();
+  // Return values for EnsureFrameSubmitted() matching FlutterJNI constants.
+  static constexpr int kEnsureFrameNotEligible = 0;
+  static constexpr int kEnsureFrameAwaiting = 1;
+  static constexpr int kEnsureFrameSubmitted = 2;
+
+  int EnsureFrameSubmitted();
 
   // Visible for testing.
   const std::unique_ptr<Shell>& GetShellForTesting() const { return shell_; }
+
+  // Reserves the prewarmed ThreadHost slot synchronously before spawning the
+  // background prewarm thread so AndroidShellHolder does not lose a race and
+  // silently fall back to kEnabled while the prewarm thread is starting.
+  static void ReservePrewarmedThreadHost(
+      uint64_t mask = ThreadHost::Type::kRaster | ThreadHost::Type::kIo);
 
   // Pre-creates the initial ThreadHost on a background thread before
   // AndroidShellHolder is constructed on the platform thread.

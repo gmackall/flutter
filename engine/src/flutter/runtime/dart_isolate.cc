@@ -827,15 +827,28 @@ void DartIsolate::SetMessageHandlingTaskRunner(
       });
     };
   } else {
-    dispatcher = [runner](std::function<void()> task) {
+    auto dispatching_main_entrypoint = dispatching_main_entrypoint_;
+    dispatcher = [runner, dispatching_main_entrypoint](
+                     std::function<void()> task) {
       auto task_queues = fml::MessageLoopTaskQueues::GetInstance();
+      // Dispatch the root isolate's initial `_startIsolate(main)` trampoline on
+      // the primary source so `main()` and pre-`runApp()` async bootstrap
+      // (SharedPreferences, MethodChannel, rootBundle) are not blocked behind
+      // `R3-N1-12`'s `PauseSecondarySource` warm-up gate. Subsequent Dart event
+      // loop messages (`runApp()`'s `Timer.run` warm-up frame callbacks) stay
+      // on `kDartEventLoop` and remain paused until surface+metrics are ready.
+      const auto grade =
+          dispatching_main_entrypoint->exchange(false,
+                                                std::memory_order_acq_rel)
+              ? fml::TaskSourceGrade::kUnspecified
+              : fml::TaskSourceGrade::kDartEventLoop;
       task_queues->RegisterTask(
           runner->GetTaskQueueId(),
           [task = std::move(task)]() {
             TRACE_EVENT0("flutter", "DartIsolate::HandleMessage");
             task();
           },
-          fml::TimePoint::Now(), fml::TaskSourceGrade::kDartEventLoop);
+          fml::TimePoint::Now(), grade);
     };
   }
 
@@ -1186,6 +1199,17 @@ bool DartIsolate::RunFromLibrary(std::optional<std::string> library_name,
       ::Dart_GetField(library_handle, entrypoint_handle);
 
   auto entrypoint_args = tonic::ToDart(args);
+
+  const bool mark_main_entrypoint = IsRootIsolate();
+  if (mark_main_entrypoint) {
+    dispatching_main_entrypoint_->store(true, std::memory_order_release);
+  }
+  fml::ScopedCleanupClosure reset_main_entrypoint(
+      [flag = dispatching_main_entrypoint_, mark_main_entrypoint]() {
+        if (mark_main_entrypoint) {
+          flag->store(false, std::memory_order_release);
+        }
+      });
 
   if (!InvokeMainEntrypoint(user_entrypoint_function, entrypoint_args)) {
     return false;

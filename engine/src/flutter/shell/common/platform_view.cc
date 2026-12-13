@@ -96,8 +96,10 @@ void PlatformView::ScheduleFrame() {
   delegate_.OnPlatformViewScheduleFrame();
 }
 
-bool PlatformView::EnsureFrameSubmitted(const fml::closure& flush_tasks) {
-  return delegate_.OnPlatformViewEnsureFrameSubmitted(flush_tasks);
+bool PlatformView::EnsureFrameSubmitted(const fml::closure& flush_tasks,
+                                        bool* eligible_for_platform_drain) {
+  return delegate_.OnPlatformViewEnsureFrameSubmitted(
+      flush_tasks, eligible_for_platform_drain);
 }
 
 void PlatformView::AddView(int64_t view_id,

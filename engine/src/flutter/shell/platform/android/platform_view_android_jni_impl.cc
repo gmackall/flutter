@@ -615,10 +615,10 @@ static void ScheduleFrame(JNIEnv* env, jobject jcaller, jlong shell_holder) {
   ANDROID_SHELL_HOLDER->GetPlatformView()->ScheduleFrame();
 }
 
-static jboolean EnsureFrameSubmitted(JNIEnv* env,
-                                     jobject jcaller,
-                                     jlong shell_holder) {
-  return ANDROID_SHELL_HOLDER->EnsureFrameSubmitted() ? JNI_TRUE : JNI_FALSE;
+static jint EnsureFrameSubmitted(JNIEnv* env,
+                                 jobject jcaller,
+                                 jlong shell_holder) {
+  return static_cast<jint>(ANDROID_SHELL_HOLDER->EnsureFrameSubmitted());
 }
 
 static void InvokePlatformMessageResponseCallback(JNIEnv* env,
@@ -911,7 +911,7 @@ bool RegisterApi(JNIEnv* env) {
       },
       {
           .name = "nativeEnsureFrameSubmitted",
-          .signature = "(J)Z",
+          .signature = "(J)I",
           .fnPtr = reinterpret_cast<void*>(&EnsureFrameSubmitted),
       },
       {

@@ -56,7 +56,7 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
   @NonNull private final Map<Integer, BinaryMessenger.BinaryReply> pendingReplies = new HashMap<>();
   private int nextReplyId = 1;
 
-  @NonNull private final DartMessengerTaskQueue platformTaskQueue = new PlatformTaskQueue();
+  @NonNull private final PlatformTaskQueue platformTaskQueue = new PlatformTaskQueue();
 
   @NonNull
   private WeakHashMap<TaskQueue, DartMessengerTaskQueue> createdTaskQueues =
@@ -396,6 +396,11 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
     if (!messageDeferred) {
       dispatchMessageToQueue(channel, handlerInfo, message, replyId, messageData);
     }
+  }
+
+  @Override
+  public boolean drainPendingPlatformTasks() {
+    return platformTaskQueue.drainPendingOnMainThread();
   }
 
   @Override

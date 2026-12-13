@@ -661,7 +661,8 @@ class Shell final : public PlatformView::Delegate,
 
   // |PlatformView::Delegate|
   bool OnPlatformViewEnsureFrameSubmitted(
-      const fml::closure& flush_tasks = {}) override;
+      const fml::closure& flush_tasks = {},
+      bool* eligible_for_platform_drain = nullptr) override;
 
   // |PlatformView::Delegate|
   void OnPlatformViewAddView(int64_t view_id,
@@ -928,6 +929,7 @@ class Shell final : public PlatformView::Delegate,
     bool completed = false;
     uint64_t pending_pre_merge_tasks = 0;
     bool draining = false;
+    bool flushed_after_merge = false;
     std::atomic<bool> ready_for_sync_dispatch{true};
   };
 

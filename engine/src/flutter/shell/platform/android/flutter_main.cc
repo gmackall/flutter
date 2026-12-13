@@ -6,6 +6,7 @@
 
 #include <android/log.h>
 #include <android/trace.h>
+#include <pthread.h>
 #include <sys/resource.h>
 #include <sys/system_properties.h>
 #include <atomic>
@@ -262,63 +263,103 @@ void FlutterMain::PrewarmEngine(JNIEnv* env, jclass clazz, jint api_level) {
     rendering_api = g_flutter_main->GetAndroidRenderingAPI();
   }
 
-  TRACE_EVENT0("flutter", "FlutterMain::PrewarmEngine");
-
-  // 1. Pre-create ThreadHost first so state.started is published before main
-  //    reaches AndroidShellHolder and before GPU driver dlopen() contention.
+  // Reserve the ThreadHost slot synchronously before returning to Java
+  // initTask so AndroidShellHolder on the main thread cannot race ahead and
+  // silently downgrade kMergeAfterLaunch -> kEnabled while the prewarm thread
+  // is still starting.
   uint64_t thread_mask = ThreadHost::Type::kRaster | ThreadHost::Type::kIo;
   if (settings.merged_platform_ui_thread !=
       Settings::MergedPlatformUIThread::kEnabled) {
     thread_mask |= ThreadHost::Type::kUi;
   }
-  fml::RefPtr<fml::TaskRunner> prewarm_io_runner;
-  auto prewarmed_host = AndroidShellHolder::PrewarmThreadHost(thread_mask);
-  if (prewarmed_host && prewarmed_host->io_thread) {
-    prewarm_io_runner = prewarmed_host->io_thread->GetTaskRunner();
-  }
+  AndroidShellHolder::ReservePrewarmedThreadHost(thread_mask);
 
-  // 2. Resolve AOT snapshots (single-flight cached dlopen of libapp.so) before
-  //    Vulkan/EGL driver loading to avoid g_dl_mutex contention with GPU init.
-  auto [vm_snapshot, isolate_snapshot] =
-      DartSnapshot::VMAndIsolateSnapshotsFromSettings(settings);
+  struct PrewarmArgs {
+    flutter::Settings settings;
+    flutter::AndroidRenderingAPI rendering_api;
+    uint64_t thread_mask;
+    jint api_level;
+  };
+  auto* args = new PrewarmArgs{
+      std::move(settings),
+      rendering_api,
+      thread_mask,
+      api_level,
+  };
 
-  // 3. Kick off Impeller context pre-creation while holding urgent-display
-  //    priority, then lower this thread to nice -1 so main (-10),
-  //    impeller-prewarm (-5), and 1.ui (-4) retain scheduling priority.
-  if (rendering_api == AndroidRenderingAPI::kImpellerAutoselect) {
-    AndroidContextDynamicImpeller::PrewarmImpellerContext(
-        api_level,
-        PlatformViewAndroid::CreateContextSettings(settings, api_level),
-        std::move(prewarm_io_runner));
-  }
-  ::setpriority(PRIO_PROCESS, 0, -1);
+  pthread_t thread;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int rc = pthread_create(
+      &thread, &attr,
+      [](void* raw) -> void* {
+        std::unique_ptr<PrewarmArgs> args(static_cast<PrewarmArgs*>(raw));
+        ::pthread_setname_np(::pthread_self(), "flutter-prewarm");
+        ::setpriority(PRIO_PROCESS, 0, -8);
 
-  // 4. Overlap SkGraphics/SkCodecs/ICU init, DartVM creation, and AOT root
-  //    isolate deserialization with GPU init and Activity/View setup.
-  Shell::PrewarmGlobalInitialization(settings);
+        TRACE_EVENT0("flutter", "FlutterMain::PrewarmEngine");
 
-  std::optional<DartVMRef> vm;
-  if (settings.leak_vm) {
-    vm.emplace(DartVMRef::Create(settings, std::move(vm_snapshot),
-                                 std::move(isolate_snapshot)));
-  }
+        // 1. Pre-create ThreadHost first before GPU driver dlopen() contention.
+        fml::RefPtr<fml::TaskRunner> prewarm_io_runner;
+        auto prewarmed_host =
+            AndroidShellHolder::PrewarmThreadHost(args->thread_mask);
+        if (prewarmed_host && prewarmed_host->io_thread) {
+          prewarm_io_runner = prewarmed_host->io_thread->GetTaskRunner();
+        }
+
+        // 2. Resolve AOT snapshots (single-flight cached dlopen of libapp.so)
+        //    before Vulkan/EGL driver loading to avoid g_dl_mutex contention.
+        auto [vm_snapshot, isolate_snapshot] =
+            DartSnapshot::VMAndIsolateSnapshotsFromSettings(args->settings);
+
+        // 3. Kick off Impeller context pre-creation while holding
+        //    urgent-display priority, then lower this thread to nice -1 so
+        //    main (-10), impeller-prewarm (-5), and 1.ui (-4) retain priority.
+        if (args->rendering_api == AndroidRenderingAPI::kImpellerAutoselect) {
+          AndroidContextDynamicImpeller::PrewarmImpellerContext(
+              args->api_level,
+              PlatformViewAndroid::CreateContextSettings(args->settings,
+                                                         args->api_level),
+              std::move(prewarm_io_runner));
+        }
+        ::setpriority(PRIO_PROCESS, 0, -1);
+
+        // 4. Overlap SkGraphics/SkCodecs/ICU init, DartVM creation, and AOT
+        //    root isolate deserialization with GPU init and Activity setup.
+        Shell::PrewarmGlobalInitialization(args->settings);
+
+        std::optional<DartVMRef> vm;
+        if (args->settings.leak_vm) {
+          vm.emplace(DartVMRef::Create(args->settings, std::move(vm_snapshot),
+                                       std::move(isolate_snapshot)));
+        }
 
 #if FLUTTER_RELEASE
-  if (vm.has_value() && *vm && flutter::DartVM::IsRunningPrecompiledCode()) {
-    // Only pin away from efficiency cores when >2 faster cores exist so 2+6
-    // SoCs (e.g. SM6375) avoid starving main, RenderThread, and GPU init.
-    const auto eff_count = fml::EfficiencyCoreCount();
-    const auto total_cpus = std::thread::hardware_concurrency();
-    if (!eff_count.has_value() || total_cpus <= eff_count.value() ||
-        (total_cpus - eff_count.value()) > 2u) {
-      fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
-    }
-    DartIsolate::PrewarmRootIsolate(std::move(*vm));
-  }
+        if (vm.has_value() && *vm &&
+            flutter::DartVM::IsRunningPrecompiledCode()) {
+          // Only pin away from efficiency cores when >2 faster cores exist so
+          // 2+6 SoCs (e.g. SM6375) avoid starving main, RenderThread, and GPU.
+          const auto eff_count = fml::EfficiencyCoreCount();
+          const auto total_cpus = std::thread::hardware_concurrency();
+          if (!eff_count.has_value() || total_cpus <= eff_count.value() ||
+              (total_cpus - eff_count.value()) > 2u) {
+            fml::RequestAffinity(fml::CpuAffinity::kNotEfficiency);
+          }
+          DartIsolate::PrewarmRootIsolate(std::move(*vm));
+        }
 #endif
 
-  ::setpriority(PRIO_PROCESS, 0, 10);
-  flutter::DartCallbackCache::LoadCacheFromDisk();
+        ::setpriority(PRIO_PROCESS, 0, 10);
+        flutter::DartCallbackCache::LoadCacheFromDisk();
+        return nullptr;
+      },
+      args);
+  pthread_attr_destroy(&attr);
+  if (rc != 0) {
+    delete args;
+    AndroidShellHolder::DiscardPrewarmedThreadHost();
+  }
 }
 
 void FlutterMain::SetupDartVMServiceUriCallback(JNIEnv* env) {

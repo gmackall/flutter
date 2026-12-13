@@ -5,6 +5,7 @@
 #ifndef FLUTTER_RUNTIME_DART_ISOLATE_H_
 #define FLUTTER_RUNTIME_DART_ISOLATE_H_
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -452,6 +453,8 @@ class DartIsolate : public UIDartState {
   const bool is_platform_isolate_;
   const bool is_spawning_in_group_;
   bool owner_claimed_ = false;
+  std::shared_ptr<std::atomic<bool>> dispatching_main_entrypoint_ =
+      std::make_shared<std::atomic<bool>>(false);
   struct PendingEntrypoint {
     std::optional<std::string> library;
     std::optional<std::string> entrypoint;

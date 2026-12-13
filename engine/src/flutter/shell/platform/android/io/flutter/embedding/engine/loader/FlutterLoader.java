@@ -352,18 +352,11 @@ public class FlutterLoader {
                         engineCachesPath,
                         initTimeMillis,
                         Build.VERSION.SDK_INT);
-                    Thread prewarmThread =
-                        new Thread(
-                            () -> {
-                              try {
-                                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
-                              } catch (Throwable ignored) {
-                              }
-                              flutterJNI.prewarmEngine(Build.VERSION.SDK_INT);
-                            },
-                            "flutter-prewarm");
-                    prewarmThread.setPriority(Thread.MAX_PRIORITY);
-                    prewarmThread.start();
+                    // Reserve the prewarmed ThreadHost synchronously in native
+                    // code before initTask returns, then spawn the detached
+                    // flutter-prewarm native thread without Java Thread attach
+                    // overhead.
+                    flutterJNI.prewarmEngine(Build.VERSION.SDK_INT);
                     preInitialized = true;
                   } catch (Throwable throwable) {
                     Log.w(

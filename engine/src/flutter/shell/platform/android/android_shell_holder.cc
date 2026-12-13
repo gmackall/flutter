@@ -102,6 +102,7 @@ namespace {
 
 struct PrewarmedThreadHostState {
   std::mutex mutex;
+  bool reserved = false;
   bool started = false;
   bool initialized = false;
   bool consumed_or_discarded = false;
@@ -142,12 +143,14 @@ std::shared_ptr<ThreadHost> ConsumePrewarmedThreadHost(
   bool should_wait = false;
   {
     std::scoped_lock lock(state.mutex);
-    if (state.started && !state.consumed_or_discarded && thread_label == "1" &&
-        mask == state.mask) {
+    if ((state.reserved || state.started) && !state.consumed_or_discarded &&
+        thread_label == "1" && mask == state.mask) {
       should_wait = true;
     } else if (!state.consumed_or_discarded && thread_label == "1") {
       state.consumed_or_discarded = true;
+      state.reserved = false;
       state.thread_host.reset();
+      state.ready.Signal();
     }
   }
   if (!should_wait) {
@@ -164,6 +167,16 @@ std::shared_ptr<ThreadHost> ConsumePrewarmedThreadHost(
 
 }  // namespace
 
+void AndroidShellHolder::ReservePrewarmedThreadHost(uint64_t mask) {
+  PrewarmedThreadHostState& state = GetPrewarmedThreadHostState();
+  std::scoped_lock lock(state.mutex);
+  if (state.consumed_or_discarded || state.reserved || state.started) {
+    return;
+  }
+  state.reserved = true;
+  state.mask = mask;
+}
+
 std::shared_ptr<ThreadHost> AndroidShellHolder::PrewarmThreadHost(
     uint64_t mask) {
   PrewarmedThreadHostState& state = GetPrewarmedThreadHostState();
@@ -175,6 +188,7 @@ std::shared_ptr<ThreadHost> AndroidShellHolder::PrewarmThreadHost(
     if (state.started) {
       return state.initialized ? state.thread_host : nullptr;
     }
+    state.reserved = false;
     state.started = true;
     state.mask = mask;
   }
@@ -205,8 +219,10 @@ void AndroidShellHolder::DiscardPrewarmedThreadHost() {
       return;
     }
     state.consumed_or_discarded = true;
+    state.reserved = false;
     to_destroy = std::move(state.thread_host);
   }
+  state.ready.Signal();
   to_destroy.reset();
 }
 
@@ -502,15 +518,23 @@ void AndroidShellHolder::UpdateDisplayMetrics() {
   shell_->OnDisplayUpdates(std::move(displays));
 }
 
-bool AndroidShellHolder::EnsureFrameSubmitted() {
+int AndroidShellHolder::EnsureFrameSubmitted() {
   if (!IsValid() || !shell_ || !platform_view_) {
-    return false;
+    return kEnsureFrameNotEligible;
   }
-  return platform_view_->EnsureFrameSubmitted([]() {
-    if (fml::MessageLoop::IsInitializedForCurrentThread()) {
-      fml::MessageLoop::GetCurrent().RunExpiredTasksNow();
-    }
-  });
+  bool eligible_for_platform_drain = false;
+  const bool submitted = platform_view_->EnsureFrameSubmitted(
+      []() {
+        if (fml::MessageLoop::IsInitializedForCurrentThread()) {
+          fml::MessageLoop::GetCurrent().RunExpiredTasksNow();
+        }
+      },
+      &eligible_for_platform_drain);
+  if (submitted) {
+    return kEnsureFrameSubmitted;
+  }
+  return eligible_for_platform_drain ? kEnsureFrameAwaiting
+                                     : kEnsureFrameNotEligible;
 }
 
 bool AndroidShellHolder::IsSurfaceControlEnabled() {

@@ -18,4 +18,12 @@ public interface PlatformMessageHandler {
       long messageData);
 
   void handlePlatformMessageResponse(int replyId, @Nullable ByteBuffer reply);
+
+  /**
+   * Synchronously drains pending main-thread platform messages in FIFO order before the first frame
+   * is submitted. Returns {@code true} if at least one task was executed.
+   */
+  default boolean drainPendingPlatformTasks() {
+    return false;
+  }
 }

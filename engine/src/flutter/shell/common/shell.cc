@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#define FML_USED_ON_EMBEDDER
 #include <future>
 #include "fml/task_runner.h"
 #include "impeller/core/runtime_types.h"
@@ -745,13 +746,24 @@ void Shell::PostPreMergeUITask(const fml::closure& task) const {
   }
   task_runners_.GetUITaskRunner()->PostTask([merge_state, task]() {
     task();
-    std::lock_guard<std::mutex> lock(merge_state->mutex);
-    if (merge_state->pending_pre_merge_tasks > 0) {
-      merge_state->pending_pre_merge_tasks--;
+    bool should_flush = false;
+    {
+      std::lock_guard<std::mutex> lock(merge_state->mutex);
+      if (merge_state->pending_pre_merge_tasks > 0) {
+        merge_state->pending_pre_merge_tasks--;
+      }
+      if (merge_state->draining && merge_state->pending_pre_merge_tasks == 0) {
+        merge_state->ready_for_sync_dispatch.store(true,
+                                                   std::memory_order_release);
+        if (!merge_state->flushed_after_merge) {
+          merge_state->flushed_after_merge = true;
+          should_flush = true;
+        }
+      }
     }
-    if (merge_state->draining && merge_state->pending_pre_merge_tasks == 0) {
-      merge_state->ready_for_sync_dispatch.store(true,
-                                                 std::memory_order_release);
+    if (should_flush && Dart_CurrentIsolate() == nullptr &&
+        fml::MessageLoop::IsInitializedForCurrentThread()) {
+      fml::MessageLoop::GetCurrent().RunExpiredTasksNow();
     }
   });
 }
@@ -934,11 +946,27 @@ void Shell::RunEngine(
               }
               if (run_result == flutter::Engine::RunStatus::Success) {
                 ui_runner->PostTask([merge_state]() {
-                  std::lock_guard<std::mutex> lock(merge_state->mutex);
-                  merge_state->draining = true;
-                  if (merge_state->pending_pre_merge_tasks == 0) {
-                    merge_state->ready_for_sync_dispatch.store(
-                        true, std::memory_order_release);
+                  bool should_flush = false;
+                  {
+                    std::lock_guard<std::mutex> lock(merge_state->mutex);
+                    merge_state->draining = true;
+                    if (merge_state->pending_pre_merge_tasks == 0) {
+                      merge_state->ready_for_sync_dispatch.store(
+                          true, std::memory_order_release);
+                      if (!merge_state->flushed_after_merge) {
+                        merge_state->flushed_after_merge = true;
+                        should_flush = true;
+                      }
+                    }
+                  }
+                  // RunFromLibrary() inside SetRootIsolateOwnerToCurrentThread
+                  // posted main()'s initial message after FlushTasks()
+                  // snapshotted `now`. Flush once here (after all pre-merge
+                  // tasks like locales/initialRoute) so main() and pre-runApp()
+                  // async I/O start before Choreographer#doFrame #1.
+                  if (should_flush && Dart_CurrentIsolate() == nullptr &&
+                      fml::MessageLoop::IsInitializedForCurrentThread()) {
+                    fml::MessageLoop::GetCurrent().RunExpiredTasksNow();
                   }
                 });
               }
@@ -1359,9 +1387,14 @@ void Shell::OnPlatformViewDestroyed() {
 
 // |PlatformView::Delegate|
 bool Shell::OnPlatformViewEnsureFrameSubmitted(
-    const fml::closure& flush_tasks) {
+    const fml::closure& flush_tasks,
+    bool* eligible_for_platform_drain) {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+
+  if (eligible_for_platform_drain) {
+    *eligible_for_platform_drain = false;
+  }
 
   switch (surface_frame_state_.load()) {
     case SurfaceFrameState::kNoSurface:
@@ -1396,10 +1429,16 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted(
     return false;
   }
 
+  // Prevent re-entrant flushing or platform-task draining if a flushed task
+  // re-enters EnsureFrameSubmitted().
+  if (flushing_for_ensure_frame_) {
+    return false;
+  }
+
   TRACE_EVENT0("flutter", "Shell::OnPlatformViewEnsureFrameSubmitted");
 
-  if (!flushing_for_ensure_frame_ && flush_tasks) {
-    auto weak_self = weak_factory_.GetWeakPtr();
+  auto weak_self = weak_factory_.GetWeakPtr();
+  if (flush_tasks) {
     flushing_for_ensure_frame_ = true;
     fml::ScopedCleanupClosure reset_flushing([weak_self]() {
       if (weak_self) {
@@ -1416,6 +1455,8 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted(
       flush_tasks();
       if (!weak_self || !engine_ ||
           surface_frame_state_.load() != SurfaceFrameState::kAwaitingFrame ||
+          !launch_merge_state_->ready_for_sync_dispatch.load(
+              std::memory_order_acquire) ||
           !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
           Dart_CurrentIsolate() != nullptr) {
         break;
@@ -1429,6 +1470,8 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted(
     }
     if (!engine_ ||
         surface_frame_state_.load() != SurfaceFrameState::kAwaitingFrame ||
+        !launch_merge_state_->ready_for_sync_dispatch.load(
+            std::memory_order_acquire) ||
         !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||
         Dart_CurrentIsolate() != nullptr) {
       return false;
@@ -1436,7 +1479,21 @@ bool Shell::OnPlatformViewEnsureFrameSubmitted(
   }
 
   engine_->BeginScheduledFrameNow();
-  return surface_frame_state_.load() == SurfaceFrameState::kFrameSubmitted;
+  if (!weak_self) {
+    return false;
+  }
+  if (surface_frame_state_.load() == SurfaceFrameState::kFrameSubmitted) {
+    return true;
+  }
+  if (eligible_for_platform_drain && engine_ &&
+      surface_frame_state_.load() == SurfaceFrameState::kAwaitingFrame &&
+      launch_merge_state_->ready_for_sync_dispatch.load(
+          std::memory_order_acquire) &&
+      task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() &&
+      Dart_CurrentIsolate() == nullptr) {
+    *eligible_for_platform_drain = true;
+  }
+  return false;
 }
 
 // |PlatformView::Delegate|

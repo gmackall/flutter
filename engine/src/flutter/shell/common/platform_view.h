@@ -117,7 +117,11 @@ class PlatformView {
     ///             the rendering surface was created.
     ///
     virtual bool OnPlatformViewEnsureFrameSubmitted(
-        const fml::closure& flush_tasks = {}) {
+        const fml::closure& flush_tasks = {},
+        bool* eligible_for_platform_drain = nullptr) {
+      if (eligible_for_platform_drain) {
+        *eligible_for_platform_drain = false;
+      }
       return false;
     }
 
@@ -676,7 +680,8 @@ class PlatformView {
   /// @return     Whether a frame has been submitted for rasterization since
   ///             the rendering surface was created.
   ///
-  bool EnsureFrameSubmitted(const fml::closure& flush_tasks = {});
+  bool EnsureFrameSubmitted(const fml::closure& flush_tasks = {},
+                            bool* eligible_for_platform_drain = nullptr);
 
   /// @brief  Used by embedders to notify the shell of a new non-implicit view.
   ///
