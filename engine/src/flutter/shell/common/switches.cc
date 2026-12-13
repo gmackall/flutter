@@ -3,8 +3,7 @@
 // found in the LICENSE file.
 
 #include <algorithm>
-#include <iomanip>
-#include <iostream>
+#include <cstdio>
 #include <iterator>
 #include <sstream>
 #include <string>
@@ -87,20 +86,19 @@ static std::unique_ptr<fml::Mapping> GetICUStaticMapping() {
 namespace flutter {
 
 void PrintUsage(const std::string& executable_name) {
-  std::cerr << std::endl << "  " << executable_name << std::endl << std::endl;
+  fprintf(stderr, "\n  %s\n\n", executable_name.c_str());
 
-  std::cerr << "Versions: " << std::endl << std::endl;
+  fprintf(stderr, "Versions: \n\n");
 
-  std::cerr << "Flutter Engine Version: " << GetFlutterEngineVersion()
-            << std::endl;
+  fprintf(stderr, "Flutter Engine Version: %s\n", GetFlutterEngineVersion());
 
-  std::cerr << "Flutter Content Hash: " << GetFlutterContentHash() << std::endl;
+  fprintf(stderr, "Flutter Content Hash: %s\n", GetFlutterContentHash());
 
-  std::cerr << "Skia Version: " << GetSkiaVersion() << std::endl;
+  fprintf(stderr, "Skia Version: %s\n", GetSkiaVersion());
 
-  std::cerr << "Dart Version: " << GetDartVersion() << std::endl << std::endl;
+  fprintf(stderr, "Dart Version: %s\n\n", GetDartVersion());
 
-  std::cerr << "Available Flags:" << std::endl;
+  fprintf(stderr, "Available Flags:\n");
 
   const uint32_t column_width = 80;
 
@@ -114,14 +112,15 @@ void PrintUsage(const std::string& executable_name) {
 
   const uint32_t help_width = column_width - max_width - 3;
 
-  std::cerr << std::string(column_width, '-') << std::endl;
+  const std::string separator(column_width, '-');
+  const std::string indent(max_width, ' ');
+  fprintf(stderr, "%s\n", separator.c_str());
   for (uint32_t i = 0; i < flags_count; i++) {
     auto desc = gSwitchDescs[i];
 
-    std::cerr << std::setw(max_width)
-              << std::string("--") +
-                     std::string{desc.flag.data(), desc.flag.size()}
-              << " : ";
+    const std::string flag =
+        std::string("--") + std::string{desc.flag.data(), desc.flag.size()};
+    fprintf(stderr, "%*s : ", static_cast<int>(max_width), flag.c_str());
 
     std::istringstream stream(desc.help);
     int32_t remaining = help_width;
@@ -130,17 +129,16 @@ void PrintUsage(const std::string& executable_name) {
     while (stream >> word && remaining > 0) {
       remaining -= (word.size() + 1);
       if (remaining <= 0) {
-        std::cerr << std::endl
-                  << std::string(max_width, ' ') << "   " << word << " ";
+        fprintf(stderr, "\n%s   %s ", indent.c_str(), word.c_str());
         remaining = help_width;
       } else {
-        std::cerr << word << " ";
+        fprintf(stderr, "%s ", word.c_str());
       }
     }
 
-    std::cerr << std::endl;
+    fprintf(stderr, "\n");
   }
-  std::cerr << std::string(column_width, '-') << std::endl;
+  fprintf(stderr, "%s\n", separator.c_str());
 }
 
 const std::string_view FlagForSwitch(Switch swtch) {
