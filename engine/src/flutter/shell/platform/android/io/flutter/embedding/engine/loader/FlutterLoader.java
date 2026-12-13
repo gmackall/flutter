@@ -145,6 +145,7 @@ public class FlutterLoader {
 
   @VisibleForTesting boolean initialized = false;
   private static final AtomicBoolean hardwareBufferPrewarmStarted = new AtomicBoolean(false);
+  @Nullable private static volatile Boolean cachedMoreThanTwoFastCores;
   private final Object initLock = new Object();
   private static final AtomicBoolean preDlopenPrefetchStarted = new AtomicBoolean(false);
   private static final long COLD_PAGE_CACHE_MIN_MAJOR_FAULTS = 4L;
@@ -1316,6 +1317,86 @@ public class FlutterLoader {
                 }
               }
             });
+  }
+
+  /**
+   * Returns whether the device exposes more than two non-LITTLE CPU cores, or a homogeneous or
+   * all-big topology whose minimum peak frequency is at least 2.8 GHz.
+   *
+   * <p>Used to avoid running heavy synchronous prewarm work concurrently with GPU context startup
+   * on 2+6 mid-range/budget SoCs where both compete for the only two fast cores.
+   */
+  public static boolean hasMoreThanTwoFastCores() {
+    final Boolean cached = cachedMoreThanTwoFastCores;
+    if (cached != null) {
+      return cached;
+    }
+    final int cpuCount = Runtime.getRuntime().availableProcessors();
+    if (cpuCount <= 2) {
+      cachedMoreThanTwoFastCores = false;
+      return false;
+    }
+    long minFreq = Long.MAX_VALUE;
+    long maxFreq = Long.MIN_VALUE;
+    final long[] freqs = new long[cpuCount];
+    int readable = 0;
+    final byte[] buf = new byte[32];
+    for (int i = 0; i < cpuCount; i++) {
+      long freq = -1;
+      try (FileInputStream fis =
+          new FileInputStream("/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq")) {
+        final int n = fis.read(buf);
+        long val = 0;
+        boolean sawDigit = false;
+        for (int j = 0; j < n; j++) {
+          final byte b = buf[j];
+          if (b >= '0' && b <= '9') {
+            val = val * 10 + (b - '0');
+            sawDigit = true;
+          } else if (sawDigit) {
+            break;
+          }
+        }
+        if (sawDigit && val > 0) {
+          freq = val;
+        }
+      } catch (IOException | SecurityException ignored) {
+      }
+      freqs[i] = freq;
+      if (freq > 0) {
+        readable++;
+        if (freq < minFreq) {
+          minFreq = freq;
+        }
+        if (freq > maxFreq) {
+          maxFreq = freq;
+        }
+      }
+    }
+    final boolean result;
+    if (readable <= 2) {
+      result = false;
+    } else if (maxFreq == minFreq || minFreq >= 2_800_000L) {
+      // Treat homogeneous topologies and all-big topologies (e.g., Snapdragon 8 Elite
+      // 2x4.47 GHz + 6x3.53 GHz) as having >2 fast cores; freqs[i] > minFreq alone
+      // misclassifies 2+6 all-big chips as having only 2 fast cores.
+      result = true;
+    } else {
+      int fastCount = 0;
+      for (int i = 0; i < cpuCount; i++) {
+        if (freqs[i] > minFreq) {
+          fastCount++;
+        }
+      }
+      result = fastCount > 2;
+    }
+    cachedMoreThanTwoFastCores = result;
+    return result;
+  }
+
+  @VisibleForTesting
+  public static void setMoreThanTwoFastCoresForTesting(@Nullable Boolean value) {
+    cachedMoreThanTwoFastCores = value;
   }
 
   /**

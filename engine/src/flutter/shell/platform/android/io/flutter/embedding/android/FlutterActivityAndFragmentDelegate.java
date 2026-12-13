@@ -37,6 +37,7 @@ import io.flutter.embedding.engine.FlutterEngineGroup;
 import io.flutter.embedding.engine.FlutterEngineGroupCache;
 import io.flutter.embedding.engine.FlutterShellArgs;
 import io.flutter.embedding.engine.dart.DartExecutor;
+import io.flutter.embedding.engine.loader.FlutterLoader;
 import io.flutter.embedding.engine.loader.FlutterStartupPrewarmer;
 import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener;
@@ -798,12 +799,47 @@ import java.util.List;
       return;
     }
     enablePreFirstFrameStartupOptimization();
-    // Post at the front of the main Looper queue so ActivityThread.handleResumeActivity()
+    // On devices with >2 fast cores, flush synchronously inside onPostResume() (strictly on the
+    // Android main thread, preserving full main-thread affinity) so Dart main() + single-pass
+    // Frame-1 build overlap HWUI RenderThread's CreateInstance/CreateDevice stall inside
+    // wm.addView(decor, l) rather than sleeping on RenderThread first and building Frame 1
+    // afterward. Skip the synchronous flush on 2+6 mid-range/budget SoCs where Frame-1 build
+    // contends with GPU context init for the only two fast cores and delays wm.addView(). Native
+    // bounds the initial kMergeAfterLaunch wait to 8 ms once per Shell; if Frame 1 has not
+    // committed yet (e.g. timeout or async main() awaiting a platform-channel reply), fall back to
+    // postAtFrontOfQueue.
+    if (FlutterLoader.hasMoreThanTwoFastCores()) {
+      boolean scheduledClear = false;
+      engine.getDartExecutor().setYieldPlatformMessagesToSyncBarrier(true);
+      try {
+        final boolean syncCommitted = engine.getRenderer().flushPrewarmFrameTasks();
+        if (syncCommitted && flutterEngine == engine) {
+          scheduledClear =
+              HandlerCompat.createAsyncHandler(Looper.getMainLooper())
+                  .postDelayed(
+                      () -> {
+                        if (engine.getDartExecutor() != null) {
+                          engine.getDartExecutor().setYieldPlatformMessagesToSyncBarrier(false);
+                        }
+                      },
+                      16);
+          if (scheduledClear) {
+            return;
+          }
+        }
+      } finally {
+        if (!scheduledClear && engine.getDartExecutor() != null) {
+          engine.getDartExecutor().setYieldPlatformMessagesToSyncBarrier(false);
+        }
+      }
+      if (flutterEngine != engine || engine.getDartExecutor() == null) {
+        return;
+      }
+    }
+    // Fallback: post at the front of the main Looper queue so ActivityThread.handleResumeActivity()
     // finishes wm.addView(decor, l) (and schedules the first Choreographer VSync) without
     // delay, then our flush runs immediately upon return—strictly ahead of ViewRootImpl's
-    // sync barrier and Choreographer#doFrame. This gives 1.ui the full wm.addView() window
-    // to finish isolate merge, builds Frame 1 in one uninterrupted pass, and overlaps
-    // GPURasterizer::Draw with ViewRootImpl.relayoutWindow().
+    // sync barrier and Choreographer#doFrame.
     new Handler(Looper.getMainLooper())
         .postAtFrontOfQueue(
             () -> {

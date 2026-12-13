@@ -984,6 +984,11 @@ class Shell final : public PlatformView::Delegate,
   // platform thread blocks on a synchronous platform->UI latch or tears down.
   std::shared_ptr<std::atomic<bool>> prewarm_present_ui_paused_ =
       std::make_shared<std::atomic<bool>>(false);
+  // Bounds the synchronous kMergeAfterLaunch wait inside
+  // OnPlatformViewFlushPrewarmFrameTasks to at most one attempt per Shell so
+  // onPostResume() can overlap Frame-1 build with RenderThread init without
+  // repeatedly blocking on subsequent fallback calls.
+  std::atomic<bool> prewarm_flush_waited_for_merge_{false};
 
   // For accessing the Shell via the raster thread, necessary for various
   // rasterizer callbacks.

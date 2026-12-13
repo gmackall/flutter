@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <chrono>
 #include <future>
 #include "fml/task_runner.h"
 #include "impeller/core/runtime_types.h"
@@ -986,15 +987,13 @@ void Shell::RunEngine(
             }
 
             if (merge_after_launch) {
-              {
-                std::lock_guard<std::mutex> lock(merge_state->mutex);
-                merge_state->completed = true;
-                merge_state->cv.notify_all();
-              }
               if (run_result == flutter::Engine::RunStatus::Success) {
                 // Runs on the platform thread after Merge(), after
                 // SetRootIsolateOwnerToCurrentThread(), after any pre-merge
                 // platform->UI tasks, and after main() has been dispatched.
+                // Queue before signalling `completed` so a waiter waking in
+                // OnPlatformViewFlushPrewarmFrameTasks() is guaranteed to drain
+                // this marker during its synchronous flush pass.
                 ui_runner->PostTask([merge_state]() {
                   std::lock_guard<std::mutex> lock(merge_state->mutex);
                   merge_state->draining = true;
@@ -1003,6 +1002,11 @@ void Shell::RunEngine(
                         true, std::memory_order_release);
                   }
                 });
+              }
+              {
+                std::lock_guard<std::mutex> lock(merge_state->mutex);
+                merge_state->completed = true;
+                merge_state->cv.notify_all();
               }
             }
 
@@ -1668,6 +1672,21 @@ bool Shell::OnPlatformViewFlushPrewarmFrameTasks(
       return true;
     }
     return false;
+  }
+
+  if (settings_.merged_platform_ui_thread ==
+          Settings::MergedPlatformUIThread::kMergeAfterLaunch &&
+      !task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() &&
+      Dart_CurrentIsolate() == nullptr &&
+      !prewarm_flush_waited_for_merge_.exchange(true,
+                                                std::memory_order_acq_rel)) {
+    TRACE_EVENT0("flutter", "Shell::WaitForLaunchMergeInPrewarmFlush");
+    std::unique_lock<std::mutex> lock(launch_merge_state_->mutex);
+    launch_merge_state_->cv.wait_for(
+        lock, std::chrono::milliseconds(8), [this]() {
+          return !launch_merge_state_->pending ||
+                 launch_merge_state_->completed;
+        });
   }
 
   if (!task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread() ||

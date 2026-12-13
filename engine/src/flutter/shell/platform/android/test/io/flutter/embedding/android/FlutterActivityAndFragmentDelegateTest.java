@@ -1939,6 +1939,48 @@ public class FlutterActivityAndFragmentDelegateTest {
 
   @Test
   public void onPostResume_flushesPrewarmFrameTasks() {
+    FlutterLoader.setMoreThanTwoFastCoresForTesting(true);
+    FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
+    when(mockFlutterEngine.getRenderer().isPrewarmSurfaceRequested()).thenReturn(true);
+    try (ActivityScenario<Activity> scenario = ActivityScenario.launch(Activity.class)) {
+      scenario.onActivity(
+          activity -> {
+            when(mockHost.getActivity()).thenReturn(activity);
+            delegate.onAttach(ctx);
+            delegate.onPostResume();
+            verify(mockFlutterEngine.getRenderer(), times(1)).flushPrewarmFrameTasks();
+            shadowOf(Looper.getMainLooper()).idle();
+            verify(mockFlutterEngine.getRenderer(), times(2)).flushPrewarmFrameTasks();
+          });
+    } finally {
+      FlutterLoader.setMoreThanTwoFastCoresForTesting(null);
+    }
+  }
+
+  @Test
+  public void onPostResume_skipsPostedFallbackWhenSyncPrewarmFlushCommits() {
+    FlutterLoader.setMoreThanTwoFastCoresForTesting(true);
+    FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
+    when(mockFlutterEngine.getRenderer().isPrewarmSurfaceRequested()).thenReturn(true);
+    when(mockFlutterEngine.getRenderer().flushPrewarmFrameTasks()).thenReturn(true);
+    try (ActivityScenario<Activity> scenario = ActivityScenario.launch(Activity.class)) {
+      scenario.onActivity(
+          activity -> {
+            when(mockHost.getActivity()).thenReturn(activity);
+            delegate.onAttach(ctx);
+            delegate.onPostResume();
+            verify(mockFlutterEngine.getRenderer(), times(1)).flushPrewarmFrameTasks();
+            shadowOf(Looper.getMainLooper()).idle();
+            verify(mockFlutterEngine.getRenderer(), times(1)).flushPrewarmFrameTasks();
+          });
+    } finally {
+      FlutterLoader.setMoreThanTwoFastCoresForTesting(null);
+    }
+  }
+
+  @Test
+  public void onPostResume_defersPrewarmFlushOnTwoFastCoreDevices() {
+    FlutterLoader.setMoreThanTwoFastCoresForTesting(false);
     FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
     when(mockFlutterEngine.getRenderer().isPrewarmSurfaceRequested()).thenReturn(true);
     try (ActivityScenario<Activity> scenario = ActivityScenario.launch(Activity.class)) {
@@ -1951,6 +1993,63 @@ public class FlutterActivityAndFragmentDelegateTest {
             shadowOf(Looper.getMainLooper()).idle();
             verify(mockFlutterEngine.getRenderer(), times(1)).flushPrewarmFrameTasks();
           });
+    } finally {
+      FlutterLoader.setMoreThanTwoFastCoresForTesting(null);
+    }
+  }
+
+  @Test
+  public void onPostResume_clearsYieldWhenCachedEngineDetachesAfterSyncCommit() {
+    FlutterLoader.setMoreThanTwoFastCoresForTesting(true);
+    when(mockHost.shouldDestroyEngineWithHost()).thenReturn(false);
+    FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
+    when(mockFlutterEngine.getRenderer().isPrewarmSurfaceRequested()).thenReturn(true);
+    when(mockFlutterEngine.getRenderer().flushPrewarmFrameTasks()).thenReturn(true);
+    try (ActivityScenario<Activity> scenario = ActivityScenario.launch(Activity.class)) {
+      scenario.onActivity(
+          activity -> {
+            when(mockHost.getActivity()).thenReturn(activity);
+            delegate.onAttach(ctx);
+            delegate.onPostResume();
+            delegate.onDetach();
+            delegate.release();
+            verify(mockFlutterEngine.getDartExecutor(), never())
+                .setYieldPlatformMessagesToSyncBarrier(false);
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16));
+            verify(mockFlutterEngine.getDartExecutor(), times(1))
+                .setYieldPlatformMessagesToSyncBarrier(false);
+          });
+    } finally {
+      FlutterLoader.setMoreThanTwoFastCoresForTesting(null);
+    }
+  }
+
+  @Test
+  public void onPostResume_clearsYieldWhenSyncFlushDetachesEngine() {
+    FlutterLoader.setMoreThanTwoFastCoresForTesting(true);
+    when(mockHost.shouldDestroyEngineWithHost()).thenReturn(false);
+    FlutterActivityAndFragmentDelegate delegate = new FlutterActivityAndFragmentDelegate(mockHost);
+    when(mockFlutterEngine.getRenderer().isPrewarmSurfaceRequested()).thenReturn(true);
+    when(mockFlutterEngine.getRenderer().flushPrewarmFrameTasks())
+        .thenAnswer(
+            invocation -> {
+              delegate.onDetach();
+              delegate.release();
+              return false;
+            });
+    try (ActivityScenario<Activity> scenario = ActivityScenario.launch(Activity.class)) {
+      scenario.onActivity(
+          activity -> {
+            when(mockHost.getActivity()).thenReturn(activity);
+            delegate.onAttach(ctx);
+            delegate.onPostResume();
+            verify(mockFlutterEngine.getDartExecutor(), times(1))
+                .setYieldPlatformMessagesToSyncBarrier(false);
+            shadowOf(Looper.getMainLooper()).idle();
+            verify(mockFlutterEngine.getRenderer(), times(1)).flushPrewarmFrameTasks();
+          });
+    } finally {
+      FlutterLoader.setMoreThanTwoFastCoresForTesting(null);
     }
   }
 
