@@ -92,11 +92,18 @@ abstract class AssetBundle {
     final ByteData data = await load(key);
     // 50 KB of data should take 2-3 ms to parse on a Moto G4, and about 400 μs
     // on a Pixel 4. On the web we can't bail to isolates, though...
-    if (data.lengthInBytes < 50 * 1024 || kIsWeb) {
+    // Before the first frame completes there is no active frame cadence to
+    // jank, whereas spawning a cold DartWorker isolate via compute() adds
+    // isolate bootstrap latency directly to startup; decode moderately sized
+    // assets (< 512 KB) inline during cold start, keeping the 50 KB isolate
+    // threshold after the first frame.
+    final int isolateThreshold =
+        servicesBindingIsBeforeFirstFrame ? 512 * 1024 : 50 * 1024;
+    if (data.lengthInBytes < isolateThreshold || kIsWeb) {
       return utf8.decode(Uint8List.sublistView(data));
     }
-    // For strings larger than 50 KB, run the computation in an isolate to
-    // avoid causing main thread jank.
+    // For strings larger than the threshold, run the computation in an isolate
+    // to avoid causing main thread jank.
     return compute(_utf8decode, data, debugLabel: 'UTF8 decode for "$key"');
   }
 

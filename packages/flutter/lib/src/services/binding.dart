@@ -74,6 +74,23 @@ mixin ServicesBinding on BindingBase, SchedulerBinding {
   static ServicesBinding get instance => BindingBase.checkInstance(_instance);
   static ServicesBinding? _instance;
 
+  bool _hasDrawnFirstFrame = false;
+
+  @override
+  void handleDrawFrame() {
+    try {
+      super.handleDrawFrame();
+    } finally {
+      _hasDrawnFirstFrame = true;
+    }
+  }
+
+  @override
+  void resetInternalState() {
+    super.resetInternalState();
+    _hasDrawnFirstFrame = false;
+  }
+
   /// The global singleton instance of [HardwareKeyboard], which can be used to
   /// query keyboard states.
   HardwareKeyboard get keyboard => _keyboard;
@@ -704,4 +721,13 @@ mixin SystemContextMenuClient {
 
   /// Called when a custom context menu action is triggered.
   void handleCustomContextMenuAction(String actionId);
+}
+
+/// Whether [ServicesBinding] has been initialized and has not yet completed
+/// its first [SchedulerBinding.handleDrawFrame].
+///
+/// Internal to `package:flutter/services.dart` (hidden from public exports).
+bool get servicesBindingIsBeforeFirstFrame {
+  final ServicesBinding? binding = ServicesBinding._instance;
+  return binding != null && !binding._hasDrawnFirstFrame;
 }
