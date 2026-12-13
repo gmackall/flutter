@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <unistd.h>
 #endif  // FML_OS_ANDROID
 
 #include <algorithm>
@@ -672,7 +673,17 @@ void ContextVK::Setup(DeviceSelection selection) {
   /// Setup the worker threads and the pipeline library.
   ///
   raster_message_loop_ = fml::ConcurrentMessageLoop::Create(
-      ChooseThreadCountForWorkers(std::thread::hardware_concurrency()));
+      ChooseThreadCountForWorkers(std::thread::hardware_concurrency()), []() {
+#ifdef FML_OS_ANDROID
+        // ContextVK::Setup runs on the raster thread, which is pinned to
+        // non-efficiency cores with display priority (-5). Reset worker
+        // affinity off the performance/prime cores and lower their priority so
+        // background PSO compilation never preempts the raster, UI, or HWUI
+        // RenderThread during startup or frame rendering.
+        fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
+        ::setpriority(PRIO_PROCESS, gettid(), 0);
+#endif  // FML_OS_ANDROID
+      });
 
   auto pipeline_library = std::shared_ptr<PipelineLibraryVK>(
       new PipelineLibraryVK(device_holder,                          //

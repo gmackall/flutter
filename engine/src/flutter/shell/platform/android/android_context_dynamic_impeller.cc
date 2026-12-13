@@ -28,6 +28,7 @@
 #include "flutter/fml/thread.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/impeller/base/validation.h"
+#include "flutter/impeller/entity/contents/content_context.h"
 #include "flutter/shell/platform/android/android_shell_holder.h"
 #include "flutter/shell/version/version.h"
 #include "shell/platform/android/android_rendering_selector.h"
@@ -550,10 +551,14 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
       }
     }
 
+    std::shared_ptr<impeller::Context> impeller_ctx_to_warm;
     PrewarmState& s = GetPrewarmState();
     {
       std::scoped_lock lock(s.mutex);
       if (!s.consumed_or_discarded) {
+        if (vk_ctx) {
+          impeller_ctx_to_warm = vk_ctx->GetImpellerContext();
+        }
         s.vk_context = std::move(vk_ctx);
         s.gl_context = std::move(gl_ctx);
         s.egl_display = std::move(egl_disp);
@@ -563,6 +568,13 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
       }
     }
     s.ready.Signal();
+
+    if (impeller_ctx_to_warm) {
+      impeller_ctx_to_warm->InitializeCommonlyUsedShadersIfNeeded();
+      impeller::ContentContext::WarmStartupManifestPipelines(
+          *impeller_ctx_to_warm);
+      impeller_ctx_to_warm.reset();
+    }
 
     if (backend_to_cache.has_value()) {
       fml::RequestAffinity(fml::CpuAffinity::kEfficiency);

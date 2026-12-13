@@ -31,7 +31,8 @@ class PipelineCompileQueueVulkan final
   static std::shared_ptr<PipelineCompileQueueVulkan> Create(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
       fml::closure on_all_jobs_drained = nullptr,
-      bool gate_normal_priority_until_released = false);
+      bool gate_normal_priority_until_released = false,
+      bool cold_cache = false);
 
   ~PipelineCompileQueueVulkan();
 
@@ -77,15 +78,20 @@ class PipelineCompileQueueVulkan final
                                        ComparableHash<PipelineDescriptor>,
                                        ComparableEqual<PipelineDescriptor>>;
 
-  static constexpr size_t kMaxNormalPriorityConcurrency = 2u;
+  static constexpr size_t kMaxNormalPriorityConcurrency = 4u;
+  static constexpr size_t kWarmPreFirstFrameNormalConcurrency = 2u;
+  static constexpr size_t kColdPreFirstFrameNormalConcurrency = 1u;
 
   explicit PipelineCompileQueueVulkan(
       std::shared_ptr<fml::BasicTaskRunner> worker_task_runner,
       fml::closure on_all_jobs_drained,
-      bool gate_normal_priority_until_released);
+      bool gate_normal_priority_until_released,
+      bool cold_cache);
 
   void DrainOneHighPriorityJob();
   void DrainNormalPriorityJobs();
+  size_t EffectiveMaxNormalPriorityConcurrencyLocked() const
+      IPLR_REQUIRES(mutex_);
   size_t ClaimNormalPriorityDrainersLocked() IPLR_REQUIRES(mutex_);
   void PostNormalPriorityDrainers(size_t count);
 
@@ -94,6 +100,7 @@ class PipelineCompileQueueVulkan final
 
   std::shared_ptr<fml::BasicTaskRunner> worker_task_runner_;
   fml::closure on_all_jobs_drained_;
+  const bool cold_cache_ = false;
   Mutex mutex_;
   JobMap high_priority_jobs_ IPLR_GUARDED_BY(mutex_);
   JobMap normal_priority_jobs_ IPLR_GUARDED_BY(mutex_);
@@ -101,6 +108,7 @@ class PipelineCompileQueueVulkan final
   size_t normal_priority_in_flight_ IPLR_GUARDED_BY(mutex_) = 0;
   size_t priorities_elevated_ IPLR_GUARDED_BY(mutex_) = 0;
   bool normal_priority_released_ IPLR_GUARDED_BY(mutex_) = true;
+  bool post_first_frame_ IPLR_GUARDED_BY(mutex_) = false;
 };
 
 }  // namespace impeller

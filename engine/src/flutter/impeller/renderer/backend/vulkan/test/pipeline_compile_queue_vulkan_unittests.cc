@@ -275,5 +275,178 @@ TEST(PipelineCompileQueueVulkanTest, DestructorFinishesPendingJobs) {
   EXPECT_EQ(executed, 1);
 }
 
+TEST(PipelineCompileQueueVulkanTest,
+     HighPriorityWaveCompletesBeforeLowPriorityWaveAndNotifiesDrained) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; });
+  ASSERT_NE(queue, nullptr);
+
+  std::vector<std::string> order;
+  for (int i = 0; i < 3; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("H" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&order, label = std::string(d.GetLabel())]() { order.push_back(label); },
+        /*low_priority=*/false));
+  }
+  for (int i = 0; i < 4; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("L" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&order, label = std::string(d.GetLabel())]() { order.push_back(label); },
+        /*low_priority=*/true));
+  }
+
+  runner->RunAll();
+  ASSERT_EQ(order.size(), 7u);
+  EXPECT_EQ(order[0], "H0");
+  EXPECT_EQ(order[1], "H1");
+  EXPECT_EQ(order[2], "H2");
+  EXPECT_EQ(order[3], "L0");
+  EXPECT_EQ(order[4], "L1");
+  EXPECT_EQ(order[5], "L2");
+  EXPECT_EQ(order[6], "L3");
+  EXPECT_EQ(drained_calls, 1);
+}
+
+TEST(PipelineCompileQueueVulkanTest,
+     PerformJobEagerlyStealsFromLowPriorityAndWakesWave2) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; });
+  ASSERT_NE(queue, nullptr);
+
+  PipelineDescriptor h0;
+  h0.SetLabel("H0");
+  PipelineDescriptor l0;
+  l0.SetLabel("L0");
+  PipelineDescriptor l1;
+  l1.SetLabel("L1");
+
+  std::vector<std::string> order;
+  ASSERT_TRUE(queue->PostJobForDescriptor(
+      h0, [&order]() { order.push_back("H0"); }, /*low_priority=*/false));
+  ASSERT_TRUE(queue->PostJobForDescriptor(
+      l0, [&order]() { order.push_back("L0"); }, /*low_priority=*/true));
+  ASSERT_TRUE(queue->PostJobForDescriptor(
+      l1, [&order]() { order.push_back("L1"); }, /*low_priority=*/true));
+
+  // Elevate L1 directly, then elevate H0 before runner drains.
+  queue->PerformJobEagerly(l1);
+  queue->PerformJobEagerly(h0);
+  runner->RunAll();
+
+  ASSERT_EQ(order.size(), 3u);
+  EXPECT_EQ(order[0], "L1");
+  EXPECT_EQ(order[1], "H0");
+  EXPECT_EQ(order[2], "L0");
+  EXPECT_EQ(drained_calls, 1);
+}
+
+TEST(PipelineCompileQueueVulkanTest,
+     ColdCacheWave2YieldsPerJobBeforeReleaseAndPromotesWithoutDoubleNotify) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; },
+      /*gate_normal_priority_until_released=*/false,
+      /*cold_cache=*/true);
+  ASSERT_NE(queue, nullptr);
+
+  std::vector<std::string> events;
+  for (int i = 0; i < 6; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("L" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&events, i]() { events.push_back("L" + std::to_string(i)); },
+        /*low_priority=*/true));
+  }
+
+  // Zero deferral: Wave 2 immediately posts 1 drainer before Frame 1.
+  // Queue an external worker task (e.g. swapchain prewarm) behind it and verify
+  // the cold Wave-2 drainer yields after 1 job so the external task runs next.
+  runner->PostTask([&events]() { events.push_back("PREWARM"); });
+  EXPECT_EQ(runner->RunAll(), 7u);
+  ASSERT_EQ(events.size(), 7u);
+  EXPECT_EQ(events[0], "L0");
+  EXPECT_EQ(events[1], "PREWARM");
+  EXPECT_EQ(events[6], "L5");
+  EXPECT_EQ(drained_calls, 1);
+
+  // Calling ReleaseNormalPriorityJobs after drain must not double-notify.
+  queue->ReleaseNormalPriorityJobs();
+  EXPECT_EQ(runner->RunAll(), 0u);
+  EXPECT_EQ(drained_calls, 1);
+}
+
+TEST(PipelineCompileQueueVulkanTest,
+     ColdCacheWave2PromotesFromOneToFourOnRelease) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; },
+      /*gate_normal_priority_until_released=*/false,
+      /*cold_cache=*/true);
+  ASSERT_NE(queue, nullptr);
+
+  int executed = 0;
+  for (int i = 0; i < 6; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("C" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&executed]() { executed++; }, /*low_priority=*/true));
+  }
+
+  // 1 drainer was already posted; ReleaseNormalPriorityJobs promotes 1 -> 4.
+  queue->ReleaseNormalPriorityJobs();
+  EXPECT_EQ(runner->RunAll(), 4u);
+  EXPECT_EQ(executed, 6);
+  EXPECT_EQ(drained_calls, 1);
+}
+
+TEST(PipelineCompileQueueVulkanTest,
+     WarmCacheWave2StartsAtConcurrencyTwoAndPromotesToFourOnRelease) {
+  auto runner = std::make_shared<CapturingTaskRunner>();
+  int drained_calls = 0;
+  auto queue = PipelineCompileQueueVulkan::Create(
+      runner, [&drained_calls]() { drained_calls++; },
+      /*gate_normal_priority_until_released=*/false,
+      /*cold_cache=*/false);
+  ASSERT_NE(queue, nullptr);
+
+  int executed = 0;
+  for (int i = 0; i < 6; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("W" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&executed]() { executed++; }, /*low_priority=*/true));
+  }
+
+  // Zero deferral: warm cache posts 2 normal drainers immediately (leaving 2
+  // io.workers free for swapchain prewarm before Frame 1).
+  EXPECT_EQ(runner->RunAll(), 2u);
+  EXPECT_EQ(executed, 6);
+  EXPECT_EQ(drained_calls, 1);
+
+  // Post-first-frame hint after drain must be a no-op with no second notify.
+  queue->ReleaseNormalPriorityJobs();
+  EXPECT_EQ(runner->RunAll(), 0u);
+  EXPECT_EQ(drained_calls, 1);
+
+  // Enqueue a second batch after release and verify full concurrency (4).
+  for (int i = 6; i < 12; ++i) {
+    PipelineDescriptor d;
+    d.SetLabel("W" + std::to_string(i));
+    ASSERT_TRUE(queue->PostJobForDescriptor(
+        d, [&executed]() { executed++; }, /*low_priority=*/true));
+  }
+  EXPECT_EQ(runner->RunAll(), 4u);
+  EXPECT_EQ(executed, 12);
+  EXPECT_EQ(drained_calls, 2);
+}
+
 }  // namespace testing
 }  // namespace impeller

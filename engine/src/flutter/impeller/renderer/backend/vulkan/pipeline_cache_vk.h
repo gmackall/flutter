@@ -29,6 +29,10 @@ class PipelineCacheVK {
 
   bool IsValid() const;
 
+  /// @brief Returns true if a non-empty persisted pipeline cache was
+  ///        successfully loaded from disk when this cache was constructed.
+  bool HadInitialCacheData() const;
+
   vk::UniquePipeline CreatePipeline(const vk::GraphicsPipelineCreateInfo& info);
 
   vk::UniquePipeline CreatePipeline(const vk::ComputePipelineCreateInfo& info);
@@ -54,6 +58,7 @@ class PipelineCacheVK {
   const fml::UniqueFD cache_directory_;
   vk::UniquePipelineCache cache_;
   bool is_valid_ = false;
+  bool had_initial_cache_data_ = false;
   Mutex persist_mutex_;
   size_t persisted_cache_size_ IPLR_GUARDED_BY(persist_mutex_) = 0u;
 
