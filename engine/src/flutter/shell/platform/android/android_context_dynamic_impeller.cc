@@ -551,12 +551,14 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
       }
     }
 
+    std::shared_ptr<AndroidContextVKImpeller> vk_ctx_to_warm;
     std::shared_ptr<impeller::Context> impeller_ctx_to_warm;
     PrewarmState& s = GetPrewarmState();
     {
       std::scoped_lock lock(s.mutex);
       if (!s.consumed_or_discarded) {
         if (vk_ctx) {
+          vk_ctx_to_warm = vk_ctx;
           impeller_ctx_to_warm = vk_ctx->GetImpellerContext();
         }
         s.vk_context = std::move(vk_ctx);
@@ -575,6 +577,7 @@ void AndroidContextDynamicImpeller::PrewarmImpellerContext(
           *impeller_ctx_to_warm);
       impeller_ctx_to_warm.reset();
     }
+    vk_ctx_to_warm.reset();
 
     if (backend_to_cache.has_value()) {
       fml::RequestAffinity(fml::CpuAffinity::kEfficiency);
