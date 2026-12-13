@@ -347,7 +347,7 @@ TEST(PipelineCompileQueueVulkanTest,
 }
 
 TEST(PipelineCompileQueueVulkanTest,
-     ColdCacheWave2YieldsPerJobBeforeReleaseAndPromotesWithoutDoubleNotify) {
+     ColdCacheWave2PopsTailYieldsPerJobAndLeavesHeadStealableBeforeRelease) {
   auto runner = std::make_shared<CapturingTaskRunner>();
   int drained_calls = 0;
   auto queue = PipelineCompileQueueVulkan::Create(
@@ -356,24 +356,35 @@ TEST(PipelineCompileQueueVulkanTest,
       /*cold_cache=*/true);
   ASSERT_NE(queue, nullptr);
 
+  std::vector<PipelineDescriptor> descs;
   std::vector<std::string> events;
   for (int i = 0; i < 6; ++i) {
     PipelineDescriptor d;
     d.SetLabel("L" + std::to_string(i));
+    descs.push_back(d);
     ASSERT_TRUE(queue->PostJobForDescriptor(
         d, [&events, i]() { events.push_back("L" + std::to_string(i)); },
         /*low_priority=*/true));
   }
 
   // Zero deferral: Wave 2 immediately posts 1 drainer before Frame 1.
-  // Queue an external worker task (e.g. swapchain prewarm) behind it and verify
-  // the cold Wave-2 drainer yields after 1 job so the external task runs next.
-  runner->PostTask([&events]() { events.push_back("PREWARM"); });
-  EXPECT_EQ(runner->RunAll(), 7u);
+  // Queue an external task (e.g. swapchain prewarm + Frame-1 steal of L0)
+  // behind it: the cold pre-F1 drainer must pop from the tail (L5), yield so
+  // the external task runs next, and leave head-of-Wave-2 (L0, e.g. kTexture)
+  // queued so 1.raster can steal it via PerformJobEagerly().
+  runner->PostTask([&events, &queue, &descs]() {
+    events.push_back("PREWARM");
+    queue->PerformJobEagerly(descs[0]);
+  });
+  EXPECT_EQ(runner->RunAll(), 6u);
   ASSERT_EQ(events.size(), 7u);
-  EXPECT_EQ(events[0], "L0");
+  EXPECT_EQ(events[0], "L5");
   EXPECT_EQ(events[1], "PREWARM");
-  EXPECT_EQ(events[6], "L5");
+  EXPECT_EQ(events[2], "L0");
+  EXPECT_EQ(events[3], "L4");
+  EXPECT_EQ(events[4], "L3");
+  EXPECT_EQ(events[5], "L2");
+  EXPECT_EQ(events[6], "L1");
   EXPECT_EQ(drained_calls, 1);
 
   // Calling ReleaseNormalPriorityJobs after drain must not double-notify.
@@ -383,7 +394,7 @@ TEST(PipelineCompileQueueVulkanTest,
 }
 
 TEST(PipelineCompileQueueVulkanTest,
-     ColdCacheWave2PromotesFromOneToFourOnRelease) {
+     ColdCacheWave2PromotesFromOneToFourAndDrainsHeadFirstOnRelease) {
   auto runner = std::make_shared<CapturingTaskRunner>();
   int drained_calls = 0;
   auto queue = PipelineCompileQueueVulkan::Create(
@@ -392,18 +403,23 @@ TEST(PipelineCompileQueueVulkanTest,
       /*cold_cache=*/true);
   ASSERT_NE(queue, nullptr);
 
-  int executed = 0;
+  std::vector<std::string> order;
   for (int i = 0; i < 6; ++i) {
     PipelineDescriptor d;
     d.SetLabel("C" + std::to_string(i));
     ASSERT_TRUE(queue->PostJobForDescriptor(
-        d, [&executed]() { executed++; }, /*low_priority=*/true));
+        d, [&order, i]() { order.push_back("C" + std::to_string(i)); },
+        /*low_priority=*/true));
   }
 
-  // 1 drainer was already posted; ReleaseNormalPriorityJobs promotes 1 -> 4.
+  // 1 drainer was already posted; ReleaseNormalPriorityJobs promotes 1 -> 4
+  // and switches to head-first draining so kTexture (C0) compiles first.
   queue->ReleaseNormalPriorityJobs();
   EXPECT_EQ(runner->RunAll(), 4u);
-  EXPECT_EQ(executed, 6);
+  ASSERT_EQ(order.size(), 6u);
+  EXPECT_EQ(order[0], "C0");
+  EXPECT_EQ(order[1], "C1");
+  EXPECT_EQ(order[5], "C5");
   EXPECT_EQ(drained_calls, 1);
 }
 

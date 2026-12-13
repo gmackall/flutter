@@ -15,6 +15,7 @@
 #include "flutter/fml/closure.h"
 #include "flutter/fml/message_loop.h"
 #include "flutter/fml/message_loop_task_queues.h"
+#include "flutter/shell/version/version.h"
 #include "fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/core/formats.h"
@@ -203,7 +204,11 @@ uint64_t ComputeStartupCapsFingerprint(const Context& context) {
   fp = (fp << 1) | (caps.SupportsFramebufferFetch() ? 1ull : 0ull);
   fp = (fp << 1) | (caps.SupportsDecalSamplerAddressMode() ? 1ull : 0ull);
   fp = (fp << 1) | (context.GetFlags().use_sdfs ? 1ull : 0ull);
-  return Fnv1aMixU64(kStartupSchemaHash, fp);
+  uint64_t hash = Fnv1aMixU64(kStartupSchemaHash, fp);
+  if (const char* engine_version = flutter::GetFlutterEngineVersion()) {
+    hash = Fnv1aMixString(hash, engine_version);
+  }
+  return hash;
 }
 
 std::vector<std::pair<uint16_t, uint64_t>> ParseStartupManifest(
