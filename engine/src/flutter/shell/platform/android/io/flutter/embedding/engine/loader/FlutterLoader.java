@@ -1144,7 +1144,7 @@ public class FlutterLoader {
     prefetchHwuiShaderCaches(appContext);
     // 6. Remainder of Band 1 hot .text prefix (skipping .eh_frame completely).
     if (textSize > ctorChunk) {
-      final long hotTextMax = 2688L * 1024L;
+      final long hotTextMax = 3072L * 1024L;
       prefetchFileRange(
           raf,
           baseOff,
