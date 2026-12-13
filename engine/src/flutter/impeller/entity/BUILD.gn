@@ -267,7 +267,10 @@ impeller_component("entity") {
     "//third_party/abseil-cpp/absl/hash",
   ]
 
-  deps = [ "//flutter/fml" ]
+  deps = [
+    "//flutter/fml",
+    "//flutter/shell/version",
+  ]
   defines = [ "_USE_MATH_DEFINES" ]
 }
 

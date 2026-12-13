@@ -4,6 +4,8 @@
 
 #include "impeller/renderer/backend/vulkan/pipeline_compile_queue_vulkan.h"
 
+#include <iterator>
+
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/closure.h"
 #include "flutter/fml/cpu_affinity.h"
@@ -11,8 +13,8 @@
 #include "flutter/fml/trace_event.h"
 
 #ifdef FML_OS_ANDROID
+#include <cerrno>
 #include <sys/resource.h>
-#include <unistd.h>
 #endif  // FML_OS_ANDROID
 
 namespace impeller {
@@ -35,8 +37,12 @@ class ScopedWave2WorkerScheduling {
 #ifdef FML_OS_ANDROID
     if (mode_ == Wave2WorkerSchedulingMode::kColdPreFirstFrame) {
       fml::RequestAffinity(fml::CpuAffinity::kEfficiency);
-      if (CanRestoreNiceZero()) {
-        if (::setpriority(PRIO_PROCESS, gettid(), 10) == 0) {
+      errno = 0;
+      const int prev_nice = ::getpriority(PRIO_PROCESS, 0);
+      if (errno == 0 && prev_nice >= -20 && prev_nice < 10 &&
+          CanRestoreNice(prev_nice)) {
+        if (::setpriority(PRIO_PROCESS, 0, 10) == 0) {
+          previous_nice_ = prev_nice;
           lowered_nice_ = true;
         }
       }
@@ -55,7 +61,7 @@ class ScopedWave2WorkerScheduling {
     }
 #ifdef FML_OS_ANDROID
     if (lowered_nice_) {
-      ::setpriority(PRIO_PROCESS, gettid(), 0);
+      ::setpriority(PRIO_PROCESS, 0, previous_nice_);
     }
     fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
 #endif  // FML_OS_ANDROID
@@ -63,14 +69,15 @@ class ScopedWave2WorkerScheduling {
 
  private:
 #ifdef FML_OS_ANDROID
-  static bool CanRestoreNiceZero() {
-    static const bool can_restore = []() {
+  static bool CanRestoreNice(int target_nice) {
+    static const rlim_t kNiceLimit = []() -> rlim_t {
       struct rlimit rl {};
-      return ::getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur >= 20u;
+      return ::getrlimit(RLIMIT_NICE, &rl) == 0 ? rl.rlim_cur : 0u;
     }();
-    return can_restore;
+    return kNiceLimit >= static_cast<rlim_t>(20 - target_nice);
   }
 
+  int previous_nice_ = 0;
   bool lowered_nice_ = false;
 #endif  // FML_OS_ANDROID
   const Wave2WorkerSchedulingMode mode_ = Wave2WorkerSchedulingMode::kDefault;
@@ -225,11 +232,21 @@ void PipelineCompileQueueVulkan::DrainNormalPriorityJobs() {
           notify_drained = true;
         }
       } else {
-        auto it = normal_priority_jobs_.begin();
+        // When cold-caching before Frame 1 on the throttled efficiency lane,
+        // pop from the tail of Wave 2 (rare filter/blend pipelines) so common
+        // head-of-Wave-2 pipelines such as kTexture (used by Opacity/saveLayer/
+        // ShaderMask and Frame-2 images) remain queued where 1.raster can steal
+        // them immediately via PerformJobEagerly() instead of waiting behind a
+        // little-core nice +10 compile — and then compile first at full speed
+        // as soon as Frame 1 promotes Wave 2.
+        const bool use_cold_pre_first_frame = cold_cache_ && !post_first_frame_;
+        auto it = use_cold_pre_first_frame
+                      ? std::prev(normal_priority_jobs_.end())
+                      : normal_priority_jobs_.begin();
         job = std::move(it->second);
         normal_priority_jobs_.erase(it);
         if (cold_cache_) {
-          if (!post_first_frame_) {
+          if (use_cold_pre_first_frame) {
             scheduling_mode = Wave2WorkerSchedulingMode::kColdPreFirstFrame;
             yield_after_job = true;
           } else {
