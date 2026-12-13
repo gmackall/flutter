@@ -431,6 +431,8 @@ class ContextVK final : public Context,
       std::make_shared<std::once_flag>();
   std::shared_ptr<std::once_flag> prewarm_transfer_pipelines_flag_ =
       std::make_shared<std::once_flag>();
+  std::shared_ptr<std::atomic<bool>> warmup_barrier_armed_ =
+      std::make_shared<std::atomic<bool>>(false);
   std::unique_ptr<DriverInfoVK> driver_info_;
   std::unique_ptr<DebugReportVK> debug_report_;
   std::shared_ptr<Allocator> allocator_;

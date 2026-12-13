@@ -397,4 +397,16 @@ void PipelineLibraryVK::ReleaseLowPriorityCompiles() {
   }
 }
 
+void PipelineLibraryVK::SetWarmupBarrier() {
+  if (compile_queue_) {
+    compile_queue_->SetWarmupBarrier();
+  }
+}
+
+void PipelineLibraryVK::ReleaseWarmupBarrier() {
+  if (compile_queue_) {
+    compile_queue_->ReleaseWarmupBarrier();
+  }
+}
+
 }  // namespace impeller
