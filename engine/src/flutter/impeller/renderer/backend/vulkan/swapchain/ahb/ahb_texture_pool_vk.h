@@ -5,6 +5,7 @@
 #ifndef FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SWAPCHAIN_AHB_AHB_TEXTURE_POOL_VK_H_
 #define FLUTTER_IMPELLER_RENDERER_BACKEND_VULKAN_SWAPCHAIN_AHB_AHB_TEXTURE_POOL_VK_H_
 
+#include <atomic>
 #include <deque>
 #include <memory>
 
@@ -114,6 +115,7 @@ class AHBTexturePoolVK
 
  private:
   struct PrewarmSlot {
+    std::atomic<bool> claimed{false};
     fml::ManualResetWaitableEvent ready;
     std::shared_ptr<AHBTextureSourceVK> texture;
   };

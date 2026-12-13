@@ -37,7 +37,8 @@ AHBTexturePoolVK::PoolEntry AHBTexturePoolVK::Pop() {
     }
     prewarm_slot = std::move(in_flight_prewarm_);
   }
-  if (prewarm_slot) {
+  if (prewarm_slot &&
+      prewarm_slot->claimed.exchange(true, std::memory_order_acq_rel)) {
     prewarm_slot->ready.Wait();
     if (prewarm_slot->texture) {
       return PoolEntry{std::move(prewarm_slot->texture)};
@@ -71,8 +72,10 @@ void AHBTexturePoolVK::PrewarmAsync() {
        signal = fml::ScopedCleanupClosure([slot]() {
          slot->ready.Signal();
        })]() mutable {
-        if (auto self = weak_self.lock()) {
-          slot->texture = self->CreateTexture();
+        if (!slot->claimed.exchange(true, std::memory_order_acq_rel)) {
+          if (auto self = weak_self.lock()) {
+            slot->texture = self->CreateTexture();
+          }
         }
       }));
 }
