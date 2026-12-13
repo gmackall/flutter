@@ -83,8 +83,8 @@ class FastSkUnicode final : public SkUnicode {
   ~FastSkUnicode() override = default;
 
   static SkUnicode* GetIcuDelegate() {
-    static const sk_sp<SkUnicode> kIcu = SkUnicodes::ICU::Make();
-    return kIcu.get();
+    static const auto* kIcu = new sk_sp<SkUnicode>(SkUnicodes::ICU::Make());
+    return kIcu->get();
   }
 
   SkString toUpper(const SkString& str) override {
@@ -323,8 +323,9 @@ class FastSkUnicode final : public SkUnicode {
 }  // namespace
 
 sk_sp<SkUnicode> GetSharedFastSkUnicode() {
-  static const sk_sp<SkUnicode> kInstance = sk_make_sp<FastSkUnicode>();
-  return kInstance;
+  static const auto* kInstance =
+      new sk_sp<SkUnicode>(sk_make_sp<FastSkUnicode>());
+  return *kInstance;
 }
 
 void WarmUpSharedUnicodeBreakIterators() {

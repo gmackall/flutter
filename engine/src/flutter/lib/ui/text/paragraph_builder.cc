@@ -157,8 +157,9 @@ void DecodeStringListInto(Dart_Handle list_handle,
     return;
   }
   intptr_t length = 0;
-  Dart_ListLength(list_handle, &length);
-  if (length <= 0) {
+  Dart_Handle len_result = Dart_ListLength(list_handle, &length);
+  FML_DCHECK(!Dart_IsError(len_result));
+  if (Dart_IsError(len_result) || length <= 0) {
     return;
   }
   out.reserve(static_cast<size_t>(length));
@@ -172,6 +173,9 @@ void DecodeStringListInto(Dart_Handle list_handle,
   }
   Dart_Handle result = Dart_ListGetRange(list_handle, 0, length, items);
   FML_DCHECK(!Dart_IsError(result));
+  if (Dart_IsError(result)) {
+    return;
+  }
   for (intptr_t i = 0; i < length; ++i) {
     out.emplace_back(tonic::DartConverter<std::string>::FromDart(items[i]));
   }
