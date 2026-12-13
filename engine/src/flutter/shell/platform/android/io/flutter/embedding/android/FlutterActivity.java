@@ -600,6 +600,8 @@ public class FlutterActivity extends Activity
   @VisibleForTesting protected FlutterActivityAndFragmentDelegate delegate;
 
   @NonNull private LifecycleRegistry lifecycle;
+  private boolean hasCachedMetaData;
+  @Nullable private Bundle cachedMetaData;
 
   public FlutterActivity() {
     lifecycle = new LifecycleRegistry(this);
@@ -1365,9 +1367,13 @@ public class FlutterActivity extends Activity
    */
   @Nullable
   protected Bundle getMetaData() throws PackageManager.NameNotFoundException {
-    ActivityInfo activityInfo =
-        getPackageManager().getActivityInfo(getComponentName(), PackageManager.GET_META_DATA);
-    return activityInfo != null ? activityInfo.metaData : null;
+    if (!hasCachedMetaData) {
+      ActivityInfo activityInfo =
+          getPackageManager().getActivityInfo(getComponentName(), PackageManager.GET_META_DATA);
+      cachedMetaData = activityInfo != null ? activityInfo.metaData : null;
+      hasCachedMetaData = true;
+    }
+    return cachedMetaData;
   }
 
   @Nullable

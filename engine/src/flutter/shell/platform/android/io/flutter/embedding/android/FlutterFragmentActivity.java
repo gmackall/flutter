@@ -369,6 +369,8 @@ public class FlutterFragmentActivity extends FragmentActivity
   }
 
   @Nullable private FlutterFragment flutterFragment;
+  private boolean hasCachedMetaData;
+  @Nullable private Bundle cachedMetaData;
 
   @Override
   protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -807,9 +809,13 @@ public class FlutterFragmentActivity extends FragmentActivity
   /** Retrieves the meta data specified in the AndroidManifest.xml. */
   @Nullable
   protected Bundle getMetaData() throws PackageManager.NameNotFoundException {
-    ActivityInfo activityInfo =
-        getPackageManager().getActivityInfo(getComponentName(), PackageManager.GET_META_DATA);
-    return activityInfo != null ? activityInfo.metaData : null;
+    if (!hasCachedMetaData) {
+      ActivityInfo activityInfo =
+          getPackageManager().getActivityInfo(getComponentName(), PackageManager.GET_META_DATA);
+      cachedMetaData = activityInfo != null ? activityInfo.metaData : null;
+      hasCachedMetaData = true;
+    }
+    return cachedMetaData;
   }
 
   /**

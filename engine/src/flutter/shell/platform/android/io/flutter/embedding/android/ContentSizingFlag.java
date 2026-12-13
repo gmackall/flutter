@@ -9,7 +9,9 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.PackageManager.NameNotFoundException;
 import android.os.Bundle;
+import io.flutter.FlutterInjector;
 import io.flutter.Log;
+import io.flutter.embedding.engine.loader.FlutterLoader;
 
 class ContentSizingFlag {
 
@@ -25,14 +27,19 @@ class ContentSizingFlag {
     // Ensure that the context is actually the application context.
     final Context appContext = context.getApplicationContext();
     Bundle metaData = null;
-    try {
-      ApplicationInfo applicationInfo =
-          appContext
-              .getPackageManager()
-              .getApplicationInfo(appContext.getPackageName(), PackageManager.GET_META_DATA);
-      metaData = applicationInfo.metaData;
-    } catch (NameNotFoundException ex) {
-      Log.e(TAG, "Could not get metadata", ex);
+    final FlutterLoader loader = FlutterInjector.instance().flutterLoader();
+    if (loader.hasApplicationMetaData()) {
+      metaData = loader.getApplicationMetaData();
+    } else {
+      try {
+        ApplicationInfo applicationInfo =
+            appContext
+                .getPackageManager()
+                .getApplicationInfo(appContext.getPackageName(), PackageManager.GET_META_DATA);
+        metaData = applicationInfo.metaData;
+      } catch (NameNotFoundException ex) {
+        Log.e(TAG, "Could not get metadata", ex);
+      }
     }
     return metaData != null ? metaData.getBoolean(ENABLE_CONTENT_SIZING, DEFAULT) : DEFAULT;
   }

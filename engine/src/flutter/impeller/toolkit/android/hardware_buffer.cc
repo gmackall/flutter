@@ -57,11 +57,11 @@ bool HardwareBufferDescriptor::IsAllocatable() const {
 HardwareBuffer::HardwareBuffer(HardwareBufferDescriptor descriptor)
     : descriptor_(descriptor),
       android_descriptor_(ToAHardwareBufferDesc(descriptor_)) {
-  if (!descriptor_.IsAllocatable()) {
-    VALIDATION_LOG << "The hardware buffer descriptor is not allocatable.";
+  const auto& proc_table = GetProcTable();
+  if (!proc_table.AHardwareBuffer_allocate) {
+    VALIDATION_LOG << "AHardwareBuffer_allocate is not available.";
     return;
   }
-  const auto& proc_table = GetProcTable();
 
   AHardwareBuffer* buffer = nullptr;
   if (auto result =

@@ -388,7 +388,7 @@ class RenderParagraph extends RenderBox
     PlaceholderSpan.placeholderCodeUnit,
   );
 
-  final TextPainter _textPainter;
+  TextPainter _textPainter;
 
   // Currently, computing min/max intrinsic width/height will destroy state
   // inside the painter. Instead of calling _layout again to get back the correct
@@ -397,8 +397,11 @@ class RenderParagraph extends RenderBox
   // TODO(abarth): Make computing the min/max intrinsic width/height a
   //  non-destructive operation.
   TextPainter? _textIntrinsicsCache;
+  bool _textPainterNeedsInitialLayout = true;
+  bool _intrinsicsUpToDate = false;
 
   TextPainter get _textIntrinsics {
+    _intrinsicsUpToDate = true;
     return (_textIntrinsicsCache ??= TextPainter())
       ..text = _textPainter.text
       ..textAlign = _textPainter.textAlign
@@ -426,16 +429,20 @@ class RenderParagraph extends RenderBox
         return;
       case RenderComparison.metadata:
         _textPainter.text = value;
+        _intrinsicsUpToDate = false;
         _cachedCombinedSemanticsInfos = null;
         markNeedsSemanticsUpdate();
       case RenderComparison.paint:
         _textPainter.text = value;
+        _intrinsicsUpToDate = false;
         _cachedAttributedLabels = null;
         _cachedCombinedSemanticsInfos = null;
         markNeedsPaint();
         markNeedsSemanticsUpdate();
       case RenderComparison.layout:
         _textPainter.text = value;
+        _intrinsicsUpToDate = false;
+        _textPainterNeedsInitialLayout = true;
         _overflowShader = null;
         _cachedAttributedLabels = null;
         _cachedCombinedSemanticsInfos = null;
@@ -580,6 +587,7 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.textAlign = value;
+    _intrinsicsUpToDate = false;
     markNeedsPaint();
   }
 
@@ -601,6 +609,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.textDirection = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     markNeedsLayout();
   }
 
@@ -632,6 +642,8 @@ class RenderParagraph extends RenderBox
     }
     _overflow = value;
     _textPainter.ellipsis = value == TextOverflow.ellipsis ? _kEllipsis : null;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     markNeedsLayout();
   }
 
@@ -666,6 +678,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.textScaler = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _overflowShader = null;
     markNeedsLayout();
   }
@@ -702,6 +716,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.maxLines = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _overflowShader = null;
     markNeedsLayout();
   }
@@ -721,6 +737,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.locale = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _overflowShader = null;
     markNeedsLayout();
   }
@@ -734,6 +752,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.strutStyle = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _overflowShader = null;
     markNeedsLayout();
   }
@@ -746,6 +766,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.textWidthBasis = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _overflowShader = null;
     markNeedsLayout();
   }
@@ -758,6 +780,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.textHeightBehavior = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _overflowShader = null;
     markNeedsLayout();
   }
@@ -770,6 +794,8 @@ class RenderParagraph extends RenderBox
       return;
     }
     _textPainter.hyphens = value;
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _overflowShader = null;
     // The rendered hyphen doesn't change where lines break, but it makes its
     // line wider, which changes the paragraph's longest line and so its size
@@ -899,7 +925,10 @@ class RenderParagraph extends RenderBox
   @override
   void systemFontsDidChange() {
     super.systemFontsDidChange();
+    _intrinsicsUpToDate = false;
+    _textPainterNeedsInitialLayout = true;
     _textPainter.markNeedsLayout();
+    _textIntrinsicsCache?.markNeedsLayout();
   }
 
   // Placeholder dimensions representing the sizes of child inline widgets.
@@ -914,9 +943,19 @@ class RenderParagraph extends RenderBox
   }
 
   void _layoutTextWithConstraints(BoxConstraints constraints) {
+    if (_textPainterNeedsInitialLayout &&
+        _intrinsicsUpToDate &&
+        _textIntrinsicsCache != null &&
+        (_placeholderDimensions == null || _placeholderDimensions!.isEmpty)) {
+      final TextPainter adopted = _textIntrinsicsCache!;
+      _textIntrinsicsCache = _textPainter;
+      _textPainter = adopted;
+      _intrinsicsUpToDate = false;
+    }
     _textPainter
       ..setPlaceholderDimensions(_placeholderDimensions)
       ..layout(minWidth: constraints.minWidth, maxWidth: _adjustMaxWidth(constraints.maxWidth));
+    _textPainterNeedsInitialLayout = false;
   }
 
   @override

@@ -200,9 +200,14 @@ class Typography with Diagnosticable {
     final Color light = colorScheme.brightness == Brightness.light
         ? colorScheme.surface
         : colorScheme.onSurface;
-    return base.copyWith(
-      black: base.black.apply(displayColor: dark, bodyColor: dark, decorationColor: dark),
-      white: base.white.apply(displayColor: light, bodyColor: light, decorationColor: light),
+    return Typography._lazyApply(
+      base.black,
+      dark,
+      base.white,
+      light,
+      base.englishLike,
+      base.dense,
+      base.tall,
     );
   }
 
@@ -227,7 +232,24 @@ class Typography with Diagnosticable {
     return Typography._(blackResolved, whiteResolved, englishLike, dense, tall);
   }
 
-  const Typography._(this.black, this.white, this.englishLike, this.dense, this.tall);
+  Typography._(this._baseBlack, this._baseWhite, this.englishLike, this.dense, this.tall)
+    : _blackColor = null,
+      _whiteColor = null;
+
+  Typography._lazyApply(
+    this._baseBlack,
+    this._blackColor,
+    this._baseWhite,
+    this._whiteColor,
+    this.englishLike,
+    this.dense,
+    this.tall,
+  );
+
+  final TextTheme _baseBlack;
+  final Color? _blackColor;
+  final TextTheme _baseWhite;
+  final Color? _whiteColor;
 
   /// A Material Design text theme with dark glyphs.
   ///
@@ -238,7 +260,13 @@ class Typography with Diagnosticable {
   ///
   /// The [englishLike], [dense], and [tall] text theme's provide locale-specific
   /// geometry.
-  final TextTheme black;
+  late final TextTheme black = _blackColor == null
+      ? _baseBlack
+      : _baseBlack.apply(
+          displayColor: _blackColor,
+          bodyColor: _blackColor,
+          decorationColor: _blackColor,
+        );
 
   /// A Material Design text theme with light glyphs.
   ///
@@ -249,7 +277,13 @@ class Typography with Diagnosticable {
   ///
   /// The [englishLike], [dense], and [tall] text theme's provide locale-specific
   /// geometry.
-  final TextTheme white;
+  late final TextTheme white = _whiteColor == null
+      ? _baseWhite
+      : _baseWhite.apply(
+          displayColor: _whiteColor,
+          bodyColor: _whiteColor,
+          decorationColor: _whiteColor,
+        );
 
   /// Defines text geometry for `ScriptCategory.englishLike` scripts, such as
   /// English, French, Russian, etc.

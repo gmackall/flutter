@@ -779,6 +779,20 @@ public class FlutterLoader {
     return enableSoftwareRendering;
   }
 
+  /** Returns whether application manifest metadata was already cached during initialization. */
+  public boolean hasApplicationMetaData() {
+    return flutterApplicationInfo != null && flutterApplicationInfo.hasApplicationMetaData;
+  }
+
+  /**
+   * Returns the cached application manifest metadata bundle loaded during {@link
+   * #startInitialization}, or {@code null} if unavailable.
+   */
+  @Nullable
+  public Bundle getApplicationMetaData() {
+    return hasApplicationMetaData() ? flutterApplicationInfo.applicationMetaData : null;
+  }
+
   /**
    * Returns the canonical path to the AOT shared library that the engine will use to load the
    * application's Dart code if it lives within a path we consider safe, which is a path within the
