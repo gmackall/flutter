@@ -72,6 +72,21 @@ class PipelineCompileQueueVulkan final
   ///
   void ReleaseNormalPriorityJobs();
 
+  //----------------------------------------------------------------------------
+  /// @brief      Holds asynchronous worker dispatch of queued compile jobs
+  ///             until |ReleaseWarmupBarrier| is called (for example, while the
+  ///             default compatible render pass is warming), preventing sibling
+  ///             workers from parking behind the in-flight render pass creation.
+  ///             Synchronous |PerformJobEagerly| bypasses this barrier.
+  ///
+  void SetWarmupBarrier();
+
+  //----------------------------------------------------------------------------
+  /// @brief      Releases the warmup barrier set by |SetWarmupBarrier| and
+  ///             dispatches any queued jobs onto the worker task runner.
+  ///
+  void ReleaseWarmupBarrier();
+
  private:
   using JobMap = absl::linked_hash_map<PipelineDescriptor,
                                        fml::closure,
@@ -109,6 +124,7 @@ class PipelineCompileQueueVulkan final
   size_t priorities_elevated_ IPLR_GUARDED_BY(mutex_) = 0;
   bool normal_priority_released_ IPLR_GUARDED_BY(mutex_) = true;
   bool post_first_frame_ IPLR_GUARDED_BY(mutex_) = false;
+  bool warmup_barrier_active_ IPLR_GUARDED_BY(mutex_) = false;
 };
 
 }  // namespace impeller

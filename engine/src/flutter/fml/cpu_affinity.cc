@@ -62,6 +62,12 @@ CPUSpeedTracker::CPUSpeedTracker(std::vector<CpuIndexAndSpeed> data)
     } else {
       not_efficiency_.push_back(data.index);
     }
+    if (data.speed > min_speed_value && data.speed < max_speed_value) {
+      balanced_.push_back(data.index);
+    }
+  }
+  if (balanced_.size() < 2u) {
+    balanced_ = not_performance_;
   }
 
   valid_ = true;
@@ -82,6 +88,8 @@ const std::vector<size_t>& CPUSpeedTracker::GetIndices(
       return not_performance_;
     case CpuAffinity::kNotEfficiency:
       return not_efficiency_;
+    case CpuAffinity::kBalanced:
+      return balanced_;
   }
 }
 

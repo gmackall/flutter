@@ -30,6 +30,11 @@ enum class CpuAffinity {
 
   /// @brief Request affinity for all non-efficiency cores.
   kNotEfficiency,
+
+  /// @brief Request affinity for mid-tier cores (neither performance nor
+  ///        efficiency) when at least two exist, falling back to
+  ///        kNotPerformance otherwise.
+  kBalanced,
 };
 
 /// @brief Request count of efficiency cores.
@@ -84,6 +89,7 @@ class CPUSpeedTracker {
   std::vector<size_t> performance_;
   std::vector<size_t> not_performance_;
   std::vector<size_t> not_efficiency_;
+  std::vector<size_t> balanced_;
 };
 
 /// @note Visible for testing.

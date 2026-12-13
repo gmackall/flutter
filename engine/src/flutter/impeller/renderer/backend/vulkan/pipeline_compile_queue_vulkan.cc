@@ -144,6 +144,7 @@ bool PipelineCompileQueueVulkan::PostJobForDescriptor(
   }
 
   bool inserted = false;
+  bool should_post = false;
   {
     Lock lock(mutex_);
     // If already queued at low priority, promote it to high priority.
@@ -152,6 +153,7 @@ bool PipelineCompileQueueVulkan::PostJobForDescriptor(
       normal_priority_jobs_.erase(normal_it);
     }
     inserted = high_priority_jobs_.insert({desc, job}).second;
+    should_post = inserted && !warmup_barrier_active_;
   }
 
   if (!inserted) {
@@ -165,11 +167,13 @@ bool PipelineCompileQueueVulkan::PostJobForDescriptor(
     return true;
   }
 
-  worker_task_runner_->PostTask([weak_queue = weak_from_this()]() {
-    if (auto queue = weak_queue.lock()) {
-      queue->DrainOneHighPriorityJob();
-    }
-  });
+  if (should_post) {
+    worker_task_runner_->PostTask([weak_queue = weak_from_this()]() {
+      if (auto queue = weak_queue.lock()) {
+        queue->DrainOneHighPriorityJob();
+      }
+    });
+  }
   return true;
 }
 
@@ -178,6 +182,9 @@ void PipelineCompileQueueVulkan::DrainOneHighPriorityJob() {
   size_t drainers_to_post = 0u;
   {
     Lock lock(mutex_);
+    if (warmup_barrier_active_) {
+      return;
+    }
     if (high_priority_jobs_.empty()) {
       if (high_priority_in_flight_ == 0u && !normal_priority_jobs_.empty()) {
         drainers_to_post = ClaimNormalPriorityDrainersLocked();
@@ -317,7 +324,7 @@ size_t PipelineCompileQueueVulkan::EffectiveMaxNormalPriorityConcurrencyLocked()
 
 size_t PipelineCompileQueueVulkan::ClaimNormalPriorityDrainersLocked() {
   const size_t max_concurrency = EffectiveMaxNormalPriorityConcurrencyLocked();
-  if (!normal_priority_released_ ||
+  if (warmup_barrier_active_ || !normal_priority_released_ ||
       normal_priority_in_flight_ >= max_concurrency ||
       normal_priority_jobs_.empty()) {
     return 0u;
@@ -351,6 +358,35 @@ void PipelineCompileQueueVulkan::ReleaseNormalPriorityJobs() {
   if (notify_drained && on_all_jobs_drained_) {
     on_all_jobs_drained_();
   }
+}
+
+void PipelineCompileQueueVulkan::SetWarmupBarrier() {
+  Lock lock(mutex_);
+  warmup_barrier_active_ = true;
+}
+
+void PipelineCompileQueueVulkan::ReleaseWarmupBarrier() {
+  size_t high_to_post = 0u;
+  size_t normal_to_post = 0u;
+  {
+    Lock lock(mutex_);
+    if (!warmup_barrier_active_) {
+      return;
+    }
+    warmup_barrier_active_ = false;
+    high_to_post = high_priority_jobs_.size();
+    if (high_to_post == 0u && high_priority_in_flight_ == 0u) {
+      normal_to_post = ClaimNormalPriorityDrainersLocked();
+    }
+  }
+  for (size_t i = 0; i < high_to_post; ++i) {
+    worker_task_runner_->PostTask([weak_queue = weak_from_this()]() {
+      if (auto queue = weak_queue.lock()) {
+        queue->DrainOneHighPriorityJob();
+      }
+    });
+  }
+  PostNormalPriorityDrainers(normal_to_post);
 }
 
 void PipelineCompileQueueVulkan::PostNormalPriorityDrainers(size_t count) {

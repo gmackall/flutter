@@ -152,8 +152,11 @@ bool RuntimeEffectContents::BootstrapShader(
     return false;
   }
   ContentContextOptions options;
-  options.color_attachment_pixel_format =
-      renderer.GetContext()->GetCapabilities()->GetDefaultColorFormat();
+  const auto& caps = renderer.GetContext()->GetCapabilities();
+  options.sample_count = caps->SupportsOffscreenMSAA() ? SampleCount::kCount4
+                                                       : SampleCount::kCount1;
+  options.depth_compare = CompareFunction::kGreaterEqual;
+  options.color_attachment_pixel_format = caps->GetDefaultColorFormat();
   CreatePipeline(renderer, options, /*async=*/true);
   return true;
 }

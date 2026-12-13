@@ -30,8 +30,10 @@
 #include <string>
 #include <vector>
 
+#include "flutter/fml/closure.h"
 #include "flutter/fml/cpu_affinity.h"
 #include "flutter/fml/hash_combine.h"
+#include "flutter/fml/make_copyable.h"
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/validation.h"
 #include "impeller/renderer/backend/vulkan/allocator_vk.h"
@@ -535,6 +537,35 @@ absl::StatusOr<ContextVK::DeviceSelection> ContextVK::SelectDevice(
   };
 }
 
+namespace {
+
+// Temporarily steers an io.worker thread onto mid-tier cores (when >= 2 exist,
+// else kNotPerformance) so one-shot Vulkan driver meta-shader warmup avoids
+// little-core slowdowns without competing with the main thread on prime cores.
+class ScopedBalancedWorkerAffinity {
+ public:
+  explicit ScopedBalancedWorkerAffinity(bool enabled) : enabled_(enabled) {
+#ifdef FML_OS_ANDROID
+    if (enabled_) {
+      fml::RequestAffinity(fml::CpuAffinity::kBalanced);
+    }
+#endif  // FML_OS_ANDROID
+  }
+
+  ~ScopedBalancedWorkerAffinity() {
+#ifdef FML_OS_ANDROID
+    if (enabled_) {
+      fml::RequestAffinity(fml::CpuAffinity::kNotPerformance);
+    }
+#endif  // FML_OS_ANDROID
+  }
+
+ private:
+  [[maybe_unused]] const bool enabled_;
+};
+
+}  // namespace
+
 void ContextVK::Setup(DeviceSelection selection) {
   TRACE_EVENT0("impeller", "ContextVK::Setup");
 
@@ -775,6 +806,13 @@ void ContextVK::Setup(DeviceSelection selection) {
   ///
   SetDebugName(GetDevice(), device_holder_->device.get(), "ImpellerDevice");
 
+  // Begin warming the onscreen MSAA render pass into RenderPassCacheVK
+  // immediately after device setup (arming the Mali warmup barrier before
+  // returning so queued async pipeline compiles wait for it) so Mali's internal
+  // tile-readback shader compilation overlaps with Activity/Dart startup and
+  // finishes before ContentContext pipeline creation and Frame 1 draw.
+  InitializeCommonlyUsedShadersIfNeeded();
+
   if (driver_info_ && driver_info_->GetVendor() == VendorVK::kARM &&
       raster_message_loop_) {
     raster_message_loop_->GetTaskRunner()->PostTask(
@@ -783,15 +821,10 @@ void ContextVK::Setup(DeviceSelection selection) {
           if (!context) {
             return;
           }
+          ScopedBalancedWorkerAffinity balanced_affinity(/*enabled=*/true);
           context->PrewarmTransferPipelinesIfNeeded();
         });
   }
-
-  // Begin warming the onscreen MSAA render pass into RenderPassCacheVK
-  // immediately after device setup so Mali's internal tile-readback shader
-  // compilation overlaps with Activity/Dart startup and finishes before
-  // ContentContext pipeline creation and Frame 1 GPURasterizer::Draw.
-  InitializeCommonlyUsedShadersIfNeeded();
 }
 
 void ContextVK::SetOffscreenFormat(PixelFormat pixel_format) {
@@ -1146,9 +1179,32 @@ void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
     return;
   }
   std::call_once(*init_commonly_used_shaders_flag_, [this]() {
+    // Mali compiles internal tile meta-shaders lazily inside vkCreateRenderPass
+    // (~3x slower on efficiency cores than mid-tier cores). Gate async pipeline
+    // compiles until the onscreen MSAA render pass finishes warming and steer
+    // warmup tasks onto mid-tier cores on ARM Mali only, avoiding adding queue
+    // barriers or affinity changes on Adreno/PowerVR/Xclipse.
+    const bool is_arm =
+        driver_info_ && driver_info_->GetVendor() == VendorVK::kARM;
+    const bool run_async = raster_message_loop_ != nullptr;
+    std::weak_ptr<PipelineLibraryVK> weak_library;
+    fml::ScopedCleanupClosure release_barrier;
+    if (run_async && is_arm && pipeline_library_) {
+      pipeline_library_->SetWarmupBarrier();
+      weak_library = pipeline_library_;
+      release_barrier = fml::ScopedCleanupClosure([weak_library]() {
+        if (auto lib = weak_library.lock()) {
+          lib->ReleaseWarmupBarrier();
+        }
+      });
+    }
     auto warm_task = [device_holder = device_holder_,
                       caps = device_capabilities_,
-                      cache = render_pass_cache_]() {
+                      cache = render_pass_cache_,
+                      weak_library = std::move(weak_library),
+                      use_balanced = run_async && is_arm,
+                      release_barrier = std::move(release_barrier)]() mutable {
+      ScopedBalancedWorkerAffinity balanced_affinity(use_balanced);
       TRACE_EVENT0("impeller", "WarmCommonlyUsedRenderPass");
       const PixelFormat color_format = caps->GetDefaultColorFormat();
       const PixelFormat depth_stencil_format =
@@ -1179,10 +1235,14 @@ void ContextVK::InitializeCommonlyUsedShadersIfNeeded() const {
       }
       (void)cache->GetOrCreate(device_holder, builder,
                                "PrewarmedOnscreenMSAARenderPass");
+      if (auto lib = weak_library.lock()) {
+        lib->ReleaseWarmupBarrier();
+      }
     };
 
-    if (raster_message_loop_) {
-      raster_message_loop_->GetTaskRunner()->PostTask(std::move(warm_task));
+    if (run_async) {
+      raster_message_loop_->GetTaskRunner()->PostTask(
+          fml::MakeCopyable(std::move(warm_task)));
     } else {
       warm_task();
     }
