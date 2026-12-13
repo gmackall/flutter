@@ -1134,13 +1134,10 @@ config("optimize_max") {
 config("default_optimization") {
 }
 
+# Intentionally empty on Android. Hot code is selected per function at LTO link
+# time from a profile (see //flutter/shell/platform/android:flutter_shell_native
+# and hot_functions_arm64.rsp) instead of compiling whole targets with -O2.
 config("optimize_speed") {
-  if (!is_debug && is_clang && is_android) {
-    cflags = [
-      "-O2",
-      "-mno-outline",
-    ]
-  }
 }
 
 # Symbols ----------------------------------------------------------------------
