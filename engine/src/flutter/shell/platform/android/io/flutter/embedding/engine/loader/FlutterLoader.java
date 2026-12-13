@@ -370,6 +370,7 @@ public class FlutterLoader {
                 flutterJNI.updateRefreshRate();
                 executorService.execute(
                     () -> {
+                      hasMoreThanTwoFastCores();
                       final int prevFontPriority = Process.getThreadPriority(Process.myTid());
                       try {
                         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
