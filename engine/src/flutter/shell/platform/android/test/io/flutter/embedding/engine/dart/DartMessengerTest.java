@@ -344,4 +344,38 @@ public class DartMessengerTest {
       assertEquals((int) ints.get(i), ints.get(i + 1) - 1);
     }
   }
+  @Test
+  public void lazyChannelHandlerMaterializesAndDispatchesMessage() {
+    final FlutterJNI fakeFlutterJni = mock(FlutterJNI.class);
+    final DartMessenger messenger = new DartMessenger(fakeFlutterJni);
+    final String channel = "flutter/lazy_test";
+    final boolean[] materialized = {false};
+    final boolean[] handled = {false};
+
+    DartExecutor.LazyChannelHandler lazyHandler =
+        incomingChannel -> {
+          if (channel.equals(incomingChannel)) {
+            materialized[0] = true;
+            messenger.setMessageHandler(
+                channel,
+                (message, reply) -> {
+                  handled[0] = true;
+                  ByteBuffer resp = ByteBuffer.allocateDirect(2);
+                  resp.put("ok".getBytes());
+                  reply.reply(resp);
+                });
+          }
+        };
+    messenger.addLazyChannelHandler(lazyHandler);
+
+    final ByteBuffer message = ByteBuffer.allocateDirect(4);
+    messenger.handleMessageFromDart(channel, message, /*replyId=*/ 7, /*messageData=*/ 42);
+    shadowMainLooper().idle();
+
+    assertTrue(materialized[0]);
+    assertTrue(handled[0]);
+    verify(fakeFlutterJni, never()).invokePlatformMessageEmptyResponseCallback(7);
+    verify(fakeFlutterJni).invokePlatformMessageResponseCallback(eq(7), any(ByteBuffer.class), eq(2));
+    verify(fakeFlutterJni).cleanupMessageData(42);
+  }
 }

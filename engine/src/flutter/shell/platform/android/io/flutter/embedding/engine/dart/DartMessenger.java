@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -62,6 +63,18 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
       new WeakHashMap<TaskQueue, DartMessengerTaskQueue>();
 
   @NonNull private TaskQueueFactory taskQueueFactory;
+
+  @NonNull
+  private final CopyOnWriteArrayList<DartExecutor.LazyChannelHandler> lazyChannelHandlers =
+      new CopyOnWriteArrayList<>();
+
+  void addLazyChannelHandler(@NonNull DartExecutor.LazyChannelHandler handler) {
+    lazyChannelHandlers.addIfAbsent(handler);
+  }
+
+  void removeLazyChannelHandler(@NonNull DartExecutor.LazyChannelHandler handler) {
+    lazyChannelHandlers.remove(handler);
+  }
 
   DartMessenger(@NonNull FlutterJNI flutterJNI, @NonNull TaskQueueFactory taskQueueFactory) {
     this.flutterJNI = flutterJNI;
@@ -308,9 +321,34 @@ class DartMessenger implements BinaryMessenger, PlatformMessageHandler {
     Runnable myRunnable =
         () -> {
           TraceSection.endAsyncSection("PlatformChannel ScheduleHandler on " + channel, replyId);
+          HandlerInfo resolvedHandler = handlerInfo;
+          if (resolvedHandler == null && !lazyChannelHandlers.isEmpty()) {
+            for (DartExecutor.LazyChannelHandler lazyHandler : lazyChannelHandlers) {
+              lazyHandler.ensureChannelRegistered(channel);
+            }
+            synchronized (handlersLock) {
+              resolvedHandler = messageHandlers.get(channel);
+            }
+            if (resolvedHandler != null && resolvedHandler.taskQueue != null) {
+              final HandlerInfo bgHandler = resolvedHandler;
+              bgHandler.taskQueue.dispatch(
+                  () -> {
+                    try (TraceSection e =
+                        TraceSection.scoped("DartMessenger#handleMessageFromDart on " + channel)) {
+                      invokeHandler(bgHandler, message, replyId);
+                      if (message != null && message.isDirect()) {
+                        message.limit(0);
+                      }
+                    } finally {
+                      flutterJNI.cleanupMessageData(messageData);
+                    }
+                  });
+              return;
+            }
+          }
           try (TraceSection e =
               TraceSection.scoped("DartMessenger#handleMessageFromDart on " + channel)) {
-            invokeHandler(handlerInfo, message, replyId);
+            invokeHandler(resolvedHandler, message, replyId);
             if (message != null && message.isDirect()) {
               // This ensures that if a user retains an instance to the ByteBuffer and it
               // happens to be direct they will get a deterministic error.

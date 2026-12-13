@@ -219,7 +219,8 @@ public class FlutterLoader {
 
       final DisplayManager dm =
           (DisplayManager) appContext.getSystemService(Context.DISPLAY_SERVICE);
-      VsyncWaiter waiter = VsyncWaiter.getInstance(dm, flutterJNI);
+      VsyncWaiter waiter =
+          VsyncWaiter.getInstance(dm, flutterJNI, -1.0f, /*deferDisplayListener=*/ true);
       waiter.init();
 
       final long startTimestampMillis = initStartTimestampMillis;

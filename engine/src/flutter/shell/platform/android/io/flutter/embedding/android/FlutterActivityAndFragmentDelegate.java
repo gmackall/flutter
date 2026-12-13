@@ -96,6 +96,8 @@ import java.util.List;
   @VisibleForTesting @Nullable FlutterView flutterView;
   @Nullable private PlatformPlugin platformPlugin;
   @Nullable private SensitiveContentPlugin sensitiveContentPlugin;
+  @Nullable private DartExecutor.LazyChannelHandler sensitiveContentLazyHandler;
+  private boolean sensitiveContentDeferred = false;
   @VisibleForTesting @Nullable OnPreDrawListener activePreDrawListener;
   private boolean isFlutterEngineFromHost;
   private boolean isFlutterUiDisplayed;
@@ -116,8 +118,15 @@ import java.util.List;
           isFirstFrameRendered = true;
           warmUpDeferred = false;
           final PlatformPlugin plugin = platformPlugin;
-          if (plugin != null) {
-            new Handler(Looper.getMainLooper()).post(plugin::flushPendingTaskDescription);
+          if (plugin != null || sensitiveContentDeferred) {
+            new Handler(Looper.getMainLooper())
+                .post(
+                    () -> {
+                      if (plugin != null) {
+                        plugin.flushPendingTaskDescription();
+                      }
+                      ensureSensitiveContentPlugin();
+                    });
           }
         }
 
@@ -155,6 +164,8 @@ import java.util.List;
     this.flutterView = null;
     this.platformPlugin = null;
     this.sensitiveContentPlugin = null;
+    this.sensitiveContentLazyHandler = null;
+    this.sensitiveContentDeferred = false;
   }
 
   /**
@@ -243,13 +254,26 @@ import java.util.List;
     final Activity hostActivity = host.getActivity();
     platformPlugin = host.providePlatformPlugin(hostActivity, flutterEngine);
     final FlutterRenderer renderer = flutterEngine != null ? flutterEngine.getRenderer() : null;
-    if (platformPlugin != null
-        && !isFirstFrameRendered
-        && renderer != null
-        && !renderer.isDisplayingFlutterUi()) {
+    final boolean deferPreFirstFrame =
+        !isFirstFrameRendered && renderer != null && !renderer.isDisplayingFlutterUi();
+    if (platformPlugin != null && deferPreFirstFrame) {
       platformPlugin.setDeferTaskDescriptionUntilFirstFrame(true);
     }
-    sensitiveContentPlugin = host.provideSensitiveContentPlugin(hostActivity, flutterEngine);
+    if (deferPreFirstFrame
+        && flutterEngine != null
+        && flutterEngine.getDartExecutor() != null) {
+      sensitiveContentDeferred = true;
+      sensitiveContentLazyHandler =
+          channel -> {
+            if ("flutter/sensitivecontent".equals(channel)) {
+              ensureSensitiveContentPlugin();
+            }
+          };
+      flutterEngine.getDartExecutor().addLazyChannelHandler(sensitiveContentLazyHandler);
+    } else {
+      sensitiveContentDeferred = false;
+      sensitiveContentPlugin = host.provideSensitiveContentPlugin(hostActivity, flutterEngine);
+    }
 
     host.configureFlutterEngine(flutterEngine);
     isAttached = true;
@@ -860,6 +884,13 @@ import java.util.List;
       platformPlugin.destroy();
       platformPlugin = null;
     }
+    if (sensitiveContentLazyHandler != null
+        && flutterEngine != null
+        && flutterEngine.getDartExecutor() != null) {
+      flutterEngine.getDartExecutor().removeLazyChannelHandler(sensitiveContentLazyHandler);
+      sensitiveContentLazyHandler = null;
+    }
+    sensitiveContentDeferred = false;
     if (sensitiveContentPlugin != null) {
       sensitiveContentPlugin.destroy();
       sensitiveContentPlugin = null;
@@ -881,6 +912,23 @@ import java.util.List;
     }
 
     isAttached = false;
+  }
+
+  private void ensureSensitiveContentPlugin() {
+    if (!sensitiveContentDeferred) {
+      return;
+    }
+    sensitiveContentDeferred = false;
+    if (sensitiveContentLazyHandler != null
+        && flutterEngine != null
+        && flutterEngine.getDartExecutor() != null) {
+      flutterEngine.getDartExecutor().removeLazyChannelHandler(sensitiveContentLazyHandler);
+      sensitiveContentLazyHandler = null;
+    }
+    if (sensitiveContentPlugin == null && host != null && flutterEngine != null) {
+      sensitiveContentPlugin =
+          host.provideSensitiveContentPlugin(host.getActivity(), flutterEngine);
+    }
   }
 
   /**

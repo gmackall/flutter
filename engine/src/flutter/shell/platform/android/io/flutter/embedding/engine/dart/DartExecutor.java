@@ -192,6 +192,25 @@ public class DartExecutor implements BinaryMessenger {
   }
 
   /**
+   * Callback invoked on the main thread when a message arrives from Dart on a channel that has no
+   * registered handler yet, allowing lazily initialized system channels and plugins to register
+   * on-demand before dispatch.
+   */
+  public interface LazyChannelHandler {
+    void ensureChannelRegistered(@NonNull String channel);
+  }
+
+  /** Registers a lazy channel initializer for incoming Dart platform messages. */
+  public void addLazyChannelHandler(@NonNull LazyChannelHandler handler) {
+    dartMessenger.addLazyChannelHandler(handler);
+  }
+
+  /** Unregisters a previously registered lazy channel initializer. */
+  public void removeLazyChannelHandler(@NonNull LazyChannelHandler handler) {
+    dartMessenger.removeLazyChannelHandler(handler);
+  }
+
+  /**
    * Returns a {@link BinaryMessenger} that can be used to send messages to, and receive messages
    * from, Dart code that this {@code DartExecutor} is executing.
    */
