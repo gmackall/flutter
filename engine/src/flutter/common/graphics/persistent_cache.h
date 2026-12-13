@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 
 #include "flutter/assets/asset_manager.h"
 #include "flutter/fml/macros.h"
@@ -153,8 +154,10 @@ class PersistentCache : public GrContextOptions::PersistentCache {
   static std::atomic<bool> strategy_set_;
 
   const bool is_read_only_;
-  const std::shared_ptr<fml::UniqueFD> cache_directory_;
-  const std::shared_ptr<fml::UniqueFD> sksl_cache_directory_;
+  const std::string cache_base_path_snapshot_;
+  mutable std::once_flag cache_dirs_once_;
+  mutable std::shared_ptr<fml::UniqueFD> cache_directory_;
+  mutable std::shared_ptr<fml::UniqueFD> sksl_cache_directory_;
   mutable std::mutex worker_task_runners_mutex_;
   std::multiset<fml::RefPtr<fml::TaskRunner>> worker_task_runners_;
 
@@ -165,6 +168,7 @@ class PersistentCache : public GrContextOptions::PersistentCache {
                             const std::string& file_name,
                             bool need_key);
 
+  void EnsureCacheDirectoriesInitialized() const;
   bool IsValid() const;
 
   explicit PersistentCache(bool read_only = false);

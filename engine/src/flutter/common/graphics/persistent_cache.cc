@@ -73,6 +73,7 @@ PersistentCache* PersistentCache::GetCacheForProcess() {
 void PersistentCache::ResetCacheForProcess() {
   std::scoped_lock lock(instance_mutex_);
   gPersistentCache.reset(new PersistentCache(gIsReadOnly));
+  gPersistentCache->EnsureCacheDirectoriesInitialized();
   strategy_set_ = false;
 }
 
@@ -85,6 +86,7 @@ bool PersistentCache::Purge() {
   // file system modifications would happen on that single thread to avoid
   // racing.
   FML_CHECK(GetWorkerTaskRunner());
+  EnsureCacheDirectoriesInitialized();
 
   std::promise<bool> removed;
   GetWorkerTaskRunner()->PostTask([&removed,
@@ -278,19 +280,25 @@ std::vector<PersistentCache::SkSLCache> PersistentCache::LoadSkSLs() const {
 }
 
 PersistentCache::PersistentCache(bool read_only)
-    : is_read_only_(read_only),
-      cache_directory_(MakeCacheDirectory(cache_base_path_, read_only, false)),
-      sksl_cache_directory_(
-          MakeCacheDirectory(cache_base_path_, read_only, true)) {
-  if (!IsValid()) {
-    FML_LOG(WARNING) << "Could not acquire the persistent cache directory. "
-                        "Caching of GPU resources on disk is disabled.";
-  }
-}
+    : is_read_only_(read_only), cache_base_path_snapshot_(cache_base_path_) {}
 
 PersistentCache::~PersistentCache() = default;
 
+void PersistentCache::EnsureCacheDirectoriesInitialized() const {
+  std::call_once(cache_dirs_once_, [this]() {
+    cache_directory_ =
+        MakeCacheDirectory(cache_base_path_snapshot_, is_read_only_, false);
+    sksl_cache_directory_ =
+        MakeCacheDirectory(cache_base_path_snapshot_, is_read_only_, true);
+    if (!(cache_directory_ && cache_directory_->is_valid())) {
+      FML_LOG(WARNING) << "Could not acquire the persistent cache directory. "
+                          "Caching of GPU resources on disk is disabled.";
+    }
+  });
+}
+
 bool PersistentCache::IsValid() const {
+  EnsureCacheDirectoriesInitialized();
   return cache_directory_ && cache_directory_->is_valid();
 }
 
