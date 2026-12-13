@@ -135,7 +135,9 @@ void Animator::BeginFrame(
       frame_timings_recorder_->GetVsyncTargetTime();
   dart_frame_deadline_ = frame_target_time.ToEpochDelta();
   uint64_t frame_number = frame_timings_recorder_->GetFrameNumber();
+  in_begin_frame_ = true;
   delegate_.OnAnimatorBeginFrame(frame_target_time, frame_number);
+  in_begin_frame_ = false;
 }
 
 void Animator::EndFrame() {
@@ -156,11 +158,12 @@ void Animator::EndFrame() {
         frame_timings_recorder_->GetVsyncTargetTime());
 
     // Commit the pending continuation.
-    if (!producer_continuation_) {
+    if (!producer_continuation_ && !in_begin_frame_) {
       // Warm-up frames render without a preceding BeginFrame, so no
       // continuation was acquired yet. Acquire one when the pipeline is empty
       // so the warm-up frame commits immediately without waiting for the next
-      // VSync.
+      // VSync. Gate on !in_begin_frame_ so duplicate Render() calls within an
+      // active OnAnimatorBeginFrame() remain ignored after the first flush.
       producer_continuation_ = layer_tree_pipeline_->ProduceIfEmpty();
     }
     std::vector<std::unique_ptr<LayerTreeTask>> layer_tree_task_list;

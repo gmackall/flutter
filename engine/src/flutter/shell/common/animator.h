@@ -145,6 +145,7 @@ class Animator final {
   FramePipeline::ProducerContinuation producer_continuation_;
   bool regenerate_layer_trees_ = false;
   bool frame_scheduled_ = false;
+  bool in_begin_frame_ = false;
   std::deque<uint64_t> trace_flow_ids_;
   bool has_rendered_ = false;
 
