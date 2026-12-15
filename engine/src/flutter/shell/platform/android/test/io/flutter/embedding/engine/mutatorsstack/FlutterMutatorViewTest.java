@@ -418,6 +418,108 @@ public class FlutterMutatorViewTest {
     assertEquals(View.LAYER_TYPE_NONE, view.getLayerType());
   }
 
+  @Test
+  public void readyToDisplaySkipsRedundantLayoutAndInvalidatesOnMutatorChange() {
+    final int[] layoutCalls = {0};
+    final int[] willNotDrawCalls = {0};
+    final int[] invalidateCalls = {0};
+    final FlutterMutatorView view =
+        new FlutterMutatorView(ctx) {
+          @Override
+          public void setLayoutParams(ViewGroup.LayoutParams params) {
+            layoutCalls[0]++;
+            super.setLayoutParams(params);
+          }
+
+          @Override
+          public void setWillNotDraw(boolean willNotDraw) {
+            willNotDrawCalls[0]++;
+            super.setWillNotDraw(willNotDraw);
+          }
+
+          @Override
+          public void invalidate() {
+            invalidateCalls[0]++;
+            super.invalidate();
+          }
+        };
+
+    final FlutterMutatorsStack stack1 = new FlutterMutatorsStack();
+    stack1.pushClipRect(0, 0, 50, 50);
+    view.readyToDisplay(stack1, 10, 20, 100, 200);
+    assertEquals(1, layoutCalls[0]);
+
+    final int willNotDrawAfterFirst = willNotDrawCalls[0];
+    final int invalidateAfterFirst = invalidateCalls[0];
+
+    // Identical bounds and equivalent mutators skip setLayoutParams, setWillNotDraw, invalidate.
+    final FlutterMutatorsStack stackSame = new FlutterMutatorsStack();
+    stackSame.pushClipRect(0, 0, 50, 50);
+    view.readyToDisplay(stackSame, 10, 20, 100, 200);
+    assertEquals(1, layoutCalls[0]);
+    assertEquals(willNotDrawAfterFirst, willNotDrawCalls[0]);
+    assertEquals(invalidateAfterFirst, invalidateCalls[0]);
+
+    // Same bounds with changed clip still skips setLayoutParams, but calls invalidate().
+    final FlutterMutatorsStack stackChanged = new FlutterMutatorsStack();
+    stackChanged.pushClipRect(0, 0, 60, 50);
+    view.readyToDisplay(stackChanged, 10, 20, 100, 200);
+    assertEquals(1, layoutCalls[0]);
+    assertEquals(invalidateAfterFirst + 1, invalidateCalls[0]);
+
+    // Changed bounds updates layoutParams.
+    view.readyToDisplay(stackChanged, 12, 20, 100, 200);
+    assertEquals(2, layoutCalls[0]);
+
+    // CLIP_RRECT: identical radii skip invalidate; changed radii invalidate.
+    final FlutterMutatorsStack rrect1 = new FlutterMutatorsStack();
+    rrect1.pushClipRRect(0, 0, 50, 50, new float[] {4, 4, 4, 4, 4, 4, 4, 4});
+    view.readyToDisplay(rrect1, 12, 20, 100, 200);
+    int inv = invalidateCalls[0];
+    final FlutterMutatorsStack rrectSame = new FlutterMutatorsStack();
+    rrectSame.pushClipRRect(0, 0, 50, 50, new float[] {4, 4, 4, 4, 4, 4, 4, 4});
+    view.readyToDisplay(rrectSame, 12, 20, 100, 200);
+    assertEquals(inv, invalidateCalls[0]);
+    final FlutterMutatorsStack rrectDiff = new FlutterMutatorsStack();
+    rrectDiff.pushClipRRect(0, 0, 50, 50, new float[] {8, 4, 4, 4, 4, 4, 4, 4});
+    view.readyToDisplay(rrectDiff, 12, 20, 100, 200);
+    assertEquals(inv + 1, invalidateCalls[0]);
+
+    // CLIP_PATH: distinct Path instances invalidate conservatively.
+    final FlutterMutatorsStack path1 = new FlutterMutatorsStack();
+    path1.pushClipPath(new android.graphics.Path());
+    view.readyToDisplay(path1, 12, 20, 100, 200);
+    inv = invalidateCalls[0];
+    final FlutterMutatorsStack path2 = new FlutterMutatorsStack();
+    path2.pushClipPath(new android.graphics.Path());
+    view.readyToDisplay(path2, 12, 20, 100, 200);
+    assertEquals(inv + 1, invalidateCalls[0]);
+
+    // TRANSFORM: equal matrix skips; changed matrix invalidates.
+    final FlutterMutatorsStack tx1 = new FlutterMutatorsStack();
+    tx1.pushTransform(new float[] {1, 0, 5, 0, 1, 0, 0, 0, 1});
+    view.readyToDisplay(tx1, 12, 20, 100, 200);
+    inv = invalidateCalls[0];
+    final FlutterMutatorsStack txSame = new FlutterMutatorsStack();
+    txSame.pushTransform(new float[] {1, 0, 5, 0, 1, 0, 0, 0, 1});
+    view.readyToDisplay(txSame, 12, 20, 100, 200);
+    assertEquals(inv, invalidateCalls[0]);
+    final FlutterMutatorsStack txDiff = new FlutterMutatorsStack();
+    txDiff.pushTransform(new float[] {1, 0, 6, 0, 1, 0, 0, 0, 1});
+    view.readyToDisplay(txDiff, 12, 20, 100, 200);
+    assertEquals(inv + 1, invalidateCalls[0]);
+
+    // OPACITY: equal opacity skips; changed opacity invalidates.
+    final FlutterMutatorsStack op1 = stackWithOpacity(0.5f);
+    view.readyToDisplay(op1, 12, 20, 100, 200);
+    inv = invalidateCalls[0];
+    view.readyToDisplay(stackWithOpacity(0.5f), 12, 20, 100, 200);
+    assertEquals(inv, invalidateCalls[0]);
+    view.readyToDisplay(stackWithOpacity(0.8f), 12, 20, 100, 200);
+    assertTrue(invalidateCalls[0] >= inv + 1);
+    assertEquals(2, layoutCalls[0]);
+  }
+
   private FlutterMutatorView newRecordingView(
       List<Float> alphaCalls, List<Integer> layerTypeCalls) {
     return new FlutterMutatorView(ctx) {

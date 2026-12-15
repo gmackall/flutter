@@ -6,6 +6,7 @@ import 'dart:io' as io;
 import 'dart:typed_data';
 
 import 'package:android_driver_extensions/native_driver.dart';
+import 'package:flutter_driver/flutter_driver.dart';
 import 'package:test/test.dart';
 
 import 'src/fake_adb.dart';
@@ -44,4 +45,51 @@ void main() async {
     await driver.close();
     expect(tmpDir.existsSync(), isFalse);
   });
+
+  test('tapAt forwards physical coordinates to ADB', () async {
+    (int, int)? tapped;
+    final adb = FakeAdb(tap: (int x, int y) async => tapped = (x, y));
+    final io.Directory tmpDir = io.Directory.systemTemp.createTempSync();
+    final driver = AndroidNativeDriver.forTesting(
+      adb: adb,
+      driver: const NullFlutterDriver(),
+      tempDirectory: tmpDir,
+    );
+
+    await driver.tapAt(123, 456);
+    expect(tapped, (123, 456));
+
+    await driver.close();
+  });
+
+  test('isCrossWindowBlurEnabled queries native driver command', () async {
+    Command? lastCommand;
+    final io.Directory tmpDir = io.Directory.systemTemp.createTempSync();
+    final driver = AndroidNativeDriver.forTesting(
+      adb: FakeAdb(),
+      driver: _RecordingFlutterDriver((Command command) async {
+        lastCommand = command;
+        return <String, dynamic>{'enabled': true};
+      }),
+      tempDirectory: tmpDir,
+    );
+
+    expect(await driver.isCrossWindowBlurEnabled, isTrue);
+    expect(lastCommand?.kind, 'native_driver');
+    expect(lastCommand?.serialize()['method'], 'is_cross_window_blur_enabled');
+
+    await driver.close();
+  });
+}
+
+final class _RecordingFlutterDriver implements FlutterDriver {
+  const _RecordingFlutterDriver(this._onSendCommand);
+
+  final Future<Map<String, dynamic>> Function(Command command) _onSendCommand;
+
+  @override
+  Future<Map<String, dynamic>> sendCommand(Command command) => _onSendCommand(command);
+
+  @override
+  Never noSuchMethod(Invocation invocation) => throw UnimplementedError();
 }

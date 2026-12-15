@@ -723,5 +723,85 @@ TEST_F(PlatformViewAndroidJNIImplTest,
   EXPECT_EQ(tracker.ActiveCount(), 0u);
 }
 
+TEST_F(PlatformViewAndroidJNIImplTest,
+       OnBackdropBlurs2PassesArrayAndReleasesLocalRefs) {
+  MockJNIEnvProvider env_provider;
+  MockJNIEnv& mock_env = env_provider.env();
+  LocalRefTracker tracker;
+  tracker.InstallDefaults(mock_env);
+  EXPECT_CALL(mock_env, ExceptionCheck()).WillRepeatedly(Return(JNI_FALSE));
+
+  const jobject kFlutterJniObj = reinterpret_cast<jobject>(0x1001);
+  fml::jni::JavaObjectWeakGlobalRef flutter_jni_ref(&mock_env, kFlutterJniObj);
+  PlatformViewAndroidJNIImpl android_jni(flutter_jni_ref);
+
+  const std::vector<float> payload = {10, 20, 110, 220, 8, 0.5f, 1,
+                                      2,  3,  4,   5,   6, 7,    8};
+  jfloatArray allocated = nullptr;
+  std::vector<float> copied;
+  EXPECT_CALL(mock_env, NewFloatArray(static_cast<jsize>(payload.size())))
+      .WillOnce([&](jsize) -> jfloatArray {
+        allocated = tracker.AllocateNew<jfloatArray>();
+        return allocated;
+      });
+  EXPECT_CALL(mock_env,
+              SetFloatArrayRegion(_, 0, static_cast<jsize>(payload.size()), _))
+      .WillOnce([&](jfloatArray arr, jsize, jsize len, const jfloat* buf) {
+        EXPECT_EQ(arr, allocated);
+        copied.assign(buf, buf + len);
+      });
+  EXPECT_CALL(mock_env, CallBooleanMethodV(kFlutterJniObj, _, _))
+      .WillOnce([&](jobject, jmethodID, va_list args) -> jboolean {
+        EXPECT_EQ(va_arg(args, jfloatArray), allocated);
+        EXPECT_EQ(va_arg(args, int), static_cast<int>(JNI_TRUE));
+        return JNI_TRUE;
+      });
+
+  EXPECT_TRUE(
+      android_jni.onBackdropBlurs2(payload, /*expected_supported=*/true));
+  EXPECT_EQ(copied, payload);
+  EXPECT_EQ(tracker.ActiveCount(), 0u);
+
+  // Empty vector skips SetFloatArrayRegion, forwards expected_supported =
+  // false, and returns false when Java does.
+  EXPECT_CALL(mock_env, NewFloatArray(0)).WillOnce([&](jsize) -> jfloatArray {
+    allocated = tracker.AllocateNew<jfloatArray>();
+    return allocated;
+  });
+  EXPECT_CALL(mock_env, SetFloatArrayRegion(_, _, _, _)).Times(0);
+  EXPECT_CALL(mock_env, CallBooleanMethodV(kFlutterJniObj, _, _))
+      .WillOnce([&](jobject, jmethodID, va_list args) -> jboolean {
+        EXPECT_EQ(va_arg(args, jfloatArray), allocated);
+        EXPECT_EQ(va_arg(args, int), static_cast<int>(JNI_FALSE));
+        return JNI_FALSE;
+      });
+
+  EXPECT_FALSE(android_jni.onBackdropBlurs2({}, /*expected_supported=*/false));
+  EXPECT_EQ(tracker.ActiveCount(), 0u);
+
+  // Empty clear vector forwards expected_supported = true.
+  EXPECT_CALL(mock_env, NewFloatArray(0)).WillOnce([&](jsize) -> jfloatArray {
+    allocated = tracker.AllocateNew<jfloatArray>();
+    return allocated;
+  });
+  EXPECT_CALL(mock_env, SetFloatArrayRegion(_, _, _, _)).Times(0);
+  EXPECT_CALL(mock_env, CallBooleanMethodV(kFlutterJniObj, _, _))
+      .WillOnce([&](jobject, jmethodID, va_list args) -> jboolean {
+        EXPECT_EQ(va_arg(args, jfloatArray), allocated);
+        EXPECT_EQ(va_arg(args, int), static_cast<int>(JNI_TRUE));
+        return JNI_TRUE;
+      });
+
+  EXPECT_TRUE(android_jni.onBackdropBlurs2({}, /*expected_supported=*/true));
+  EXPECT_EQ(tracker.ActiveCount(), 0u);
+
+  // Null array allocation returns false without invoking Java.
+  EXPECT_CALL(mock_env, NewFloatArray(0)).WillOnce(Return(nullptr));
+  EXPECT_CALL(mock_env, CallBooleanMethodV(_, _, _)).Times(0);
+
+  EXPECT_FALSE(android_jni.onBackdropBlurs2({}, /*expected_supported=*/true));
+  EXPECT_EQ(tracker.ActiveCount(), 0u);
+}
+
 }  // namespace testing
 }  // namespace flutter

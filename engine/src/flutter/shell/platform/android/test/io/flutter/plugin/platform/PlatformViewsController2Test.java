@@ -4,25 +4,32 @@
 
 package io.flutter.plugin.platform;
 
+import static io.flutter.Build.API_LEVELS;
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import android.app.Presentation;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.res.AssetManager;
 import android.graphics.SurfaceTexture;
 import android.media.Image;
+import android.os.Build;
 import android.util.SparseArray;
 import android.view.AttachedSurfaceControl;
 import android.view.MotionEvent;
+import android.view.RoundedRectBlurRegion;
 import android.view.Surface;
 import android.view.SurfaceControl;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import androidx.annotation.NonNull;
+import androidx.annotation.RequiresApi;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import io.flutter.embedding.android.FlutterImageView;
@@ -61,11 +68,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
+import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
@@ -1711,6 +1720,700 @@ public class PlatformViewsController2Test {
     controller.destroyOverlaySurface();
   }
 
+  private static float[] makeBlurPayload(float left, float sigma) {
+    return new float[] {
+      left, 20f, left + 100f, 120f, sigma, 1.0f, 8f, 8f, 8f, 8f, 0f, 0f, 0f, 0f,
+    };
+  }
+
+  private static PlatformViewsController2 newBlurTestController(
+      AtomicReference<SurfaceControl> carrierScRef, boolean deferTraversal) {
+    PlatformViewsController2 controller =
+        new PlatformViewsController2() {
+          @Override
+          boolean shouldDeferUntilNextTraversal() {
+            return deferTraversal;
+          }
+
+          @Override
+          @NonNull
+          BackdropBlurCarrier createBackdropBlurCarrier(
+              @NonNull BackdropBlurCarrier.Listener listener) {
+            return new BackdropBlurCarrier(listener) {
+              @Override
+              @NonNull
+              SurfaceView createSurfaceView(@NonNull Context context) {
+                SurfaceView sv = spy(new SurfaceView(context));
+                doAnswer(inv -> carrierScRef.get()).when(sv).getSurfaceControl();
+                return sv;
+              }
+            };
+          }
+        };
+    controller.setRegistry(new PlatformViewRegistryImpl());
+    return controller;
+  }
+
+  private static FlutterView newRealFlutterViewWithRoot(AttachedSurfaceControl root) {
+    return newRealFlutterViewWithRootRef(new AtomicReference<>(root), null);
+  }
+
+  private static FlutterView newRealFlutterViewWithRootRef(
+      AtomicReference<AttachedSurfaceControl> rootRef, WindowManager windowManager) {
+    Context base = ApplicationProvider.getApplicationContext();
+    AtomicReference<WindowManager> wmRef = new AtomicReference<>(null);
+    Context wrapped =
+        new ContextWrapper(base) {
+          @Override
+          public Object getSystemService(String name) {
+            if (Context.WINDOW_SERVICE.equals(name) && wmRef.get() != null) {
+              return wmRef.get();
+            }
+            return super.getSystemService(name);
+          }
+        };
+    FlutterView view =
+        new FlutterView(wrapped, new FlutterSurfaceView(base)) {
+          @Override
+          public AttachedSurfaceControl getRootSurfaceControl() {
+            return rootRef.get();
+          }
+        };
+    wmRef.set(windowManager);
+    return view;
+  }
+
+  @RequiresApi(API_LEVELS.API_37)
+  private static void enableBlurCarrier(
+      PlatformViewsController2 controller, FlutterView flutterView) {
+    controller.getBackdropBlurCarrierForTest().ensureListenerAttached(flutterView);
+    // Drain the initial async callback queued by WindowManager.addCrossWindowBlurEnabledListener.
+    ShadowLooper.idleMainLooper();
+    controller.getBackdropBlurCarrierForTest().setCrossWindowBlurEnabledForTest(true);
+  }
+
+  private static void dispatchCarrierSurfaceCreated(SurfaceView carrierView) {
+    ShadowSurfaceView.FakeSurfaceHolder holder =
+        ((ShadowSurfaceView) Shadows.shadowOf(carrierView)).getFakeSurfaceHolder();
+    for (SurfaceHolder.Callback cb : holder.getCallbacks()) {
+      cb.surfaceCreated(holder);
+    }
+  }
+
+  private static void dispatchCarrierSurfaceDestroyed(SurfaceView carrierView) {
+    ShadowSurfaceView.FakeSurfaceHolder holder =
+        ((ShadowSurfaceView) Shadows.shadowOf(carrierView)).getFakeSurfaceHolder();
+    for (SurfaceHolder.Callback cb : holder.getCallbacks()) {
+      cb.surfaceDestroyed(holder);
+    }
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void attachAndCreateOverlayDoNotCreateBackdropBlurCarrier() {
+    PlatformViewsController2 controller = new PlatformViewsController2();
+    controller.setRegistry(new PlatformViewRegistryImpl());
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenReturn(new SurfaceControl.Transaction());
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    controller.createOverlaySurface(1080, 2400);
+    controller.onEndFrame();
+
+    assertNull(controller.getBackdropBlurCarrierForTest().getCarrierViewForTest());
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void onBackdropBlursWithholdsRegionsUntilCarrierSurfaceCreatedAndReparents() {
+    ShadowRecordingTransaction.reset();
+    AtomicReference<SurfaceControl> carrierScRef = new AtomicReference<>(null);
+    PlatformViewsController2 controller =
+        newBlurTestController(carrierScRef, /*deferTraversal=*/ false);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    controller.createOverlaySurface(1080, 2400);
+
+    // Frame 0: carrier surface not valid yet -> regions withheld so overlay cannot be blurred.
+    assertTrue(controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true));
+    controller.onEndFrame();
+    SurfaceView carrierView = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertNotNull(carrierView);
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+    assertTrue(ShadowRecordingTransaction.reparentedParents.isEmpty());
+
+    // Carrier surface becomes valid -> surfaceCreated reparents overlay and applies regions.
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    carrierScRef.set(carrierSc);
+    dispatchCarrierSurfaceCreated(carrierView);
+    assertTrue(ShadowRecordingTransaction.reparentedParents.contains(carrierSc));
+    assertEquals(1, carrierView.getBlurRegions().size());
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void onBackdropBlursRevertsCarrierParentWhenApplyTransactionOnDrawFails() {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    AtomicReference<SurfaceControl> carrierScRef = new AtomicReference<>(carrierSc);
+    PlatformViewsController2 controller =
+        newBlurTestController(carrierScRef, /*deferTraversal=*/ false);
+    FlutterJNI jni = mock(FlutterJNI.class);
+    when(jni.isAttached()).thenReturn(true);
+    controller.setFlutterJNI(jni);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(false);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    controller.createOverlaySurface(1080, 2400);
+    clearInvocations(jni);
+
+    controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    SurfaceView carrierView = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertNotNull(carrierView);
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+    verify(jni, times(1)).scheduleFrame();
+
+    // Once applyTransactionOnDraw succeeds, the reparent is retried and blur regions apply.
+    ShadowRecordingTransaction.reset();
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    controller.onEndFrame();
+    assertTrue(ShadowRecordingTransaction.reparentedParents.contains(carrierSc));
+    assertEquals(1, carrierView.getBlurRegions().size());
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void onBackdropBlursStagedAcrossTraversalCoalescesLatestAndPreservesClear() {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    AtomicReference<SurfaceControl> carrierScRef = new AtomicReference<>(carrierSc);
+    PlatformViewsController2 controller =
+        newBlurTestController(carrierScRef, /*deferTraversal=*/ true);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    controller.createOverlaySurface(1080, 2400);
+
+    // Frame 1 staged immediately.
+    controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    SurfaceView carrierView = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertNotNull(carrierView);
+    assertEquals(
+        10f, ((RoundedRectBlurRegion) carrierView.getBlurRegions().get(0)).getBounds().left, 0f);
+
+    // Frame 2 and Frame 3 arrive while Frame 1 is staged -> Frame 1 remains untouched.
+    controller.onBackdropBlurs(makeBlurPayload(50f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    controller.onBackdropBlurs(makeBlurPayload(90f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    assertEquals(
+        10f, ((RoundedRectBlurRegion) carrierView.getBlurRegions().get(0)).getBounds().left, 0f);
+
+    // Flush traversal -> Frame 3's blur (90f) is applied.
+    ShadowLooper.idleMainLooper();
+    assertEquals(
+        90f, ((RoundedRectBlurRegion) carrierView.getBlurRegions().get(0)).getBounds().left, 0f);
+
+    // idleMainLooper() also finishes Frame 3's traversal callback; stage a new frame before
+    // verifying that a queued clear coalesced with a subsequent frame (without onBackdropBlurs)
+    // is still applied.
+    controller.onEndFrame();
+    controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    controller.onEndFrame();
+    assertEquals(1, carrierView.getBlurRegions().size());
+    ShadowLooper.idleMainLooper();
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+
+    // Queue a blur while staged, then detach before traversal completes -> dropped cleanly.
+    controller.onEndFrame();
+    controller.onBackdropBlurs(makeBlurPayload(40f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    controller.detachFromView();
+    ShadowLooper.idleMainLooper();
+    assertNull(controller.getBackdropBlurCarrierForTest().getCarrierViewForTest());
+    assertFalse(controller.getBackdropBlurCarrierForTest().hasDesiredBlurs());
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void destroyOverlaySwapViewAndSurfaceDestroyedCleanUpCarrierAndOverlay() {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    AtomicReference<SurfaceControl> carrierScRef = new AtomicReference<>(carrierSc);
+    PlatformViewsController2 controller =
+        newBlurTestController(carrierScRef, /*deferTraversal=*/ false);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    controller.createOverlaySurface(1080, 2400);
+
+    controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    SurfaceView carrierView = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertEquals(1, carrierView.getBlurRegions().size());
+
+    // surfaceDestroyed rescues overlay back to root.
+    dispatchCarrierSurfaceDestroyed(carrierView);
+    assertFalse(ShadowRecordingTransaction.applied.isEmpty());
+    verify(root, atLeastOnce()).buildReparentTransaction(any());
+
+    // surfaceDestroyed when root returns null detaches overlay to null and re-arms reparenting.
+    controller.onEndFrame();
+    ShadowRecordingTransaction.reset();
+    when(root.buildReparentTransaction(any())).thenReturn(null);
+    dispatchCarrierSurfaceDestroyed(carrierView);
+    assertFalse(ShadowRecordingTransaction.unparented.isEmpty());
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+
+    // Direct attachToView(newView) without detachFromView detaches old carrier.
+    FlutterView secondView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(secondView);
+    assertNull(controller.getBackdropBlurCarrierForTest().getCarrierViewForTest());
+    assertNull(carrierView.getParent());
+
+    // destroyOverlaySurface clears active blur regions even while view stays attached.
+    enableBlurCarrier(controller, secondView);
+    controller.onBackdropBlurs(makeBlurPayload(20f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    SurfaceView secondCarrier = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertEquals(1, secondCarrier.getBlurRegions().size());
+    controller.destroyOverlaySurface();
+    assertTrue(secondCarrier.getBlurRegions().isEmpty());
+    assertFalse(controller.getBackdropBlurCarrierForTest().hasDesiredBlurs());
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void onBackdropBlursSurfaceDestroyedClearAndRecreateClearsRetainedRegions() {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    AtomicReference<SurfaceControl> carrierScRef = new AtomicReference<>(carrierSc);
+    PlatformViewsController2 controller =
+        newBlurTestController(carrierScRef, /*deferTraversal=*/ false);
+    FlutterJNI jni = mock(FlutterJNI.class);
+    when(jni.isAttached()).thenReturn(true);
+    controller.setFlutterJNI(jni);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    controller.createOverlaySurface(1080, 2400);
+
+    // Apply blur, destroy carrier surface, clear while destroyed, then recreate -> stays empty.
+    controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    SurfaceView carrierView = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertEquals(1, carrierView.getBlurRegions().size());
+    clearInvocations(carrierView);
+
+    dispatchCarrierSurfaceDestroyed(carrierView);
+    verify(carrierView, never()).setBlurRegions(any());
+    controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    verify(carrierView, times(1)).setBlurRegions(null);
+    dispatchCarrierSurfaceCreated(carrierView);
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+
+    // Apply blur, destroy, recreate while applyTransactionOnDraw returns false -> retained regions
+    // are cleared and a retry frame is scheduled.
+    controller.onBackdropBlurs(makeBlurPayload(20f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    assertEquals(1, carrierView.getBlurRegions().size());
+    dispatchCarrierSurfaceDestroyed(carrierView);
+    when(root.applyTransactionOnDraw(any())).thenReturn(false);
+    clearInvocations(jni);
+    dispatchCarrierSurfaceCreated(carrierView);
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+    verify(jni, times(1)).scheduleFrame();
+
+    // Apply blur, destroy, recreate with invalid/null carrier SurfaceControl -> cleared.
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    controller.onEndFrame();
+    assertEquals(1, carrierView.getBlurRegions().size());
+    dispatchCarrierSurfaceDestroyed(carrierView);
+    carrierScRef.set(null);
+    dispatchCarrierSurfaceCreated(carrierView);
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void onBackdropBlursUpdatesDesiredBlursWhenRootSurfaceControlIsNull() {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    PlatformViewsController2 controller =
+        newBlurTestController(new AtomicReference<>(carrierSc), /*deferTraversal=*/ false);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    AtomicReference<AttachedSurfaceControl> rootRef = new AtomicReference<>(root);
+    FlutterView flutterView = newRealFlutterViewWithRootRef(rootRef, null);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    controller.createOverlaySurface(1080, 2400);
+
+    controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    SurfaceView carrierView = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertEquals(
+        10f, ((RoundedRectBlurRegion) carrierView.getBlurRegions().get(0)).getBounds().left, 0f);
+
+    // While rootSurfaceControl is null, update B1 -> B2 and withhold active regions until re-ready.
+    rootRef.set(null);
+    controller.onBackdropBlurs(makeBlurPayload(80f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    assertTrue(controller.getBackdropBlurCarrierForTest().hasDesiredBlurs());
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+
+    // Once rootSurfaceControl returns, B2 (not stale B1) is applied.
+    rootRef.set(root);
+    controller.onEndFrame();
+    assertEquals(
+        80f, ((RoundedRectBlurRegion) carrierView.getBlurRegions().get(0)).getBounds().left, 0f);
+
+    // Empty clear while rootSurfaceControl is null clears desired and applied blurs.
+    rootRef.set(null);
+    controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    assertFalse(controller.getBackdropBlurCarrierForTest().hasDesiredBlurs());
+    assertTrue(carrierView.getBlurRegions().isEmpty());
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void directAttachToViewDoesNotReparentToOldRootAndDropsQueuedBlurs() {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    PlatformViewsController2 controller =
+        newBlurTestController(new AtomicReference<>(carrierSc), /*deferTraversal=*/ true);
+    AttachedSurfaceControl oldRoot = mock(AttachedSurfaceControl.class);
+    when(oldRoot.buildReparentTransaction(any()))
+        .thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(oldRoot.applyTransactionOnDraw(any())).thenReturn(true);
+    AttachedSurfaceControl newRoot = mock(AttachedSurfaceControl.class);
+    when(newRoot.buildReparentTransaction(any()))
+        .thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(newRoot.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView oldView = newRealFlutterViewWithRoot(oldRoot);
+    FlutterView newView = newRealFlutterViewWithRoot(newRoot);
+
+    controller.attachToView(oldView);
+    enableBlurCarrier(controller, oldView);
+    controller.createOverlaySurface(1080, 2400);
+
+    // Frame 1 stages blur on oldView (parenting overlay to carrier); Frame 2 queues in queuedFrame.
+    controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    controller.onBackdropBlurs(makeBlurPayload(90f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+
+    clearInvocations(oldRoot, newRoot);
+    ShadowRecordingTransaction.reset();
+    controller.attachToView(newView);
+    verify(oldRoot, never()).buildReparentTransaction(any());
+    verify(oldRoot, never()).applyTransactionOnDraw(any());
+    assertFalse(ShadowRecordingTransaction.unparented.isEmpty());
+
+    // Completing the pending traversal must not apply oldView's queued blur to newView.
+    ShadowLooper.idleMainLooper();
+    assertNull(controller.getBackdropBlurCarrierForTest().getCarrierViewForTest());
+    assertFalse(controller.getBackdropBlurCarrierForTest().hasDesiredBlurs());
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void onDetachedFromJniDetachesCarrierAndClearsBlurs() {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    PlatformViewsController2 controller =
+        newBlurTestController(new AtomicReference<>(carrierSc), /*deferTraversal=*/ false);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    controller.createOverlaySurface(1080, 2400);
+
+    controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true);
+    controller.onEndFrame();
+    SurfaceView carrierView = controller.getBackdropBlurCarrierForTest().getCarrierViewForTest();
+    assertNotNull(carrierView);
+    assertEquals(1, carrierView.getBlurRegions().size());
+
+    ShadowRecordingTransaction.reset();
+    controller.onDetachedFromJNI();
+    assertNull(controller.getBackdropBlurCarrierForTest().getCarrierViewForTest());
+    assertNull(carrierView.getParent());
+    assertFalse(controller.getBackdropBlurCarrierForTest().hasDesiredBlurs());
+    assertFalse(ShadowRecordingTransaction.unparented.isEmpty());
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void crossWindowBlurToggleSchedulesFrameWithoutLooping() {
+    AtomicReference<SurfaceControl> carrierScRef = new AtomicReference<>(null);
+    PlatformViewsController2 controller =
+        newBlurTestController(carrierScRef, /*deferTraversal=*/ false);
+    FlutterJNI jni = mock(FlutterJNI.class);
+    when(jni.isAttached()).thenReturn(true);
+    controller.setFlutterJNI(jni);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+    clearInvocations(jni);
+
+    // Disable cross-window blur -> schedules 1 frame.
+    controller.getBackdropBlurCarrierForTest().setCrossWindowBlurEnabledForTest(false);
+    verify(jni, times(1)).scheduleFrame();
+
+    // Frame with blurs returns false -> schedules 1 re-slice frame at onEndFrame (not inside
+    // onBackdropBlurs).
+    assertFalse(controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true));
+    verify(jni, times(1)).scheduleFrame();
+    controller.onEndFrame();
+    verify(jni, times(2)).scheduleFrame();
+
+    // Subsequent empty probe frame still false -> no additional scheduleFrame.
+    assertFalse(controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ false));
+    controller.onEndFrame();
+    verify(jni, times(2)).scheduleFrame();
+
+    // Pure clear while disabled (expectedSupported = true) -> no additional scheduleFrame.
+    assertFalse(controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ true));
+    controller.onEndFrame();
+    verify(jni, times(2)).scheduleFrame();
+
+    // Re-enable -> schedules 1 frame; probe returns true -> schedules 1 more frame.
+    controller.getBackdropBlurCarrierForTest().setCrossWindowBlurEnabledForTest(true);
+    verify(jni, times(3)).scheduleFrame();
+    assertTrue(controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ false));
+    controller.onEndFrame();
+    verify(jni, times(4)).scheduleFrame();
+
+    // Steady state -> stops.
+    assertTrue(controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true));
+    controller.onEndFrame();
+    verify(jni, times(4)).scheduleFrame();
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  @SuppressWarnings("unchecked")
+  public void crossWindowBlurRecoveryWorksAcrossDetachAttachRestartAndDestroyOverlay() {
+    AtomicBoolean wmEnabled = new AtomicBoolean(false);
+    WindowManager wm = mock(WindowManager.class);
+    when(wm.isCrossWindowBlurEnabled()).thenAnswer(inv -> wmEnabled.get());
+
+    PlatformViewsController2 controller =
+        newBlurTestController(new AtomicReference<>(null), /*deferTraversal=*/ false);
+    FlutterJNI jni = mock(FlutterJNI.class);
+    when(jni.isAttached()).thenReturn(true);
+    controller.setFlutterJNI(jni);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+
+    // 1. Disabled before detach, re-enabled while detached -> probe after re-attach reschedules.
+    controller.attachToView(newRealFlutterViewWithRootRef(new AtomicReference<>(root), wm));
+    assertFalse(controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true));
+    controller.onEndFrame();
+    controller.detachFromView();
+
+    wmEnabled.set(true);
+    controller.attachToView(newRealFlutterViewWithRootRef(new AtomicReference<>(root), wm));
+    clearInvocations(jni);
+    assertTrue(controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ false));
+    controller.onEndFrame();
+    verify(jni, times(1)).scheduleFrame();
+
+    // 2. Still disabled on re-attach -> probe attaches WindowManager listener so a later enable
+    // wakes a static screen.
+    wmEnabled.set(false);
+    controller.detachFromView();
+    controller.attachToView(newRealFlutterViewWithRootRef(new AtomicReference<>(root), wm));
+    clearInvocations(wm, jni);
+    assertFalse(controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ false));
+    ArgumentCaptor<Consumer<Boolean>> captor = ArgumentCaptor.forClass(Consumer.class);
+    verify(wm, times(1)).addCrossWindowBlurEnabledListener(captor.capture());
+    controller.onEndFrame();
+    verify(jni, never()).scheduleFrame();
+
+    wmEnabled.set(true);
+    captor.getValue().accept(true);
+    verify(jni, times(1)).scheduleFrame();
+
+    // 3. onPreEngineRestart and destroyOverlaySurface do not desync probe rescheduling.
+    wmEnabled.set(false);
+    captor.getValue().accept(false);
+    controller.onPreEngineRestart();
+    controller.destroyOverlaySurface();
+    wmEnabled.set(true);
+    captor.getValue().accept(true);
+    clearInvocations(jni);
+    assertTrue(controller.onBackdropBlurs(new float[0], /*expectedSupported=*/ false));
+    controller.onEndFrame();
+    verify(jni, times(1)).scheduleFrame();
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {
+        ShadowFlutterJNI.class,
+        ShadowPlatformTaskQueue.class,
+        ShadowRecordingTransaction.class
+      })
+  public void createOverlaySurfaceConcurrentlyWithBackdropBlursAndDestroyIsThreadSafe()
+      throws Exception {
+    ShadowRecordingTransaction.reset();
+    SurfaceControl carrierSc = mock(SurfaceControl.class);
+    when(carrierSc.isValid()).thenReturn(true);
+    PlatformViewsController2 controller =
+        newBlurTestController(new AtomicReference<>(carrierSc), /*deferTraversal=*/ false);
+    AttachedSurfaceControl root = mock(AttachedSurfaceControl.class);
+    when(root.buildReparentTransaction(any())).thenAnswer(inv -> new SurfaceControl.Transaction());
+    when(root.applyTransactionOnDraw(any())).thenReturn(true);
+    FlutterView flutterView = newRealFlutterViewWithRoot(root);
+    controller.attachToView(flutterView);
+    enableBlurCarrier(controller, flutterView);
+
+    final int iterations = 100;
+    final CyclicBarrier startBarrier = new CyclicBarrier(2);
+    final AtomicReference<Throwable> threadError = new AtomicReference<>();
+    Thread rasterThread =
+        new Thread(
+            () -> {
+              try {
+                startBarrier.await(10, TimeUnit.SECONDS);
+                for (int i = 0; i < iterations; i++) {
+                  assertNotNull(controller.createOverlaySurface(1080, 2400));
+                }
+              } catch (Throwable t) {
+                threadError.set(t);
+              }
+            },
+            "fake-raster-blur-concurrent");
+    rasterThread.start();
+    try {
+      startBarrier.await(10, TimeUnit.SECONDS);
+      for (int i = 0; i < iterations; i++) {
+        controller.onBackdropBlurs(makeBlurPayload(i, 6f), /*expectedSupported=*/ true);
+        controller.onEndFrame();
+        controller.destroyOverlaySurface();
+      }
+    } finally {
+      rasterThread.join(10000);
+      ShadowRecordingTransaction.reset();
+    }
+    assertFalse(rasterThread.isAlive());
+    if (threadError.get() != null) {
+      throw new AssertionError("Concurrent blur/overlay operations failed", threadError.get());
+    }
+    controller.detachFromView();
+  }
+
+  @Test
+  @Config(sdk = Build.VERSION_CODES.VANILLA_ICE_CREAM)
+  public void onBackdropBlursReturnsFalseAndCreatesNoCarrierBelowApi37() {
+    PlatformViewsController2 controller = new PlatformViewsController2();
+    FlutterView flutterView = newRealFlutterViewWithRoot(mock(AttachedSurfaceControl.class));
+    controller.attachToView(flutterView);
+    assertFalse(controller.onBackdropBlurs(makeBlurPayload(10f, 6f), /*expectedSupported=*/ true));
+    controller.onEndFrame();
+    assertNull(controller.getBackdropBlurCarrierForTest().getCarrierViewForTest());
+  }
+
   private static ByteBuffer encodeMethodCall(MethodCall call) {
     final ByteBuffer buffer = StandardMethodCodec.INSTANCE.encodeMethodCall(call);
     buffer.rewind();
@@ -2072,6 +2775,195 @@ public class PlatformViewsController2Test {
     }
   }
 
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void onDisplayPlatformView_skipsRedundantLayoutAndBringToFrontWhenUnchanged() {
+    final PlatformViewsController2 controller =
+        new PlatformViewsController2() {
+          @Override
+          boolean shouldDeferUntilNextTraversal() {
+            return false;
+          }
+        };
+    controller.setRegistry(new PlatformViewRegistryImpl());
+    final int[] childLayoutCalls = {0, 0};
+    final int[] childBringToFrontCalls = {0, 0};
+    final PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    when(viewFactory.create(any(), anyInt(), any()))
+        .thenAnswer(
+            invocation -> {
+              final int id = invocation.getArgument(1);
+              final int slot = id - 1;
+              final View view =
+                  new View(ApplicationProvider.getApplicationContext()) {
+                    @Override
+                    public void setLayoutParams(ViewGroup.LayoutParams params) {
+                      childLayoutCalls[slot]++;
+                      super.setLayoutParams(params);
+                    }
+
+                    @Override
+                    public void bringToFront() {
+                      childBringToFrontCalls[slot]++;
+                      super.bringToFront();
+                    }
+                  };
+              final PlatformView pv = mock(PlatformView.class);
+              when(pv.getView()).thenReturn(view);
+              return pv;
+            });
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    final Context ctx = ApplicationProvider.getApplicationContext();
+    final AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
+    final int[] bringChildToFrontCalls = {0};
+    final FlutterView flutterView =
+        new FlutterView(ctx, new FlutterSurfaceView(ctx)) {
+          @Override
+          public AttachedSurfaceControl getRootSurfaceControl() {
+            return rootSurfaceControl;
+          }
+
+          @Override
+          public void bringChildToFront(View child) {
+            bringChildToFrontCalls[0]++;
+            super.bringChildToFront(child);
+          }
+        };
+    attachToFlutterView(jni, controller, flutterView);
+    createPlatformView(jni, controller, 1, "testType");
+    createPlatformView(jni, controller, 2, "testType");
+
+    final FlutterMutatorsStack empty = new FlutterMutatorsStack();
+    // Frame 1: initial display [1, 2].
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, empty);
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onEndFrame();
+    final FlutterMutatorView parent1 = controller.getPlatformViewParent(1);
+    final FlutterMutatorView parent2 = controller.getPlatformViewParent(2);
+    assertTrue(
+        "Expected parent1 before parent2, got "
+            + flutterView.indexOfChild(parent1)
+            + " vs "
+            + flutterView.indexOfChild(parent2),
+        flutterView.indexOfChild(parent1) >= 0
+            && flutterView.indexOfChild(parent1) < flutterView.indexOfChild(parent2));
+
+    bringChildToFrontCalls[0] = 0;
+    final int layout1Before = childLayoutCalls[0];
+    final int layout2Before = childLayoutCalls[1];
+    final int front1Before = childBringToFrontCalls[0];
+    final int front2Before = childBringToFrontCalls[1];
+
+    // Frame 2: identical [1, 2] -> no child layoutParams or bringChildToFront churn.
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, new FlutterMutatorsStack());
+    controller.onEndFrame();
+    assertEquals(layout1Before, childLayoutCalls[0]);
+    assertEquals(layout2Before, childLayoutCalls[1]);
+    assertEquals(front1Before, childBringToFrontCalls[0]);
+    assertEquals(front2Before, childBringToFrontCalls[1]);
+    assertEquals(0, bringChildToFrontCalls[0]);
+
+    // Frame 3: reorder to [2, 1] and resize view 1 -> updates layoutParams and z-order.
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onDisplayPlatformView(1, 0, 0, 120, 100, 120, 100, empty);
+    controller.onEndFrame();
+    assertEquals(layout1Before + 1, childLayoutCalls[0]);
+    assertTrue(
+        "Expected parent2 before parent1 after reorder, got "
+            + flutterView.indexOfChild(parent2)
+            + " vs "
+            + flutterView.indexOfChild(parent1),
+        flutterView.indexOfChild(parent2) < flutterView.indexOfChild(parent1));
+  }
+
+  @Test
+  @Config(
+      sdk = API_LEVELS.API_37,
+      shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void onDisplayPlatformView_coalescedQueuedFramesResetZOrderAndHandleDispose() {
+    final PlatformViewsController2 controller =
+        new PlatformViewsController2() {
+          @Override
+          boolean shouldDeferUntilNextTraversal() {
+            return true;
+          }
+        };
+    controller.setRegistry(new PlatformViewRegistryImpl());
+    final PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    when(viewFactory.create(any(), anyInt(), any()))
+        .thenAnswer(
+            invocation -> {
+              final PlatformView pv = mock(PlatformView.class);
+              when(pv.getView()).thenReturn(new View(ApplicationProvider.getApplicationContext()));
+              return pv;
+            });
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    final Context ctx = ApplicationProvider.getApplicationContext();
+    final AttachedSurfaceControl rootSurfaceControl = mock(AttachedSurfaceControl.class);
+    final int[] bringChildToFrontCalls = {0};
+    final FlutterView flutterView =
+        new FlutterView(ctx, new FlutterSurfaceView(ctx)) {
+          @Override
+          public AttachedSurfaceControl getRootSurfaceControl() {
+            return rootSurfaceControl;
+          }
+
+          @Override
+          public void bringChildToFront(View child) {
+            bringChildToFrontCalls[0]++;
+            super.bringChildToFront(child);
+          }
+        };
+    attachToFlutterView(jni, controller, flutterView);
+    createPlatformView(jni, controller, 1, "testType");
+    createPlatformView(jni, controller, 2, "testType");
+
+    final FlutterMutatorsStack empty = new FlutterMutatorsStack();
+    // Frame 1 stages immediately and sets frameStagedForTraversal = true.
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, empty);
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onEndFrame();
+    bringChildToFrontCalls[0] = 0;
+
+    // Frames 2 and 3 coalesce into queuedFrame with identical [1, 2] order -> 0 reorders.
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, empty);
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onEndFrame();
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, empty);
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onEndFrame();
+    ShadowLooper.idleMainLooper();
+    assertEquals(0, bringChildToFrontCalls[0]);
+
+    // Coalesce [1, 2] followed by [2, 1] -> ends with parent2 before parent1.
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, empty);
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onEndFrame();
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, empty);
+    controller.onEndFrame();
+    ShadowLooper.idleMainLooper();
+    final FlutterMutatorView parent1 = controller.getPlatformViewParent(1);
+    final FlutterMutatorView parent2 = controller.getPlatformViewParent(2);
+    assertTrue(flutterView.indexOfChild(parent2) < flutterView.indexOfChild(parent1));
+
+    // Disposing the last displayed view mid-frame and detaching leaves no crash or stale state.
+    controller.disposePlatformView(1);
+    controller.onDisplayPlatformView(2, 0, 100, 100, 100, 100, 100, empty);
+    controller.onEndFrame();
+    ShadowLooper.idleMainLooper();
+    controller.detach();
+  }
+
   /**
    * Mirrors the native raster-thread flow: create an unpublished transaction, then publish it once
    * native writes are done. Tests that do not model in-flight writes publish immediately.
@@ -2089,6 +2981,7 @@ public class PlatformViewsController2Test {
     static final List<SurfaceControl.Transaction> merged = new ArrayList<>();
     static final List<Boolean> visibilityChanges = new ArrayList<>();
     static final List<SurfaceControl> unparented = new ArrayList<>();
+    static final List<SurfaceControl> reparentedParents = new ArrayList<>();
     static final List<SurfaceControl.Transaction> unparentTransactions = new ArrayList<>();
     static final List<SurfaceControl.Transaction> applied = new ArrayList<>();
 
@@ -2098,6 +2991,7 @@ public class PlatformViewsController2Test {
       merged.clear();
       visibilityChanges.clear();
       unparented.clear();
+      reparentedParents.clear();
       unparentTransactions.clear();
       applied.clear();
     }
@@ -2119,6 +3013,8 @@ public class PlatformViewsController2Test {
       if (newParent == null) {
         unparented.add(sc);
         unparentTransactions.add(realObject);
+      } else {
+        reparentedParents.add(newParent);
       }
       return realObject;
     }

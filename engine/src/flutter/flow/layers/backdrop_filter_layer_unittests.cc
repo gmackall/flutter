@@ -6,6 +6,8 @@
 
 #include "flutter/display_list/effects/dl_image_filter.h"
 #include "flutter/flow/layers/clip_rect_layer.h"
+#include "flutter/flow/layers/clip_rrect_layer.h"
+#include "flutter/flow/layers/opacity_layer.h"
 #include "flutter/flow/layers/transform_layer.h"
 #include "flutter/flow/testing/diff_context_test.h"
 #include "flutter/flow/testing/layer_test.h"
@@ -524,6 +526,83 @@ TEST_F(BackdropLayerDiffTest, BackdropLayerInvalidTransform) {
 
   auto damage = DiffLayerTree(l1, MockLayerTree(DlISize(100, 100)));
   EXPECT_EQ(damage.frame_damage, DlIRect::MakeWH(100, 100));
+}
+
+namespace {
+class RecordingBackdropEmbedder final : public ExternalViewEmbedder {
+ public:
+  explicit RecordingBackdropEmbedder(bool wants_mutators)
+      : wants_mutators_(wants_mutators) {}
+
+  DlCanvas* GetRootCanvas() override { return nullptr; }
+  void CancelFrame() override {}
+  void BeginFrame(GrDirectContext*,
+                  const fml::RefPtr<fml::RasterThreadMerger>&) override {}
+  void PrepareFlutterView(DlISize, double) override {}
+  void PrerollCompositeEmbeddedView(
+      int64_t,
+      std::unique_ptr<EmbeddedViewParams>) override {}
+  DlCanvas* CompositeEmbeddedView(int64_t) override { return nullptr; }
+
+  bool ShouldReceiveBackdropFilterMutators() const override {
+    return wants_mutators_;
+  }
+
+  void PushFilterToVisitedPlatformViews(
+      const std::shared_ptr<DlImageFilter>& filter,
+      const DlRect& filter_rect) override {
+    ++legacy_calls;
+  }
+
+  void PushBackdropFilterToVisitedPlatformViews(
+      const std::shared_ptr<DlImageFilter>& filter,
+      const DlRect& filter_rect,
+      const MutatorsStack& mutators_stack) override {
+    ++mutator_calls;
+    last_rect = filter_rect;
+    last_mutators = mutators_stack;
+  }
+
+  bool wants_mutators_;
+  int legacy_calls = 0;
+  int mutator_calls = 0;
+  DlRect last_rect;
+  MutatorsStack last_mutators;
+};
+}  // namespace
+
+TEST_F(BackdropFilterLayerTest, PushesMutatorsOnlyWhenRequested) {
+  auto filter = DlImageFilter::MakeBlur(5, 5, DlTileMode::kClamp);
+  auto backdrop =
+      std::make_shared<BackdropFilterLayer>(filter, DlBlendMode::kSrcOver);
+  auto clip = std::make_shared<ClipRRectLayer>(
+      DlRoundRect::MakeRectXY(DlRect::MakeLTRB(10, 20, 110, 120), 12, 12),
+      Clip::kAntiAlias);
+  clip->Add(backdrop);
+  auto opacity = std::make_shared<OpacityLayer>(128, DlPoint());
+  opacity->Add(clip);
+  auto root =
+      std::make_shared<TransformLayer>(DlMatrix::MakeScale({2.0f, 2.0f, 1.0f}));
+  root->Add(opacity);
+
+  RecordingBackdropEmbedder legacy_embedder(/*wants_mutators=*/false);
+  preroll_context()->view_embedder = &legacy_embedder;
+  root->Preroll(preroll_context());
+  EXPECT_EQ(legacy_embedder.legacy_calls, 1);
+  EXPECT_EQ(legacy_embedder.mutator_calls, 0);
+
+  RecordingBackdropEmbedder mutator_embedder(/*wants_mutators=*/true);
+  preroll_context()->view_embedder = &mutator_embedder;
+  root->Preroll(preroll_context());
+  EXPECT_EQ(mutator_embedder.legacy_calls, 0);
+  EXPECT_EQ(mutator_embedder.mutator_calls, 1);
+  EXPECT_EQ(mutator_embedder.last_rect, DlRect::MakeLTRB(20, 40, 220, 240));
+  ASSERT_EQ(mutator_embedder.last_mutators.stack_count(), 3u);
+  auto it = mutator_embedder.last_mutators.Begin();
+  EXPECT_EQ((*it++)->GetType(), MutatorType::kTransform);
+  EXPECT_EQ((*it)->GetType(), MutatorType::kOpacity);
+  EXPECT_EQ((*it++)->GetAlpha(), 128u);
+  EXPECT_EQ((*it++)->GetType(), MutatorType::kClipRRect);
 }
 
 }  // namespace testing
