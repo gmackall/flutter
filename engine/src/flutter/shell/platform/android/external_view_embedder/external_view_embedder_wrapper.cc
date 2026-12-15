@@ -166,4 +166,37 @@ void AndroidExternalViewEmbedderWrapper::Teardown() {
   }
 }
 
+// The backdrop filter hooks below are only used by HCPP; the non-HCPP embedder
+// leaves them as base-class no-ops.
+
+// |ExternalViewEmbedder|
+bool AndroidExternalViewEmbedderWrapper::ShouldReceiveBackdropFilterMutators()
+    const {
+  return hcpp_view_embedder_ &&
+         hcpp_view_embedder_->ShouldReceiveBackdropFilterMutators();
+}
+
+// |ExternalViewEmbedder|
+void AndroidExternalViewEmbedderWrapper::PushFilterToVisitedPlatformViews(
+    const std::shared_ptr<DlImageFilter>& filter,
+    const DlRect& filter_rect) {
+  EnsureInitialized();
+  if (hcpp_view_embedder_) {
+    hcpp_view_embedder_->PushFilterToVisitedPlatformViews(filter, filter_rect);
+  }
+}
+
+// |ExternalViewEmbedder|
+void AndroidExternalViewEmbedderWrapper::
+    PushBackdropFilterToVisitedPlatformViews(
+        const std::shared_ptr<DlImageFilter>& filter,
+        const DlRect& filter_rect,
+        const MutatorsStack& mutators_stack) {
+  EnsureInitialized();
+  if (hcpp_view_embedder_) {
+    hcpp_view_embedder_->PushBackdropFilterToVisitedPlatformViews(
+        filter, filter_rect, mutators_stack);
+  }
+}
+
 }  // namespace flutter

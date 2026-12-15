@@ -15,7 +15,9 @@ std::unordered_map<int64_t, DlRect> SliceViews(
     const std::vector<int64_t>& composition_order,
     const std::unordered_map<int64_t, std::unique_ptr<EmbedderViewSlice>>&
         slices,
-    const std::unordered_map<int64_t, DlRect>& view_rects) {
+    const std::unordered_map<int64_t, DlRect>& view_rects,
+    const std::unordered_map<int64_t, DlRect>& extra_overlay_rects,
+    const SliceBackgroundRenderCallback& render_slice_to_background) {
   std::unordered_map<int64_t, DlRect> overlay_layers;
 
   auto current_frame_view_count = composition_order.size();
@@ -28,6 +30,7 @@ std::unordered_map<int64_t, DlRect> SliceViews(
   // clipped out of the background canvas below, so no later slice can draw
   // there in the background canvas either.
   DlRegion overlay_region;
+  std::vector<DlRect> clipped_out_rects;
 
   for (size_t i = 0; i < current_frame_view_count; i++) {
     int64_t view_id = composition_order[i];
@@ -129,16 +132,31 @@ std::unordered_map<int64_t, DlRect> SliceViews(
       }
     }
 
+    if (!extra_overlay_rects.empty()) {
+      auto extra = extra_overlay_rects.find(view_id);
+      if (extra != extra_overlay_rects.end() && !extra->second.IsEmpty()) {
+        full_joined_rect = full_joined_rect.Union(extra->second);
+      }
+    }
+
     if (!full_joined_rect.IsEmpty()) {
       overlay_layers.insert({view_id, full_joined_rect});
 
       // Clip the background canvas, so it doesn't contain any of the pixels
       // drawn on the overlay layer.
       background_canvas->ClipRect(full_joined_rect, DlClipOp::kDifference);
+      if (render_slice_to_background) {
+        clipped_out_rects.push_back(full_joined_rect);
+      }
       overlay_region = DlRegion::MakeUnion(
           overlay_region, DlRegion(DlIRect::RoundOut(full_joined_rect)));
     }
-    slice->render_into(background_canvas);
+    if (render_slice_to_background && !clipped_out_rects.empty()) {
+      render_slice_to_background(view_id, slice, background_canvas,
+                                 clipped_out_rects);
+    } else {
+      slice->render_into(background_canvas);
+    }
   }
 
   // Manually trigger the DlAutoCanvasRestore before we submit the frame

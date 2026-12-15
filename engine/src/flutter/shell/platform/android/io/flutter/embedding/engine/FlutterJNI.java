@@ -1493,6 +1493,25 @@ public class FlutterJNI {
     platformViewsController2.hidePlatformView(viewId);
   }
 
+  /**
+   * Forwards this frame's backdrop blurs that cover HCPP platform views, flattened as 14 floats per
+   * blur in physical pixels: {@code [left, top, right, bottom, sigma, alpha, topLeftX, topLeftY,
+   * topRightX, topRightY, bottomLeftX, bottomLeftY, bottomRightX, bottomRightY]}. {@code
+   * expectedSupported} indicates whether the engine sliced this frame assuming native blur is
+   * available, allowing the platform controller to schedule a redraw when its state disagrees.
+   * Returns whether native backdrop blur is available, so the engine can leave filters to Flutter
+   * when it is not. See {@link PlatformViewsController2#onBackdropBlurs}.
+   */
+  @UiThread
+  @SuppressWarnings("unused")
+  public boolean onBackdropBlurs2(@NonNull float[] blurs, boolean expectedSupported) {
+    ensureRunningOnMainThread();
+    if (platformViewsController2 == null || Build.VERSION.SDK_INT < API_LEVELS.API_34) {
+      return false;
+    }
+    return platformViewsController2.onBackdropBlurs(blurs, expectedSupported);
+  }
+
   // ----- Start Localization Support ----
 
   /** Sets the localization plugin that is used in various localization methods. */

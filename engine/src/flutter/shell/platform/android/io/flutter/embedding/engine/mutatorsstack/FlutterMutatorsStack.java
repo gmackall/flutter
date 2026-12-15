@@ -11,7 +11,9 @@ import androidx.annotation.Keep;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * The mutator stack containing a list of mutators
@@ -272,5 +274,54 @@ public class FlutterMutatorsStack {
    */
   public float getFinalOpacity() {
     return finalOpacity;
+  }
+
+  /**
+   * Returns whether {@code other} represents the exact same sequence of mutators. Arbitrary {@link
+   * FlutterMutatorType#CLIP_PATH} entries compare by reference because {@link Path} does not
+   * implement structural equality. Callers must not mutate a stack instance in place between calls.
+   */
+  boolean hasSameVisualMutations(@Nullable FlutterMutatorsStack other) {
+    if (this == other) {
+      return true;
+    }
+    if (other == null || mutators.size() != other.mutators.size()) {
+      return false;
+    }
+    for (int i = 0; i < mutators.size(); i++) {
+      final FlutterMutator a = mutators.get(i);
+      final FlutterMutator b = other.mutators.get(i);
+      if (a.type != b.type) {
+        return false;
+      }
+      switch (a.type) {
+        case CLIP_RECT:
+          if (!Objects.equals(a.rect, b.rect)) {
+            return false;
+          }
+          break;
+        case CLIP_RRECT:
+          if (!Objects.equals(a.rect, b.rect) || !Arrays.equals(a.radiis, b.radiis)) {
+            return false;
+          }
+          break;
+        case CLIP_PATH:
+          if (a.path != b.path) {
+            return false;
+          }
+          break;
+        case TRANSFORM:
+          if (!Objects.equals(a.matrix, b.matrix)) {
+            return false;
+          }
+          break;
+        case OPACITY:
+          if (Float.compare(a.opacity, b.opacity) != 0) {
+            return false;
+          }
+          break;
+      }
+    }
+    return true;
   }
 }

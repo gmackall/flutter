@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <utility>
+#include <vector>
 
 #include "flutter/fml/mapping.h"
 
@@ -285,6 +286,17 @@ class PlatformViewAndroidJNI {
                                       MutatorsStack mutators_stack) = 0;
 
   virtual void hidePlatformView2(int32_t view_id) = 0;
+
+  // Backdrop blurs covering platform views this frame, flattened as 14 floats
+  // per blur in device pixels: [left, top, right, bottom, sigma, alpha,
+  // topLeftX, topLeftY, topRightX, topRightY, bottomLeftX, bottomLeftY,
+  // bottomRightX, bottomRightY]. An empty vector clears any native blur or
+  // probes availability. `expected_supported` reflects whether the engine
+  // sliced this frame assuming native blur is enabled (so the platform can
+  // schedule a redraw when the actual state disagrees). Returns whether the
+  // platform can currently apply native backdrop blur.
+  virtual bool onBackdropBlurs2(const std::vector<float>& blurs,
+                                bool expected_supported) = 0;
 
   virtual void showOverlaySurface2() = 0;
 

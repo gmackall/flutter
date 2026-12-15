@@ -550,6 +550,22 @@ class ExternalViewEmbedder {
       const std::shared_ptr<DlImageFilter>& filter,
       const DlRect& filter_rect) {}
 
+  // Whether |BackdropFilterLayer::Preroll| should populate the enclosing
+  // |MutatorsStack| and invoke |PushBackdropFilterToVisitedPlatformViews|
+  // instead of |PushFilterToVisitedPlatformViews|. Returning false avoids
+  // copying the mutator stack when no visited platform views need it.
+  virtual bool ShouldReceiveBackdropFilterMutators() const { return false; }
+
+  // Pushes a backdrop |DlImageFilter| together with the enclosing
+  // |mutators_stack| (ordered outermost to innermost, matching
+  // |LayerStateStack::fill|). `filter_rect` is in global coordinates.
+  virtual void PushBackdropFilterToVisitedPlatformViews(
+      const std::shared_ptr<DlImageFilter>& filter,
+      const DlRect& filter_rect,
+      const MutatorsStack& mutators_stack) {
+    PushFilterToVisitedPlatformViews(filter, filter_rect);
+  }
+
   virtual void PushClipRectToVisitedPlatformViews(const DlRect& clip_rect) {}
   virtual void PushClipRRectToVisitedPlatformViews(
       const DlRoundRect& clip_rrect) {}

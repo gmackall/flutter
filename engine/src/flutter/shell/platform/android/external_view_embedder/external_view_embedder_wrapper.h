@@ -76,6 +76,27 @@ class AndroidExternalViewEmbedderWrapper final : public ExternalViewEmbedder {
   // |ExternalViewEmbedder|
   void Teardown() override;
 
+  // |ExternalViewEmbedder|
+  bool ShouldReceiveBackdropFilterMutators() const override;
+
+  // |ExternalViewEmbedder|
+  void PushFilterToVisitedPlatformViews(
+      const std::shared_ptr<DlImageFilter>& filter,
+      const DlRect& filter_rect) override;
+
+  // |ExternalViewEmbedder|
+  void PushBackdropFilterToVisitedPlatformViews(
+      const std::shared_ptr<DlImageFilter>& filter,
+      const DlRect& filter_rect,
+      const MutatorsStack& mutators_stack) override;
+
+  // Injects an HCPP embedder instance for unit tests that cannot construct a
+  // real Vulkan SurfaceControl context on the host.
+  void SetHcppViewEmbedderForTesting(
+      std::unique_ptr<AndroidExternalViewEmbedder2> embedder) {
+    hcpp_view_embedder_ = std::move(embedder);
+  }
+
  private:
   void EnsureInitialized();
 

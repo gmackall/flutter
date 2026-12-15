@@ -44,8 +44,16 @@ void BackdropFilterLayer::Preroll(PrerollContext* context) {
   Layer::AutoPrerollSaveLayerState save =
       Layer::AutoPrerollSaveLayerState::Create(context, true, bool{filter_});
   if (filter_ && context->view_embedder != nullptr) {
-    context->view_embedder->PushFilterToVisitedPlatformViews(
-        filter_, context->state_stack.device_cull_rect());
+    const DlRect device_cull_rect = context->state_stack.device_cull_rect();
+    if (context->view_embedder->ShouldReceiveBackdropFilterMutators()) {
+      MutatorsStack mutators;
+      context->state_stack.fill(&mutators);
+      context->view_embedder->PushBackdropFilterToVisitedPlatformViews(
+          filter_, device_cull_rect, mutators);
+    } else {
+      context->view_embedder->PushFilterToVisitedPlatformViews(
+          filter_, device_cull_rect);
+    }
   }
   DlRect child_paint_bounds;
   PrerollChildren(context, &child_paint_bounds);

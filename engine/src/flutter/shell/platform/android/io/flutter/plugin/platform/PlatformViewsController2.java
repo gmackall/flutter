@@ -100,11 +100,17 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     final ArrayList<Runnable> viewOps = new ArrayList<>();
     @Nullable SurfaceControl.Transaction platformTransaction;
     final ArrayList<SurfaceControl.Transaction> rasterTransactions = new ArrayList<>();
+    boolean hasBackdropBlurs = false;
+    @Nullable float[] backdropBlurs;
   }
 
   // Platform-thread only: defers a second frame that arrives before the current Choreographer
   // traversal has drawn the already-staged frame, so at most one frame is consumed per VSync.
   private final ArrayList<Runnable> pendingViewOps = new ArrayList<>();
+  private boolean hasPendingBackdropBlurs = false;
+  @Nullable private float[] pendingBackdropBlurs;
+  private boolean hasActiveBackdropBlurs = false;
+  @Nullable private float[] activeBackdropBlurs;
   @Nullable private QueuedFrame queuedFrame;
   private boolean frameStagedForTraversal = false;
   private boolean choreographerCallbackFired = false;
@@ -134,9 +140,21 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   private final Object overlayLock = new Object();
   @Nullable private Surface overlayerSurface = null;
   @Nullable private SurfaceControl overlaySurfaceControl = null;
+  // The carrier SurfaceControl that currently owns overlaySurfaceControl, or null when unparented
+  // or parented to the window's root SurfaceControl.
+  @Nullable private SurfaceControl overlayCarrierParent = null;
   private boolean overlaySurfaceNeedsReparent = false;
   private boolean overlaySurfaceNeedsVisibilitySync = false;
   @Nullable private Boolean overlaySurfaceVisible = null;
+
+  // Blurs BackdropFilters over platform views via SurfaceFlinger; see BackdropBlurCarrier.
+  // Platform-thread only.
+  private final BackdropBlurCarrier backdropBlurCarrier;
+  private boolean needsBlurSupportReschedule = false;
+  // Last FlutterMutatorView displayed in the currently executing frame's
+  // composition order, used to avoid redundant bringToFront() layout churn
+  // when platform-view z-order has not changed.
+  @Nullable private FlutterMutatorView lastDisplayedParentView = null;
 
   private final HashSet<Integer> viewsWithPendingSurfaceCallback = new HashSet<>();
 
@@ -147,6 +165,37 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     pendingRasterTransactions = new ArrayList<>();
     activeRasterTransactions = new ArrayList<>();
     motionEventTracker = MotionEventTracker.getInstance();
+    backdropBlurCarrier = createBackdropBlurCarrier(backdropBlurListener);
+  }
+
+  private final BackdropBlurCarrier.Listener backdropBlurListener =
+      new BackdropBlurCarrier.Listener() {
+        @Override
+        public void onCarrierSurfaceCreated() {
+          if (BackdropBlurCarrier.isSupported()) {
+            onBlurCarrierSurfaceCreated();
+          }
+        }
+
+        @Override
+        public void onCarrierSurfaceDestroyed(@Nullable SurfaceControl destroyedSurfaceControl) {
+          if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+            reparentOverlayToRootOrDetach(destroyedSurfaceControl);
+          }
+        }
+
+        @Override
+        public void onCrossWindowBlurEnabledChanged(boolean enabled) {
+          if (flutterView != null && flutterJNI != null && flutterJNI.isAttached()) {
+            flutterJNI.scheduleFrame();
+          }
+        }
+      };
+
+  @VisibleForTesting
+  @NonNull
+  BackdropBlurCarrier createBackdropBlurCarrier(@NonNull BackdropBlurCarrier.Listener listener) {
+    return new BackdropBlurCarrier(listener);
   }
 
   public void setRegistry(@NonNull PlatformViewRegistry registry) {
@@ -286,6 +335,11 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       platformViewsChannel.setPlatformViewsHandler(null);
     }
     destroyOverlaySurface();
+    if (BackdropBlurCarrier.isSupported()) {
+      backdropBlurCarrier.detachFromView();
+    }
+    needsBlurSupportReschedule = false;
+    lastDisplayedParentView = null;
     platformViewsChannel = null;
     context = null;
   }
@@ -297,6 +351,17 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
    * after the device rotates since the FlutterView is recreated after a rotation.
    */
   public void attachToView(@NonNull FlutterView newFlutterView) {
+    if (flutterView != null && flutterView != newFlutterView) {
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+        detachOverlayFromCarrier();
+      }
+      if (BackdropBlurCarrier.isSupported()) {
+        backdropBlurCarrier.detachFromView();
+      }
+      clearAllBackdropBlurs();
+      needsBlurSupportReschedule = false;
+      lastDisplayedParentView = null;
+    }
     flutterView = newFlutterView;
     // If an overlay SurfaceControl already exists (e.g. created on the raster thread before view
     // attachment, or carried across a view swap), mark it for reparenting to the new view's root
@@ -304,6 +369,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     boolean scheduleOverlayReparentFrame = false;
     synchronized (overlayLock) {
       if (overlaySurfaceControl != null) {
+        overlayCarrierParent = null;
         overlaySurfaceNeedsReparent = true;
         scheduleOverlayReparentFrame = true;
       }
@@ -338,7 +404,11 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     }
 
     destroyOverlaySurface();
+    if (BackdropBlurCarrier.isSupported()) {
+      backdropBlurCarrier.detachFromView();
+    }
     flutterView = null;
+    needsBlurSupportReschedule = false;
 
     if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
       dropTransactions();
@@ -398,10 +468,19 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
    */
   public void onDetachedFromJNI() {
     disposeAllViews();
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+      detachOverlayFromCarrier();
+    }
+    if (BackdropBlurCarrier.isSupported()) {
+      backdropBlurCarrier.detachFromView();
+    }
+    clearAllBackdropBlurs();
+    needsBlurSupportReschedule = false;
   }
 
   public void onPreEngineRestart() {
     disposeAllViews();
+    needsBlurSupportReschedule = false;
   }
 
   @Override
@@ -501,6 +580,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       // Dispose deletes the entry from platformViews and clears associated resources.
       channelHandler.dispose(viewId);
     }
+    lastDisplayedParentView = null;
   }
 
   /**
@@ -626,15 +706,35 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
 
     final FlutterMutatorView parentView = platformViewParent.get(viewId);
     parentView.readyToDisplay(mutatorsStack, x, y, width, height);
-    parentView.setVisibility(View.VISIBLE);
-    parentView.bringToFront();
+    if (parentView.getVisibility() != View.VISIBLE) {
+      parentView.setVisibility(View.VISIBLE);
+    }
+    if (flutterView != null && lastDisplayedParentView != null) {
+      if (lastDisplayedParentView != parentView) {
+        final int prevIndex = flutterView.indexOfChild(lastDisplayedParentView);
+        final int currIndex = flutterView.indexOfChild(parentView);
+        if (prevIndex >= 0 && currIndex >= 0 && currIndex <= prevIndex) {
+          parentView.bringToFront();
+        }
+      }
+    } else if (flutterView == null) {
+      parentView.bringToFront();
+    }
+    lastDisplayedParentView = parentView;
 
-    final FrameLayout.LayoutParams layoutParams =
-        new FrameLayout.LayoutParams(viewWidth, viewHeight, Gravity.LEFT | Gravity.TOP);
     final View view = platformViews.get(viewId).getView();
     if (view != null) {
-      view.setLayoutParams(layoutParams);
-      view.bringToFront();
+      final int gravity = Gravity.LEFT | Gravity.TOP;
+      final ViewGroup.LayoutParams currentParams = view.getLayoutParams();
+      if (!(currentParams instanceof FrameLayout.LayoutParams)
+          || currentParams.width != viewWidth
+          || currentParams.height != viewHeight
+          || ((FrameLayout.LayoutParams) currentParams).gravity != gravity) {
+        view.setLayoutParams(new FrameLayout.LayoutParams(viewWidth, viewHeight, gravity));
+      }
+      if (parentView.indexOfChild(view) != parentView.getChildCount() - 1) {
+        view.bringToFront();
+      }
       if (view instanceof SurfaceView) {
         maybeApplyClipToSurfaceView((SurfaceView) view, x, y, width, height, mutatorsStack, viewId);
       }
@@ -775,7 +875,9 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     }
 
     final FlutterMutatorView parentView = platformViewParent.get(viewId);
-    parentView.setVisibility(View.GONE);
+    if (parentView.getVisibility() != View.GONE) {
+      parentView.setVisibility(View.GONE);
+    }
   }
 
   @UiThread
@@ -787,6 +889,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
         queuedFrame = new QueuedFrame();
       }
       queuedFrame.viewOps.addAll(pendingViewOps);
+      queuedFrame.viewOps.add(() -> lastDisplayedParentView = null);
       pendingViewOps.clear();
       if (activePlatformTransaction != null) {
         if (queuedFrame.platformTransaction == null) {
@@ -800,15 +903,35 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       }
       queuedFrame.rasterTransactions.addAll(activeRasterTransactions);
       activeRasterTransactions.clear();
+      if (hasPendingBackdropBlurs) {
+        queuedFrame.hasBackdropBlurs = true;
+        queuedFrame.backdropBlurs = pendingBackdropBlurs;
+        hasPendingBackdropBlurs = false;
+        pendingBackdropBlurs = null;
+      }
+      flushBlurSupportRescheduleIfNeeded();
       return;
     }
 
     commitActiveFrame();
+    flushBlurSupportRescheduleIfNeeded();
+  }
+
+  @UiThread
+  private void flushBlurSupportRescheduleIfNeeded() {
+    if (!needsBlurSupportReschedule) {
+      return;
+    }
+    needsBlurSupportReschedule = false;
+    if (flutterView != null && flutterJNI != null && flutterJNI.isAttached()) {
+      flutterJNI.scheduleFrame();
+    }
   }
 
   @UiThread
   @RequiresApi(API_LEVELS.API_34)
   private void commitActiveFrame() {
+    lastDisplayedParentView = null;
     final SurfaceControl.Transaction platformTx = activePlatformTransaction;
     activePlatformTransaction = null;
 
@@ -824,10 +947,25 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     }
     activeRasterTransactions.clear();
 
+    final boolean commitHasBackdropBlurs = hasActiveBackdropBlurs;
+    final float[] commitBackdropBlurs = activeBackdropBlurs;
+    hasActiveBackdropBlurs = false;
+    activeBackdropBlurs = null;
+
     // The view or its window may detach before this posted frame runs.
     final AttachedSurfaceControl rootSurfaceControl =
         flutterView == null ? null : flutterView.getRootSurfaceControl();
     if (rootSurfaceControl == null) {
+      if (BackdropBlurCarrier.isSupported() && commitHasBackdropBlurs) {
+        if (flutterView != null) {
+          backdropBlurCarrier.prepareSanitizedBlurs(flutterView, commitBackdropBlurs);
+          if (backdropBlurCarrier.hasCarrier()) {
+            backdropBlurCarrier.syncBlurRegions(/*overlayParentedToCarrier=*/ false);
+          }
+        } else {
+          backdropBlurCarrier.clearBlurRegions();
+        }
+      }
       if (platformTx != null) {
         synchronized (overlayLock) {
           if (overlaySurfaceControl != null && overlaySurfaceVisible != null) {
@@ -840,9 +978,36 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       return;
     }
 
+    if (BackdropBlurCarrier.isSupported() && commitHasBackdropBlurs) {
+      backdropBlurCarrier.prepareSanitizedBlurs(flutterView, commitBackdropBlurs);
+    }
+    final SurfaceControl carrierSc =
+        BackdropBlurCarrier.isSupported() ? backdropBlurCarrier.getValidSurfaceControl() : null;
+
+    boolean overlayReadyOnCarrier = false;
+    boolean movedOverlayToCarrier = false;
+    SurfaceControl movedOverlaySc = null;
+    SurfaceControl previousCarrierParent = null;
     synchronized (overlayLock) {
       if (overlaySurfaceControl != null) {
-        tx = reparentOverlaySurfaceIfNeeded(tx, rootSurfaceControl);
+        if (carrierSc != null) {
+          if (overlayCarrierParent != carrierSc || overlaySurfaceNeedsReparent) {
+            previousCarrierParent = overlayCarrierParent;
+            movedOverlaySc = overlaySurfaceControl;
+            tx.reparent(overlaySurfaceControl, carrierSc)
+                .setLayer(overlaySurfaceControl, BackdropBlurCarrier.OVERLAY_LAYER_Z);
+            overlayCarrierParent = carrierSc;
+            overlaySurfaceNeedsReparent = false;
+            movedOverlayToCarrier = true;
+          }
+          overlayReadyOnCarrier = true;
+        } else {
+          if (overlayCarrierParent != null) {
+            overlayCarrierParent = null;
+            overlaySurfaceNeedsReparent = true;
+          }
+          tx = reparentOverlaySurfaceIfNeeded(tx, rootSurfaceControl);
+        }
         if (overlaySurfaceNeedsVisibilitySync && overlaySurfaceVisible != null) {
           tx.setVisibility(overlaySurfaceControl, overlaySurfaceVisible);
           overlaySurfaceNeedsVisibilitySync = false;
@@ -851,7 +1016,27 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     }
 
     flutterView.invalidate();
-    rootSurfaceControl.applyTransactionOnDraw(tx);
+    final boolean applied = rootSurfaceControl.applyTransactionOnDraw(tx);
+    tx.close();
+    if (movedOverlayToCarrier && !applied) {
+      synchronized (overlayLock) {
+        if (overlaySurfaceControl == movedOverlaySc) {
+          overlayCarrierParent = previousCarrierParent;
+          overlaySurfaceNeedsReparent = true;
+        }
+      }
+      overlayReadyOnCarrier = false;
+    }
+    if (BackdropBlurCarrier.isSupported() && backdropBlurCarrier.hasCarrier()) {
+      backdropBlurCarrier.syncBlurRegions(overlayReadyOnCarrier);
+    }
+    if (movedOverlayToCarrier
+        && !applied
+        && backdropBlurCarrier.hasDesiredBlurs()
+        && flutterJNI != null
+        && flutterJNI.isAttached()) {
+      flutterJNI.scheduleFrame();
+    }
     // Defer the next frame until this Choreographer traversal finishes so its View mutations do
     // not overwrite this frame's layout before draw. If the traversal skips drawing (e.g. a
     // pre-draw listener cancels draw), the next commit merges into ViewRootImpl's still-pending
@@ -905,6 +1090,8 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     activePlatformTransaction = pendingPlatformTransaction;
     pendingPlatformTransaction = savedPendingPlatformTx;
     activeRasterTransactions.addAll(next.rasterTransactions);
+    hasActiveBackdropBlurs = next.hasBackdropBlurs;
+    activeBackdropBlurs = next.backdropBlurs;
 
     commitActiveFrame();
   }
@@ -926,6 +1113,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     if (activePlatformTransaction != null) {
       // Discard a platform transaction whose onEndFrame() never ran.
       activePlatformTransaction.close();
+      lastDisplayedParentView = null;
       synchronized (overlayLock) {
         if (overlaySurfaceControl != null && overlaySurfaceVisible != null) {
           overlaySurfaceNeedsVisibilitySync = true;
@@ -950,6 +1138,8 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     frameStagedForTraversal = false;
     choreographerCallbackFired = false;
     pendingViewOps.clear();
+    lastDisplayedParentView = null;
+    clearAllBackdropBlurs();
     Choreographer.getInstance().removeFrameCallback(traversalFrameCallback);
     if (mainHandler != null) {
       mainHandler.removeCallbacks(traversalCompleteRunnable);
@@ -1081,10 +1271,16 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       surfaceControlToRelease = overlaySurfaceControl;
       overlayerSurface = null;
       overlaySurfaceControl = null;
+      overlayCarrierParent = null;
       overlaySurfaceNeedsReparent = false;
       overlaySurfaceNeedsVisibilitySync = false;
       overlaySurfaceVisible = null;
     }
+    if (BackdropBlurCarrier.isSupported()) {
+      backdropBlurCarrier.clearBlurRegions();
+    }
+    clearAllBackdropBlurs();
+    needsBlurSupportReschedule = false;
     if (surfaceToRelease != null) {
       surfaceToRelease.release();
     }
@@ -1148,7 +1344,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     try (SurfaceControl.Transaction reparentTx =
         rootSurfaceControl.buildReparentTransaction(overlaySurfaceControl)) {
       if (reparentTx != null) {
-        reparentTx.setLayer(overlaySurfaceControl, 1000);
+        reparentTx.setLayer(overlaySurfaceControl, BackdropBlurCarrier.OVERLAY_LAYER_Z);
         tx = tx.merge(reparentTx);
         overlaySurfaceNeedsReparent = false;
       }
@@ -1177,6 +1373,215 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       SurfaceControl.Transaction tx = platformTransaction();
       tx.setVisibility(overlaySurfaceControl, /*visible=*/ false);
     }
+  }
+
+  /**
+   * Queues this frame's {@code BackdropFilter} blurs that cover platform views. Each blur is 14
+   * floats in physical pixels (see {@link BackdropBlurCarrier#BLUR_FIELDS}). Participates in
+   * per-traversal frame staging so a subsequent frame's blurs never overwrite an already-staged
+   * frame, and returns whether native blur is currently available on this device.
+   *
+   * @param expectedSupported whether the engine sliced this frame assuming native blur is enabled
+   *     (used to schedule a redraw when the actual state disagrees, without mirroring engine state
+   *     in Java).
+   */
+  @UiThread
+  @RequiresApi(API_LEVELS.API_34)
+  public boolean onBackdropBlurs(@NonNull float[] blurs, boolean expectedSupported) {
+    flushCompletedTraversalIfNeeded();
+    if (!BackdropBlurCarrier.isSupported()) {
+      return false;
+    }
+    final float[] sanitized = backdropBlurCarrier.sanitizeBlurs(blurs);
+    final boolean hasValidBlurs = sanitized != null && sanitized.length > 0;
+    boolean supported;
+    if (flutterView == null || flutterView.getContext() == null) {
+      supported = false;
+    } else {
+      if (hasValidBlurs) {
+        backdropBlurCarrier.ensureListenerAttached(flutterView);
+      }
+      supported =
+          backdropBlurCarrier.isNativeBlurAvailable(flutterView, /*logIfDisabled=*/ hasValidBlurs);
+      if (!hasValidBlurs && !expectedSupported && !supported) {
+        // Attach the cross-window blur listener on probe frames while disabled so re-enabling
+        // cross-window blur wakes a static screen even after detach/reattach.
+        backdropBlurCarrier.ensureListenerAttached(flutterView);
+        supported =
+            backdropBlurCarrier.isNativeBlurAvailable(flutterView, /*logIfDisabled=*/ false);
+      }
+    }
+    if (frameStagedForTraversal) {
+      hasPendingBackdropBlurs = true;
+      pendingBackdropBlurs = sanitized;
+    } else {
+      hasActiveBackdropBlurs = true;
+      activeBackdropBlurs = sanitized;
+    }
+    if ((hasValidBlurs && !supported) || (supported && !expectedSupported)) {
+      // Defer scheduleFrame() until onEndFrame() so the caller stores the returned flag before the
+      // rescheduled frame can run.
+      needsBlurSupportReschedule = true;
+    }
+    return supported;
+  }
+
+  private void clearAllBackdropBlurs() {
+    hasPendingBackdropBlurs = false;
+    pendingBackdropBlurs = null;
+    hasActiveBackdropBlurs = false;
+    activeBackdropBlurs = null;
+    if (queuedFrame != null) {
+      queuedFrame.hasBackdropBlurs = false;
+      queuedFrame.backdropBlurs = null;
+    }
+  }
+
+  @UiThread
+  @RequiresApi(API_LEVELS.API_37)
+  private void onBlurCarrierSurfaceCreated() {
+    final SurfaceControl carrierSc = backdropBlurCarrier.getValidSurfaceControl();
+    if (carrierSc == null || flutterView == null) {
+      backdropBlurCarrier.syncBlurRegions(/*overlayParentedToCarrier=*/ false);
+      return;
+    }
+    final SurfaceControl overlaySc;
+    final boolean alreadyOnCarrier;
+    synchronized (overlayLock) {
+      overlaySc = overlaySurfaceControl;
+      alreadyOnCarrier = overlaySc != null && overlayCarrierParent == carrierSc;
+    }
+    if (overlaySc == null) {
+      backdropBlurCarrier.syncBlurRegions(/*overlayParentedToCarrier=*/ false);
+      return;
+    }
+    boolean overlayReadyOnCarrier = alreadyOnCarrier;
+    if (!alreadyOnCarrier) {
+      final AttachedSurfaceControl rootSurfaceControl = flutterView.getRootSurfaceControl();
+      if (rootSurfaceControl != null) {
+        try (SurfaceControl.Transaction reparentTx = new SurfaceControl.Transaction()) {
+          reparentTx
+              .reparent(overlaySc, carrierSc)
+              .setLayer(overlaySc, BackdropBlurCarrier.OVERLAY_LAYER_Z);
+          if (rootSurfaceControl.applyTransactionOnDraw(reparentTx)) {
+            synchronized (overlayLock) {
+              if (overlaySurfaceControl == overlaySc) {
+                overlayCarrierParent = carrierSc;
+                overlaySurfaceNeedsReparent = false;
+              }
+            }
+            overlayReadyOnCarrier = true;
+          }
+        }
+      }
+      if (!overlayReadyOnCarrier) {
+        synchronized (overlayLock) {
+          if (overlaySurfaceControl == overlaySc) {
+            overlaySurfaceNeedsReparent = true;
+          }
+        }
+      }
+    }
+    // Always sync (even when !hasDesiredBlurs or !overlayReadyOnCarrier) so any blur regions
+    // retained by SurfaceView across surface destruction are cleared before presentation.
+    backdropBlurCarrier.syncBlurRegions(overlayReadyOnCarrier);
+    if (backdropBlurCarrier.hasDesiredBlurs()) {
+      if (overlayReadyOnCarrier) {
+        flutterView.invalidate();
+      } else if (flutterJNI != null && flutterJNI.isAttached()) {
+        flutterJNI.scheduleFrame();
+      }
+    }
+  }
+
+  /**
+   * Synchronously detaches the overlay from the old carrier during a direct view swap or JNI detach
+   * without enqueuing a deferred reparent back to the old view's root SurfaceControl (which could
+   * steal the overlay back if the old view draws later than the new view).
+   */
+  @UiThread
+  @RequiresApi(API_LEVELS.API_34)
+  private void detachOverlayFromCarrier() {
+    final SurfaceControl overlaySc;
+    synchronized (overlayLock) {
+      if (overlaySurfaceControl == null || overlayCarrierParent == null) {
+        return;
+      }
+      overlaySc = overlaySurfaceControl;
+      overlayCarrierParent = null;
+      overlaySurfaceNeedsReparent = true;
+    }
+    try (SurfaceControl.Transaction immediateDetachTx = new SurfaceControl.Transaction()) {
+      immediateDetachTx.reparent(overlaySc, null).apply();
+    }
+  }
+
+  @UiThread
+  @RequiresApi(API_LEVELS.API_34)
+  private void reparentOverlayToRootOrDetach(@Nullable SurfaceControl expectedCarrier) {
+    final SurfaceControl overlaySc;
+    synchronized (overlayLock) {
+      if (overlaySurfaceControl == null || overlayCarrierParent == null) {
+        return;
+      }
+      if (expectedCarrier != null && overlayCarrierParent != expectedCarrier) {
+        return;
+      }
+      overlaySc = overlaySurfaceControl;
+      overlayCarrierParent = null;
+    }
+    final AttachedSurfaceControl rootSurfaceControl =
+        flutterView == null ? null : flutterView.getRootSurfaceControl();
+    boolean drawReparentedToRoot = false;
+    boolean reparentedToRoot = false;
+    if (rootSurfaceControl != null) {
+      // Enqueue on the pending draw transaction so this stays ordered after any not-yet-drawn
+      // reparent to the carrier submitted via applyTransactionOnDraw().
+      try (SurfaceControl.Transaction drawTx =
+          rootSurfaceControl.buildReparentTransaction(overlaySc)) {
+        if (drawTx != null) {
+          drawTx.setLayer(overlaySc, BackdropBlurCarrier.OVERLAY_LAYER_Z);
+          if (rootSurfaceControl.applyTransactionOnDraw(drawTx)) {
+            drawReparentedToRoot = true;
+            flutterView.invalidate();
+          }
+        }
+      }
+      // Also apply immediately so the overlay is rescued before the carrier's SurfaceControl is
+      // released synchronously after surfaceDestroyed().
+      try (SurfaceControl.Transaction immediateTx =
+          rootSurfaceControl.buildReparentTransaction(overlaySc)) {
+        if (immediateTx != null) {
+          immediateTx.setLayer(overlaySc, BackdropBlurCarrier.OVERLAY_LAYER_Z).apply();
+          reparentedToRoot = true;
+        }
+      }
+    }
+    if (!reparentedToRoot) {
+      if (rootSurfaceControl != null) {
+        try (SurfaceControl.Transaction drawDetachTx = new SurfaceControl.Transaction()) {
+          if (rootSurfaceControl.applyTransactionOnDraw(drawDetachTx.reparent(overlaySc, null))) {
+            flutterView.invalidate();
+          }
+        }
+      }
+      try (SurfaceControl.Transaction immediateDetachTx = new SurfaceControl.Transaction()) {
+        immediateDetachTx.reparent(overlaySc, null).apply();
+      }
+    }
+    if (!reparentedToRoot || !drawReparentedToRoot) {
+      synchronized (overlayLock) {
+        if (overlaySurfaceControl == overlaySc) {
+          overlaySurfaceNeedsReparent = true;
+        }
+      }
+    }
+  }
+
+  @VisibleForTesting
+  @NonNull
+  BackdropBlurCarrier getBackdropBlurCarrierForTest() {
+    return backdropBlurCarrier;
   }
 
   public boolean isHcppEnabled() {
@@ -1232,6 +1637,9 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
               mutatorViewParent.removeView(parentView);
             }
             platformViewParent.remove(viewId);
+            if (lastDisplayedParentView == parentView) {
+              lastDisplayedParentView = null;
+            }
           }
         }
 

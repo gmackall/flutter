@@ -14,6 +14,7 @@ import android.graphics.Path;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.FrameLayout;
@@ -95,19 +96,44 @@ public class FlutterMutatorView extends FrameLayout {
 
   /**
    * Pass the necessary parameters to the view so it can apply correct mutations to its children.
+   * Callers should pass a new {@link FlutterMutatorsStack} rather than mutating a previously passed
+   * instance in place.
    */
   public void readyToDisplay(
       @NonNull FlutterMutatorsStack mutatorsStack, int left, int top, int width, int height) {
+    final FlutterMutatorsStack previousMutatorsStack = this.mutatorsStack;
+    final int previousLeft = this.left;
+    final int previousTop = this.top;
     this.mutatorsStack = mutatorsStack;
     this.left = left;
     this.top = top;
-    FrameLayout.LayoutParams layoutParams =
-        new FrameLayout.LayoutParams(width, height, Gravity.LEFT | Gravity.TOP);
-    layoutParams.leftMargin = left;
-    layoutParams.topMargin = top;
-    setLayoutParams(layoutParams);
-    setWillNotDraw(false);
+    final int gravity = Gravity.LEFT | Gravity.TOP;
+    final ViewGroup.LayoutParams currentParams = getLayoutParams();
+    final boolean layoutChanged =
+        !(currentParams instanceof FrameLayout.LayoutParams)
+            || currentParams.width != width
+            || currentParams.height != height
+            || ((FrameLayout.LayoutParams) currentParams).leftMargin != left
+            || ((FrameLayout.LayoutParams) currentParams).topMargin != top
+            || ((FrameLayout.LayoutParams) currentParams).gravity != gravity;
+    if (layoutChanged) {
+      FrameLayout.LayoutParams layoutParams = new FrameLayout.LayoutParams(width, height, gravity);
+      layoutParams.leftMargin = left;
+      layoutParams.topMargin = top;
+      setLayoutParams(layoutParams);
+    }
+    if (willNotDraw()) {
+      setWillNotDraw(false);
+    }
     updateOpacity();
+    if (!layoutChanged
+        && (previousLeft != left
+            || previousTop != top
+            || (previousMutatorsStack != mutatorsStack
+                && (previousMutatorsStack == null
+                    || !previousMutatorsStack.hasSameVisualMutations(mutatorsStack))))) {
+      invalidate();
+    }
   }
 
   // Apply opacity via View.setAlpha rather than View.LAYER_TYPE_HARDWARE. Flutter's minSdk (24) is
