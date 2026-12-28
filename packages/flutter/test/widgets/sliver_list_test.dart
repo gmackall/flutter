@@ -427,6 +427,252 @@ void main() {
       expect(element.childCount, above53BitCount);
     }
   });
+
+  testWidgets('SliverList handles negative indices returned by findChildIndexCallback', (
+    WidgetTester tester,
+  ) async {
+    // Regression test for https://github.com/flutter/flutter/issues/107123.
+    Widget buildList(int count, int returnedIndex) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: CustomScrollView(
+          slivers: <Widget>[
+            SliverList(
+              delegate: SliverChildBuilderDelegate(
+                (BuildContext context, int index) {
+                  return SizedBox(
+                    key: ValueKey<int>(index),
+                    height: 40.0,
+                    child: Text('Item $index'),
+                  );
+                },
+                findChildIndexCallback: (Key key) => returnedIndex,
+                childCount: count,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildList(4, -1));
+    await tester.pumpWidget(buildList(5, -1));
+    for (var i = 0; i < 5; i += 1) {
+      expect(find.text('Item $i'), findsOneWidget);
+    }
+
+    await tester.pumpWidget(buildList(6, -34875394875));
+    for (var i = 0; i < 6; i += 1) {
+      expect(find.text('Item $i'), findsOneWidget);
+    }
+  });
+
+  testWidgets(
+    'SliverList removes and reorders keyed children when findChildIndexCallback returns -1',
+    (WidgetTester tester) async {
+      final disposed = <String>[];
+
+      Widget buildList(List<String> items) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: CustomScrollView(
+            slivers: <Widget>[
+              SliverList.builder(
+                itemCount: items.length,
+                itemBuilder: (BuildContext context, int index) {
+                  final String label = items[index];
+                  return _TrackedTile(
+                    key: ValueKey<String>(label),
+                    label: label,
+                    onDispose: () => disposed.add(label),
+                  );
+                },
+                findChildIndexCallback: (Key key) {
+                  return items.indexOf((key as ValueKey<String>).value);
+                },
+              ),
+            ],
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildList(<String>['A', 'B', 'C', 'D']));
+      final State<_TrackedTile> stateA = tester.state(find.byKey(const ValueKey<String>('A')));
+      final State<_TrackedTile> stateC = tester.state(find.byKey(const ValueKey<String>('C')));
+
+      // Remove B and D (both return -1 from indexOf) while moving C to index 0
+      // and A to index 2.
+      await tester.pumpWidget(buildList(<String>['C', 'X', 'A', 'Y']));
+      expect(disposed, unorderedEquals(<String>['B', 'D']));
+      expect(tester.state(find.byKey(const ValueKey<String>('C'))), same(stateC));
+      expect(tester.state(find.byKey(const ValueKey<String>('A'))), same(stateA));
+      expect(tester.getTopLeft(find.text('C')).dy, 0.0);
+      expect(tester.getTopLeft(find.text('X')).dy, 50.0);
+      expect(tester.getTopLeft(find.text('A')).dy, 100.0);
+      expect(tester.getTopLeft(find.text('Y')).dy, 150.0);
+
+      // Remove C, X, and A while moving Y into index 0.
+      final State<_TrackedTile> stateY = tester.state(find.byKey(const ValueKey<String>('Y')));
+      disposed.clear();
+      await tester.pumpWidget(buildList(<String>['Y']));
+      expect(disposed, unorderedEquals(<String>['C', 'X', 'A']));
+      expect(tester.state(find.byKey(const ValueKey<String>('Y'))), same(stateY));
+      expect(tester.getTopLeft(find.text('Y')).dy, 0.0);
+    },
+  );
+
+  testWidgets('SliverFixedExtentList handles negative indices from findChildIndexCallback', (
+    WidgetTester tester,
+  ) async {
+    final disposed = <String>[];
+
+    Widget buildList(List<String> items) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: CustomScrollView(
+          slivers: <Widget>[
+            SliverFixedExtentList.builder(
+              itemExtent: 50.0,
+              itemCount: items.length,
+              itemBuilder: (BuildContext context, int index) {
+                final String label = items[index];
+                return _TrackedTile(
+                  key: ValueKey<String>(label),
+                  label: label,
+                  onDispose: () => disposed.add(label),
+                );
+              },
+              findChildIndexCallback: (Key key) {
+                return items.indexOf((key as ValueKey<String>).value);
+              },
+            ),
+          ],
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildList(<String>['A', 'B', 'C']));
+    final State<_TrackedTile> stateC = tester.state(find.byKey(const ValueKey<String>('C')));
+
+    await tester.pumpWidget(buildList(<String>['C', 'D']));
+    expect(disposed, unorderedEquals(<String>['A', 'B']));
+    expect(tester.state(find.byKey(const ValueKey<String>('C'))), same(stateC));
+    expect(find.text('C'), findsOneWidget);
+    expect(find.text('D'), findsOneWidget);
+  });
+
+  testWidgets('SliverList.separated handles negative indices from findItemIndexCallback', (
+    WidgetTester tester,
+  ) async {
+    final disposed = <String>[];
+
+    Widget buildList(List<String> items) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: CustomScrollView(
+          slivers: <Widget>[
+            SliverList.separated(
+              itemCount: items.length,
+              itemBuilder: (BuildContext context, int index) {
+                final String label = items[index];
+                return _TrackedTile(
+                  key: ValueKey<String>(label),
+                  label: label,
+                  onDispose: () => disposed.add(label),
+                );
+              },
+              separatorBuilder: (BuildContext context, int index) => const SizedBox(height: 10.0),
+              findItemIndexCallback: (Key key) {
+                return items.indexOf((key as ValueKey<String>).value);
+              },
+            ),
+          ],
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildList(<String>['A', 'B', 'C', 'D']));
+    final State<_TrackedTile> stateD = tester.state(find.byKey(const ValueKey<String>('D')));
+
+    await tester.pumpWidget(buildList(<String>['D']));
+    expect(disposed, unorderedEquals(<String>['A', 'B', 'C']));
+    expect(tester.state(find.byKey(const ValueKey<String>('D'))), same(stateD));
+  });
+
+  testWidgets('SliverChildDelegate.build is not called for negative findIndexByKey results', (
+    WidgetTester tester,
+  ) async {
+    final builtIndices = <int>[];
+
+    Widget buildList(List<String> items) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: CustomScrollView(
+          slivers: <Widget>[
+            SliverList(
+              delegate: _RecordingDelegate(items: items, builtIndices: builtIndices),
+            ),
+          ],
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildList(<String>['A']));
+    builtIndices.clear();
+    await tester.pumpWidget(buildList(<String>['B']));
+    expect(builtIndices.every((int index) => index >= 0), isTrue);
+    expect(find.text('B'), findsOneWidget);
+    expect(find.text('A'), findsNothing);
+  });
+}
+
+class _TrackedTile extends StatefulWidget {
+  const _TrackedTile({required this.label, required this.onDispose, super.key});
+
+  final String label;
+  final VoidCallback onDispose;
+
+  @override
+  State<_TrackedTile> createState() => _TrackedTileState();
+}
+
+class _TrackedTileState extends State<_TrackedTile> {
+  @override
+  void dispose() {
+    widget.onDispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(height: 50.0, child: Text(widget.label));
+  }
+}
+
+class _RecordingDelegate extends SliverChildDelegate {
+  const _RecordingDelegate({required this.items, required this.builtIndices});
+
+  final List<String> items;
+  final List<int> builtIndices;
+
+  @override
+  Widget? build(BuildContext context, int index) {
+    builtIndices.add(index);
+    if (index < 0 || index >= items.length) {
+      return null;
+    }
+    final String label = items[index];
+    return SizedBox(key: ValueKey<String>(label), height: 50.0, child: Text(label));
+  }
+
+  @override
+  int? get estimatedChildCount => items.length;
+
+  @override
+  int? findIndexByKey(Key key) => -1;
+
+  @override
+  bool shouldRebuild(covariant _RecordingDelegate oldDelegate) => true;
 }
 
 Widget _buildSliverListRenderWidgetChild(List<String> items, ScrollController controller) {
