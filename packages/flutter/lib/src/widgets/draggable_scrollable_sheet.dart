@@ -818,7 +818,7 @@ class _DraggableScrollableSheetScrollController extends ScrollController {
       physics: physics.applyTo(const AlwaysScrollableScrollPhysics()),
       context: context,
       oldPosition: oldPosition,
-      getExtent: () => extent,
+      controller: this,
     );
   }
 
@@ -850,6 +850,31 @@ class _DraggableScrollableSheetScrollController extends ScrollController {
     onPositionDetached?.call();
     super.detach(position);
   }
+
+  bool _hasOtherSheetActivity(_DraggableScrollableSheetScrollPosition current) {
+    for (final ScrollPosition position in positions) {
+      if (position != current &&
+          position is _DraggableScrollableSheetScrollPosition &&
+          position._hasSheetActivity) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _cancelOtherSheetBallisticActivities(_DraggableScrollableSheetScrollPosition current) {
+    if (positions.isEmpty || (positions.length == 1 && positions.single == current)) {
+      return;
+    }
+    for (final position in List<ScrollPosition>.of(positions)) {
+      if (position != current &&
+          positions.contains(position) &&
+          position is _DraggableScrollableSheetScrollPosition &&
+          position._hasSheetBallisticActivity) {
+        position.goIdle();
+      }
+    }
+  }
 }
 
 /// A scroll position that manages scroll activities for
@@ -869,13 +894,31 @@ class _DraggableScrollableSheetScrollPosition extends ScrollPositionWithSingleCo
     required super.physics,
     required super.context,
     super.oldPosition,
-    required this.getExtent,
+    required this.controller,
   });
 
-  final _DraggableSheetExtent Function() getExtent;
+  final _DraggableScrollableSheetScrollController controller;
   bool get listShouldScroll => pixels > 0.0;
 
-  _DraggableSheetExtent get extent => getExtent();
+  _DraggableSheetExtent get extent => controller.extent;
+
+  static bool _isSheetActivity(ScrollActivity? activity) {
+    return activity is HoldScrollActivity ||
+        activity is DragScrollActivity ||
+        activity is _DraggableSheetBallisticScrollActivity;
+  }
+
+  bool get _hasSheetActivity => _isSheetActivity(activity);
+
+  bool get _hasSheetBallisticActivity => activity is _DraggableSheetBallisticScrollActivity;
+
+  @override
+  void beginActivity(ScrollActivity? newActivity) {
+    super.beginActivity(newActivity);
+    if (_isSheetActivity(newActivity)) {
+      controller._cancelOtherSheetBallisticActivities(this);
+    }
+  }
 
   @override
   void applyUserOffset(double delta) {
@@ -906,7 +949,12 @@ class _DraggableScrollableSheetScrollPosition extends ScrollPositionWithSingleCo
   void goBallistic(double velocity) {
     if ((velocity == 0.0 && !_shouldSnap()) ||
         (velocity < 0.0 && listShouldScroll) ||
-        (velocity > 0.0 && extent.isAtMax)) {
+        (velocity > 0.0 && extent.isAtMax) ||
+        // If this position is already coasting its own scroll offset, keep
+        // scrolling it instead of taking over the sheet when dimensions change
+        // (for example, as another attached position finishes snapping).
+        (velocity != 0.0 && activity is BallisticScrollActivity) ||
+        controller._hasOtherSheetActivity(this)) {
       super.goBallistic(velocity);
       return;
     }
