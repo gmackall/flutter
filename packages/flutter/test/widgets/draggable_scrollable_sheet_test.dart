@@ -2428,4 +2428,379 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Snap does not oscillate or fight an active drag with multiple ScrollPositions', (
+    WidgetTester tester,
+  ) async {
+    // Regression test for https://github.com/flutter/flutter/issues/119966
+    final controller = DraggableScrollableController();
+    addTearDown(controller.dispose);
+    late ScrollController innerController;
+    final sizes = <double>[];
+    controller.addListener(() => sizes.add(controller.size));
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: DraggableScrollableSheet(
+          controller: controller,
+          snap: true,
+          snapSizes: const <double>[0.5],
+          snapAnimationDuration: const Duration(milliseconds: 200),
+          builder: (BuildContext context, ScrollController scrollController) {
+            innerController = scrollController;
+            return CustomScrollView(
+              controller: scrollController,
+              slivers: <Widget>[
+                SliverFillRemaining(
+                  child: SingleChildScrollView(
+                    controller: scrollController,
+                    child: const SizedBox(height: 1200, child: Text('Inner')),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    expect(innerController.positions.length, 2);
+    expect(controller.size, 0.5);
+
+    // Drag up partway and keep holding: the idle outer position must not snap
+    // the sheet back when the viewport resizes.
+    final TestGesture drag = await tester.startGesture(const Offset(100, 450));
+    await drag.moveBy(const Offset(0, -30));
+    await tester.pump();
+    await drag.moveBy(const Offset(0, -60));
+    await tester.pump();
+    final double draggedSize = controller.size;
+    expect(draggedSize, closeTo(0.6, precisionErrorTolerance));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(controller.size, closeTo(draggedSize, precisionErrorTolerance));
+
+    // Releasing snaps monotonically back to 0.5.
+    sizes.clear();
+    await drag.up();
+    await tester.pump();
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(controller.size, 0.5);
+    expect(sizes, isNotEmpty);
+    for (var i = 1; i < sizes.length; i++) {
+      expect(sizes[i], lessThanOrEqualTo(sizes[i - 1]));
+    }
+
+    // Flinging upward snaps monotonically to 1.0 without oscillating against
+    // the idle outer position.
+    sizes.clear();
+    await tester.flingFrom(const Offset(100, 450), const Offset(0, -60), 1000);
+    for (var i = 0; i < 30; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(controller.size, 1.0);
+    expect(sizes, isNotEmpty);
+    for (var i = 1; i < sizes.length; i++) {
+      expect(sizes[i], greaterThanOrEqualTo(sizes[i - 1]));
+    }
+  });
+
+  testWidgets('Idle ScrollPosition still settles overscroll while another position snaps sheet', (
+    WidgetTester tester,
+  ) async {
+    final controller = DraggableScrollableController();
+    addTearDown(controller.dispose);
+    final sizes = <double>[];
+    controller.addListener(() => sizes.add(controller.size));
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: DraggableScrollableSheet(
+          controller: controller,
+          snap: true,
+          snapSizes: const <double>[0.5],
+          snapAnimationDuration: const Duration(milliseconds: 200),
+          builder: (BuildContext context, ScrollController scrollController) {
+            return Row(
+              children: <Widget>[
+                Expanded(
+                  child: ListView(
+                    physics: const BouncingScrollPhysics(),
+                    controller: scrollController,
+                    children: const <Widget>[SizedBox(height: 500, child: Text('Left'))],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    controller: scrollController,
+                    children: const <Widget>[SizedBox(height: 1200, child: Text('Right'))],
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    final ScrollPosition leftPosition = Scrollable.of(tester.element(find.text('Left'))).position;
+    leftPosition.jumpTo(leftPosition.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(leftPosition.pixels, 200.0);
+
+    // Drag Right up past the midpoint and release: Left's viewport grows so its
+    // maxScrollExtent drops to 0.0, and Left must settle back into range without
+    // interfering with Right's snap to 1.0.
+    sizes.clear();
+    await tester.dragFrom(const Offset(600, 450), const Offset(0, -240));
+    await tester.pumpAndSettle();
+    expect(controller.size, 1.0);
+    expect(leftPosition.pixels, closeTo(0.0, precisionErrorTolerance));
+    for (var i = 1; i < sizes.length; i++) {
+      expect(sizes[i], greaterThanOrEqualTo(sizes[i - 1]));
+    }
+  });
+
+  testWidgets(
+    'Enabling and updating snap with multiple idle ScrollPositions runs at normal speed',
+    (WidgetTester tester) async {
+      final controller = DraggableScrollableController();
+      addTearDown(controller.dispose);
+
+      Widget buildSheet({required bool snap, required List<double> snapSizes}) {
+        return TestWidgetsApp(
+          home: DraggableScrollableSheet(
+            controller: controller,
+            snap: snap,
+            snapSizes: snapSizes,
+            snapAnimationDuration: const Duration(milliseconds: 400),
+            builder: (BuildContext context, ScrollController scrollController) {
+              return Row(
+                children: <Widget>[
+                  Expanded(
+                    child: ListView(
+                      controller: scrollController,
+                      children: const <Widget>[SizedBox(height: 1200, child: Text('Left'))],
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView(
+                      controller: scrollController,
+                      children: const <Widget>[SizedBox(height: 1200, child: Text('Right'))],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildSheet(snap: false, snapSizes: const <double>[0.5]));
+      await tester.dragFrom(const Offset(100, 450), const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(controller.size, closeTo(0.7, precisionErrorTolerance));
+
+      // Only one idle position may start the snap, so at 200ms of a 400ms snap
+      // from 0.7 to 0.5 the sheet is halfway (~0.6), not already at 0.5.
+      await tester.pumpWidget(buildSheet(snap: true, snapSizes: const <double>[0.5]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(controller.size, closeTo(0.6, 0.02));
+
+      // Updating snapSizes mid-snap retargets only the active snap animation at
+      // normal speed (from ~0.6 to 0.8 over 400ms -> ~0.7 after 200ms).
+      await tester.pumpWidget(buildSheet(snap: true, snapSizes: const <double>[0.8]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(controller.size, closeTo(0.7, 0.02));
+
+      await tester.pumpAndSettle();
+      expect(controller.size, closeTo(0.8, precisionErrorTolerance));
+    },
+  );
+
+  testWidgets('Touching another or nested ScrollPosition mid-snap halts and resumes on release', (
+    WidgetTester tester,
+  ) async {
+    final controller = DraggableScrollableController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: GestureDetector(
+          onTap: () {},
+          child: DraggableScrollableSheet(
+            controller: controller,
+            snap: true,
+            snapSizes: const <double>[0.5],
+            snapAnimationDuration: const Duration(milliseconds: 400),
+            builder: (BuildContext context, ScrollController scrollController) {
+              return Row(
+                children: <Widget>[
+                  Expanded(
+                    child: CustomScrollView(
+                      controller: scrollController,
+                      slivers: <Widget>[
+                        SliverFillRemaining(
+                          child: SingleChildScrollView(
+                            controller: scrollController,
+                            child: const SizedBox(height: 1200, child: Text('Nested')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView(
+                      controller: scrollController,
+                      children: const <Widget>[SizedBox(height: 1200, child: Text('Sibling'))],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+
+    // Start a snap from the sibling list, then hold on the nested side.
+    final TestGesture drag = await tester.startGesture(const Offset(600, 450));
+    await drag.moveBy(const Offset(0, -30));
+    await tester.pump();
+    await drag.moveBy(const Offset(0, -120));
+    await tester.pump();
+    await drag.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final double midSnap = controller.size;
+    expect(midSnap, greaterThan(0.55));
+
+    final TestGesture hold = await tester.startGesture(const Offset(100, 450));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(controller.size, closeTo(midSnap, precisionErrorTolerance));
+
+    // Releasing without dragging cancels both nested holds and resumes the snap.
+    await hold.up();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    await tester.pumpAndSettle();
+    expect(controller.size, 0.5);
+  });
+
+  testWidgets('Inner ballistic fling does not hijack sheet when another ScrollPosition snaps', (
+    WidgetTester tester,
+  ) async {
+    final controller = DraggableScrollableController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: DraggableScrollableSheet(
+          controller: controller,
+          initialChildSize: 1.0,
+          snap: true,
+          snapSizes: const <double>[0.5],
+          snapAnimationDuration: const Duration(milliseconds: 100),
+          builder: (BuildContext context, ScrollController scrollController) {
+            return Row(
+              children: <Widget>[
+                Expanded(
+                  child: ListView(
+                    controller: scrollController,
+                    children: const <Widget>[SizedBox(height: 5000, child: Text('Left'))],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    controller: scrollController,
+                    children: const <Widget>[SizedBox(height: 5000, child: Text('Right'))],
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    // Fling Left to start a BallisticScrollActivity on its own list while at max.
+    await tester.flingFrom(const Offset(100, 300), const Offset(0, -100), 4000);
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(controller.size, 1.0);
+
+    // Drag Right down past the midpoint (0.75) and release: the sheet snaps to
+    // 0.5 and stays there instead of being pulled back to 1.0 by Left's fling.
+    final TestGesture drag = await tester.startGesture(const Offset(600, 300));
+    await drag.moveBy(const Offset(0, 260));
+    await tester.pump();
+    await drag.up();
+    await tester.pump();
+    for (var i = 0; i < 30; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await tester.pumpAndSettle();
+    expect(controller.size, 0.5);
+  });
+
+  testWidgets('Snap waits until a hold on another ScrollPosition is released', (
+    WidgetTester tester,
+  ) async {
+    final controller = DraggableScrollableController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: DraggableScrollableSheet(
+          controller: controller,
+          snap: true,
+          snapSizes: const <double>[0.5],
+          snapAnimationDuration: const Duration(milliseconds: 200),
+          builder: (BuildContext context, ScrollController scrollController) {
+            return Row(
+              children: <Widget>[
+                Expanded(
+                  child: ListView(
+                    controller: scrollController,
+                    children: const <Widget>[SizedBox(height: 1200, child: Text('Left'))],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    controller: scrollController,
+                    children: const <Widget>[SizedBox(height: 1200, child: Text('Right'))],
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    final TestGesture holdRight = await tester.startGesture(const Offset(600, 450));
+    await tester.pump();
+
+    final TestGesture dragLeft = await tester.startGesture(const Offset(100, 450));
+    await dragLeft.moveBy(const Offset(0, -90));
+    await tester.pump();
+    final double draggedSize = controller.size;
+    expect(draggedSize, closeTo(0.65, precisionErrorTolerance));
+
+    // Releasing Left while Right is still held does not start a snap.
+    await dragLeft.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(controller.size, closeTo(draggedSize, precisionErrorTolerance));
+
+    // Releasing Right lets the sheet snap to 0.5.
+    await holdRight.up();
+    await tester.pumpAndSettle();
+    expect(controller.size, 0.5);
+  });
 }
