@@ -118,3 +118,46 @@ class TestWidgetInspectorService extends Object with WidgetInspectorService {
     rebuildCount = 0;
   }
 }
+
+/// Builds a [StatefulWidget] whose creation location belongs to this file
+/// rather than the caller's file, for testing local-ancestor resolution when a
+/// non-local widget throws in a lifecycle callback.
+Widget createNonLocalLifecycleWidget({
+  VoidCallback? onInitState,
+  VoidCallback? onDeactivate,
+  Widget child = const SizedBox(),
+}) {
+  return _NonLocalLifecycleWidget(
+    onInitState: onInitState,
+    onDeactivate: onDeactivate,
+    child: child,
+  );
+}
+
+class _NonLocalLifecycleWidget extends StatefulWidget {
+  const _NonLocalLifecycleWidget({this.onInitState, this.onDeactivate, required this.child});
+
+  final VoidCallback? onInitState;
+  final VoidCallback? onDeactivate;
+  final Widget child;
+
+  @override
+  State<_NonLocalLifecycleWidget> createState() => _NonLocalLifecycleWidgetState();
+}
+
+class _NonLocalLifecycleWidgetState extends State<_NonLocalLifecycleWidget> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInitState?.call();
+  }
+
+  @override
+  void deactivate() {
+    super.deactivate();
+    widget.onDeactivate?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}

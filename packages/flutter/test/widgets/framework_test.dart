@@ -10,6 +10,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:leak_tracker_testing/leak_tracker_testing.dart';
 
+import 'widget_inspector_test_utils.dart';
+
 typedef ElementRebuildCallback = void Function(StatefulElement element);
 
 const Color _green = Color(0xFF00FF00);
@@ -2170,6 +2172,545 @@ The findRenderObject() method was called for the following element:
       expect(element.debugIsDefunct, true);
     },
   );
+
+  group('relevant error-causing widget for lifecycle exceptions', () {
+    void installLocalPubRoot() {
+      final service = _LocalPubRootInspectorService();
+      addTearDown(service.install());
+      if (service.isWidgetCreationTracked()) {
+        final Map<String, Object?> jsonObject = const SizedBox().toDiagnosticsNode().toJsonMap(
+          InspectorSerializationDelegate(service: service),
+        );
+        final file = (jsonObject['creationLocation']! as Map<String, Object?>)['file']! as String;
+        // Mark only framework_test.dart as local so widgets created in helper
+        // files or package:flutter are treated as non-local.
+        service.setLocalFile(file);
+      }
+    }
+
+    Future<List<FlutterErrorDetails>> captureErrors(Future<void> Function() action) async {
+      final errors = <FlutterErrorDetails>[];
+      final FlutterExceptionHandler? oldOnError = FlutterError.onError;
+      FlutterError.onError = errors.add;
+      try {
+        await action();
+      } finally {
+        FlutterError.onError = oldOnError;
+      }
+      return errors;
+    }
+
+    Element? debugCreatorElementOf(FlutterErrorDetails details) {
+      final Iterable<DiagnosticsNode> nodes =
+          details.informationCollector?.call() ?? const <DiagnosticsNode>[];
+      final List<DiagnosticsDebugCreator> creators = nodes
+          .whereType<DiagnosticsDebugCreator>()
+          .toList();
+      if (creators.isEmpty) {
+        return null;
+      }
+      return (creators.single.value! as DebugCreator).element;
+    }
+
+    void expectRelevantWidget(FlutterErrorDetails details, String widgetName) {
+      if (WidgetInspectorService.instance.isWidgetCreationTracked()) {
+        expect(
+          details.toString(),
+          contains('The relevant error-causing widget was:\n  $widgetName'),
+        );
+      }
+    }
+
+    Never fail([Object? _]) => throw StateError('deliberate');
+
+    testWidgets(
+      'reports throwing widget for initState',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        final List<FlutterErrorDetails> errors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Container(
+              width: 10,
+              color: _green,
+              child: StatefulWidgetSpy(onInitState: fail),
+            ),
+          );
+        });
+        expect(errors, hasLength(1));
+        expect(debugCreatorElementOf(errors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(errors.single, 'StatefulWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'reports throwing widget for initState under nested RenderObjectWidgets',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        final List<FlutterErrorDetails> errors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Container(
+              width: 10,
+              color: _green,
+              child: SizedBox(
+                child: Column(
+                  children: <Widget>[
+                    const SizedBox(),
+                    StatefulWidgetSpy(onInitState: fail),
+                  ],
+                ),
+              ),
+            ),
+          );
+        });
+        expect(errors, hasLength(1));
+        expect(debugCreatorElementOf(errors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(errors.single, 'StatefulWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'reports throwing widget for didUpdateWidget',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        await tester.pumpWidget(
+          Container(
+            width: 10,
+            color: _green,
+            child: StatefulWidgetSpy(onDidUpdateWidget: fail),
+          ),
+        );
+        final List<FlutterErrorDetails> errors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Container(
+              width: 10,
+              color: _green,
+              child: StatefulWidgetSpy(onDidUpdateWidget: fail),
+            ),
+          );
+        });
+        expect(errors, hasLength(1));
+        expect(debugCreatorElementOf(errors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(errors.single, 'StatefulWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'reports throwing widget for didChangeDependencies on initial mount and update',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        final List<FlutterErrorDetails> mountErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Container(
+              width: 10,
+              color: _green,
+              child: StatefulWidgetSpy(onDidChangeDependencies: fail),
+            ),
+          );
+        });
+        expect(mountErrors, hasLength(1));
+        expect(debugCreatorElementOf(mountErrors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(mountErrors.single, 'StatefulWidgetSpy');
+
+        await tester.pumpWidget(const SizedBox());
+
+        var shouldFail = false;
+        void onDeps(BuildContext context) {
+          context.dependOnInheritedWidgetOfExactType<Inherited>();
+          if (shouldFail) {
+            fail();
+          }
+        }
+
+        // Update where enclosing KeyedSubtree also rebuilds the child.
+        await tester.pumpWidget(
+          Inherited(
+            1,
+            child: KeyedSubtree(child: StatefulWidgetSpy(onDidChangeDependencies: onDeps)),
+          ),
+        );
+        shouldFail = true;
+        final List<FlutterErrorDetails> updateErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Inherited(
+              2,
+              child: KeyedSubtree(child: StatefulWidgetSpy(onDidChangeDependencies: onDeps)),
+            ),
+          );
+        });
+        expect(updateErrors, hasLength(1));
+        expect(debugCreatorElementOf(updateErrors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(updateErrors.single, 'StatefulWidgetSpy');
+
+        await tester.pumpWidget(const SizedBox());
+
+        // Update where child rebuilds independently as a dirty element.
+        shouldFail = false;
+        final Widget stableSubtree = KeyedSubtree(
+          child: StatefulWidgetSpy(onDidChangeDependencies: onDeps),
+        );
+        await tester.pumpWidget(Inherited(1, child: stableSubtree));
+        shouldFail = true;
+        final List<FlutterErrorDetails> dirtyErrors = await captureErrors(() async {
+          await tester.pumpWidget(Inherited(2, child: stableSubtree));
+        });
+        // Throwing in didChangeDependencies skips super.performRebuild(), so
+        // BuildScope also reports the element as still dirty after reporting
+        // the original exception.
+        expect(dirtyErrors, isNotEmpty);
+        expect(debugCreatorElementOf(dirtyErrors.first)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(dirtyErrors.first, 'StatefulWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'reports throwing descendant for activate and deactivate',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        final GlobalKey key = GlobalKey();
+        final Widget subtree = SizedBox(
+          key: key,
+          child: StatefulWidgetSpy(onActivate: fail),
+        );
+        await tester.pumpWidget(KeyedSubtree(child: subtree));
+        final List<FlutterErrorDetails> activateErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            KeyedSubtree(
+              child: Padding(padding: EdgeInsets.zero, child: subtree),
+            ),
+          );
+        });
+        expect(activateErrors, hasLength(1));
+        expect(debugCreatorElementOf(activateErrors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(activateErrors.single, 'StatefulWidgetSpy');
+
+        await tester.pumpWidget(const SizedBox());
+
+        await tester.pumpWidget(KeyedSubtree(child: StatefulWidgetSpy(onDeactivate: fail)));
+        final List<FlutterErrorDetails> deactivateErrors = await captureErrors(() async {
+          await tester.pumpWidget(const KeyedSubtree(child: SizedBox()));
+        });
+        expect(deactivateErrors, hasLength(1));
+        expect(debugCreatorElementOf(deactivateErrors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(deactivateErrors.single, 'StatefulWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'reports throwing widget for RenderObjectWidget lifecycle',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        final List<FlutterErrorDetails> createErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            KeyedSubtree(child: RenderObjectWidgetSpy(onCreateRenderObject: fail)),
+          );
+        });
+        expect(createErrors, hasLength(1));
+        expect(debugCreatorElementOf(createErrors.single)?.widget, isA<RenderObjectWidgetSpy>());
+        expectRelevantWidget(createErrors.single, 'RenderObjectWidgetSpy');
+
+        await tester.pumpWidget(const SizedBox());
+
+        await tester.pumpWidget(
+          KeyedSubtree(child: RenderObjectWidgetSpy(onUpdateRenderObject: fail)),
+        );
+        final List<FlutterErrorDetails> updateErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            KeyedSubtree(child: RenderObjectWidgetSpy(onUpdateRenderObject: fail)),
+          );
+        });
+        expect(updateErrors, hasLength(1));
+        expect(debugCreatorElementOf(updateErrors.single)?.widget, isA<RenderObjectWidgetSpy>());
+        expectRelevantWidget(updateErrors.single, 'RenderObjectWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'reports throwing child inside LayoutBuilder and RawView',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        final List<FlutterErrorDetails> layoutErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                return StatefulWidgetSpy(onInitState: fail);
+              },
+            ),
+          );
+        });
+        expect(layoutErrors, hasLength(1));
+        expect(debugCreatorElementOf(layoutErrors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(layoutErrors.single, 'StatefulWidgetSpy');
+
+        await tester.pumpWidget(const SizedBox());
+
+        final List<FlutterErrorDetails> viewErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            RawView(
+              view: tester.view,
+              child: StatefulWidgetSpy(onInitState: fail),
+            ),
+            wrapWithView: false,
+          );
+        });
+        expect(viewErrors, hasLength(1));
+        expect(debugCreatorElementOf(viewErrors.single)?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(viewErrors.single, 'StatefulWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'resolves nearest local ancestor when non-local child fails before detachment',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        final List<FlutterErrorDetails> initErrors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Container(
+              width: 10,
+              color: _green,
+              child: SizedBox(child: createNonLocalLifecycleWidget(onInitState: fail)),
+            ),
+          );
+        });
+        expect(initErrors, hasLength(1));
+        expectRelevantWidget(initErrors.single, 'SizedBox');
+
+        await tester.pumpWidget(const SizedBox());
+
+        // When a non-local child is detached directly by deactivateChild,
+        // fall back to the enclosing local catching element rather than none.
+        await tester.pumpWidget(
+          KeyedSubtree(child: createNonLocalLifecycleWidget(onDeactivate: fail)),
+        );
+        final List<FlutterErrorDetails> deactivateErrors = await captureErrors(() async {
+          await tester.pumpWidget(const KeyedSubtree(child: SizedBox()));
+        });
+        expect(deactivateErrors, hasLength(1));
+        expectRelevantWidget(deactivateErrors.single, 'KeyedSubtree');
+
+        await tester.pumpWidget(const SizedBox());
+
+        // When a non-local child is detached directly under a local
+        // RenderObjectWidget, preserve that RenderObjectWidget rather than
+        // skipping up to the enclosing ComponentElement.
+        await tester.pumpWidget(
+          KeyedSubtree(
+            child: SizedBox(child: createNonLocalLifecycleWidget(onDeactivate: fail)),
+          ),
+        );
+        final List<FlutterErrorDetails> renderObjectDeactivateErrors = await captureErrors(
+          () async {
+            await tester.pumpWidget(const KeyedSubtree(child: SizedBox()));
+          },
+        );
+        expect(renderObjectDeactivateErrors, hasLength(1));
+        expect(debugCreatorElementOf(renderObjectDeactivateErrors.single)?.widget, isA<SizedBox>());
+        expectRelevantWidget(renderObjectDeactivateErrors.single, 'SizedBox');
+      },
+      // [intended] Test requires --track-widget-creation flag.
+      skip: !WidgetInspectorService.instance.isWidgetCreationTracked(),
+    );
+
+    testWidgets(
+      'formatting failed element without local pub root does not throw secondary error',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        final List<FlutterErrorDetails> errors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Container(
+              width: 10,
+              color: _green,
+              child: StatefulWidgetSpy(onInitState: fail),
+            ),
+          );
+        });
+        expect(errors, hasLength(1));
+        expect(debugCreatorElementOf(errors.single)?.widget, isA<StatefulWidgetSpy>());
+
+        // Formatting must not trigger a secondary microtask error from walking
+        // ancestors of a deactivated/failed element.
+        final List<FlutterErrorDetails> secondaryErrors = await captureErrors(() async {
+          errors.single.toString();
+          await tester.pump();
+        });
+        expect(secondaryErrors, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'clears failed element after reporting so subsequent updateChild errors report themselves',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+        const createStateParentKey = Key('createState-parent');
+        final List<FlutterErrorDetails> errors = await captureErrors(() async {
+          await tester.pumpWidget(
+            Column(
+              children: <Widget>[
+                Expanded(
+                  child: KeyedSubtree(child: StatefulWidgetSpy(onInitState: fail)),
+                ),
+                Expanded(
+                  child: KeyedSubtree(
+                    key: createStateParentKey,
+                    child: _ThrowingCreateStateWidget(fail),
+                  ),
+                ),
+                Expanded(
+                  child: KeyedSubtree(child: RenderObjectWidgetSpy(onCreateRenderObject: fail)),
+                ),
+              ],
+            ),
+          );
+        });
+        expect(errors, hasLength(3));
+        expect(debugCreatorElementOf(errors[0])?.widget, isA<StatefulWidgetSpy>());
+        expectRelevantWidget(errors[0], 'StatefulWidgetSpy');
+        // createState() throws before an Element exists, so the enclosing
+        // updateChild boundary must fall back to itself instead of reusing the
+        // previously recorded StatefulWidgetSpy.
+        expect(debugCreatorElementOf(errors[1])?.widget.key, createStateParentKey);
+        expectRelevantWidget(errors[1], 'KeyedSubtree');
+        expect(debugCreatorElementOf(errors[2])?.widget, isA<RenderObjectWidgetSpy>());
+        expectRelevantWidget(errors[2], 'RenderObjectWidgetSpy');
+      },
+    );
+
+    testWidgets(
+      'clears failed element when RootElement and RenderObjectToWidgetElement catch child errors',
+      experimentalLeakTesting: LeakTesting.settings
+          .withIgnoredAll(), // leaking by design because of exception
+      (WidgetTester tester) async {
+        installLocalPubRoot();
+
+        final rootOwner = BuildOwner(focusManager: FocusManager());
+        addTearDown(rootOwner.focusManager.dispose);
+        final RootElement root = const _ThrowingAfterRebuildRootWidget(
+          child: ViewCollection(views: <Widget>[]),
+        ).attach(rootOwner);
+        _ThrowingAfterRebuildRootWidget(
+          throwAfterRebuild: true,
+          child: StatefulWidgetSpy(onInitState: fail),
+        ).attach(rootOwner, root);
+        final List<FlutterErrorDetails> rootErrors = await captureErrors(() async {
+          rootOwner.buildScope(root);
+        });
+        final FlutterErrorDetails rootRebuildError = rootErrors.firstWhere(
+          (FlutterErrorDetails details) =>
+              details.exception.toString().contains('after root rebuild'),
+        );
+        expect(debugCreatorElementOf(rootRebuildError), root);
+        expectRelevantWidget(rootRebuildError, '_ThrowingAfterRebuildRootWidget');
+
+        final container = RenderConstrainedBox(additionalConstraints: const BoxConstraints());
+        addTearDown(container.dispose);
+        final adapterOwner = BuildOwner(focusManager: FocusManager());
+        addTearDown(adapterOwner.focusManager.dispose);
+        final RenderObjectToWidgetElement<RenderBox> adapterRoot =
+            _ThrowingUpdateRenderObjectAdapter(
+              container: container,
+              child: const SizedBox(),
+            ).attachToRenderTree(adapterOwner);
+        _ThrowingUpdateRenderObjectAdapter(
+          container: container,
+          child: StatefulWidgetSpy(onInitState: fail),
+          onUpdateRenderObject: () => throw StateError('after adapter rebuild'),
+        ).attachToRenderTree(adapterOwner, adapterRoot);
+        Object? flushError;
+        final List<FlutterErrorDetails> adapterErrors = await captureErrors(() async {
+          try {
+            adapterOwner.buildScope(adapterRoot);
+          } on FlutterError catch (error) {
+            flushError = error;
+          }
+        });
+        // RenderObjectElement.performRebuild() throws from updateRenderObject()
+        // before Element.performRebuild() clears _dirty.
+        expect(flushError.toString(), contains('buildScope missed some dirty elements'));
+        final FlutterErrorDetails adapterRebuildError = adapterErrors.firstWhere(
+          (FlutterErrorDetails details) =>
+              details.exception.toString().contains('after adapter rebuild'),
+        );
+        expect(debugCreatorElementOf(adapterRebuildError), adapterRoot);
+        expectRelevantWidget(adapterRebuildError, '_ThrowingUpdateRenderObjectAdapter');
+      },
+    );
+  });
+}
+
+class _ThrowingCreateStateWidget extends StatefulWidget {
+  const _ThrowingCreateStateWidget(this.onCreateState);
+
+  final Never Function() onCreateState;
+
+  @override
+  // ignore: no_logic_in_create_state, intentionally testing throwing createState
+  State<StatefulWidget> createState() => onCreateState();
+}
+
+class _ThrowingAfterRebuildRootWidget extends RootWidget {
+  const _ThrowingAfterRebuildRootWidget({super.child, this.throwAfterRebuild = false});
+
+  final bool throwAfterRebuild;
+
+  @override
+  RootElement createElement() => _ThrowingAfterRebuildRootElement(this);
+}
+
+class _ThrowingAfterRebuildRootElement extends RootElement {
+  _ThrowingAfterRebuildRootElement(super.widget);
+
+  @override
+  void performRebuild() {
+    super.performRebuild();
+    if ((widget as _ThrowingAfterRebuildRootWidget).throwAfterRebuild) {
+      throw StateError('after root rebuild');
+    }
+  }
+}
+
+class _ThrowingUpdateRenderObjectAdapter extends RenderObjectToWidgetAdapter<RenderBox> {
+  _ThrowingUpdateRenderObjectAdapter({
+    required super.container,
+    super.child,
+    this.onUpdateRenderObject,
+  });
+
+  final VoidCallback? onUpdateRenderObject;
+
+  @override
+  void updateRenderObject(BuildContext context, RenderObject renderObject) {
+    onUpdateRenderObject?.call();
+  }
+}
+
+class _LocalPubRootInspectorService extends TestWidgetInspectorService {
+  VoidCallback install() {
+    final WidgetInspectorService originalService = WidgetInspectorService.instance;
+    WidgetInspectorService.instance = this;
+    return () => WidgetInspectorService.instance = originalService;
+  }
+
+  void setLocalFile(String file) {
+    addPubRootDirectories(<String>[file]);
+  }
 }
 
 class _TestInheritedElement extends InheritedElement {
