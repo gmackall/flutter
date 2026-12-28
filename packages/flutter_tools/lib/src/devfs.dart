@@ -639,6 +639,7 @@ class DevFS {
     // Await the compiler response after checking if the bundle is updated. This allows the file
     // stating to be done while waiting for the frontend_server response.
     final Stopwatch compileTimer = _stopwatchFactory.createStopwatch('compile')..start();
+    final Completer<void>? compileStarted = bundle != null ? Completer<void>() : null;
     final Future<CompilerOutput?> pendingCompilerOutput = generator
         .recompile(
           mainUri,
@@ -649,6 +650,13 @@ class DevFS {
           packageConfig: packageConfig,
           checkDartPluginRegistry: true, // The entry point is assumed not to have changed.
           dartPluginRegistrant: dartPluginRegistrant,
+          onCompilationStarted: compileStarted != null
+              ? () {
+                  if (!compileStarted.isCompleted) {
+                    compileStarted.complete();
+                  }
+                }
+              : null,
         )
         .then((CompilerOutput? result) {
           compileTimer.stop();
@@ -656,11 +664,18 @@ class DevFS {
         });
 
     if (bundle != null) {
+      // Wait until the compiler has actually been told to compile (or finishes
+      // early) before processing the bundle, so compilation runs concurrently
+      // with bundle processing across arbitrary async gaps in `recompile`.
+      // Handling errors here avoids an unhandled async error before
+      // `pendingCompilerOutput` is awaited below, which still rethrows it.
+      await Future.any<void>(<Future<void>>[
+        compileStarted!.future,
+        pendingCompilerOutput.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      ]);
       // Mark processing of bundle started for testability of starting the compile
       // before processing bundle.
       logger.printTrace('Processing bundle.');
-      // await null to give time for telling the compiler to compile.
-      await null;
 
       final String assetDirectory = getAssetBuildDirectory(config, fs);
       try {

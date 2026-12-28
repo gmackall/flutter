@@ -492,6 +492,7 @@ class _RecompileRequest extends _CompilationRequest {
     this.additionalSourceUri,
     this.nativeAssetsYamlUri,
     required this.recompileRestart,
+    this.onCompilationStarted,
   });
 
   Uri mainUri;
@@ -502,6 +503,7 @@ class _RecompileRequest extends _CompilationRequest {
   final Uri? additionalSourceUri;
   final Uri? nativeAssetsYamlUri;
   final bool recompileRestart;
+  final void Function()? onCompilationStarted;
 
   @override
   Future<CompilerOutput?> _run(DefaultResidentCompiler compiler) async => compiler._recompile(this);
@@ -681,6 +683,10 @@ abstract interface class ResidentCompiler {
   ///
   /// If [recompileRestart] is true, uses the `recompile-restart` instruction
   /// intended for a hot restart instead.
+  ///
+  /// If [onCompilationStarted] is provided, it is invoked once the compilation
+  /// request has been sent to the frontend server, before the returned future
+  /// completes. It is not invoked if the request fails before being sent.
   Future<CompilerOutput?> recompile(
     Uri mainUri,
     List<Uri>? invalidatedFiles, {
@@ -693,6 +699,7 @@ abstract interface class ResidentCompiler {
     File? dartPluginRegistrant,
     Uri? nativeAssetsYaml,
     bool recompileRestart = false,
+    void Function()? onCompilationStarted,
   });
 
   Future<CompilerOutput?> compileExpression(
@@ -866,6 +873,7 @@ class DefaultResidentCompiler implements ResidentCompiler {
     FileSystem? fs,
     Uri? nativeAssetsYaml,
     bool recompileRestart = false,
+    void Function()? onCompilationStarted,
   }) async {
     if (!_controller.hasListener) {
       _controller.stream.listen(_handleCompilationRequest);
@@ -889,6 +897,7 @@ class DefaultResidentCompiler implements ResidentCompiler {
         additionalSourceUri: additionalSourceUri,
         nativeAssetsYamlUri: nativeAssetsYaml,
         recompileRestart: recompileRestart,
+        onCompilationStarted: onCompilationStarted,
       ),
     );
     return completer.future;
@@ -925,6 +934,7 @@ class DefaultResidentCompiler implements ResidentCompiler {
         request.outputPath,
         additionalSourceUri: additionalSourceUri,
         nativeAssetsUri: nativeAssets,
+        onCompilationStarted: request.onCompilationStarted,
       );
     }
     final String inputKey = const Uuid().v4();
@@ -956,6 +966,7 @@ class DefaultResidentCompiler implements ResidentCompiler {
     }
     server.stdin.writeln(inputKey);
     _logger.printTrace('<- $inputKey');
+    request.onCompilationStarted?.call();
 
     return _stdoutHandler.compilerOutput?.future;
   }
@@ -982,6 +993,7 @@ class DefaultResidentCompiler implements ResidentCompiler {
     String? outputPath, {
     String? additionalSourceUri,
     String? nativeAssetsUri,
+    void Function()? onCompilationStarted,
   }) async {
     final TargetPlatform? platform = (targetModel == TargetModel.dartdevc)
         ? TargetPlatform.web_javascript
@@ -1071,7 +1083,9 @@ class DefaultResidentCompiler implements ResidentCompiler {
       }
     }
 
-    await _writelnToServerStdin(server.stdin, 'compile $scriptUri');
+    if (await _writelnToServerStdin(server.stdin, 'compile $scriptUri')) {
+      onCompilationStarted?.call();
+    }
 
     return _stdoutHandler.compilerOutput?.future;
   }
