@@ -4085,20 +4085,25 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
     properties.add(
       DiagnosticsProperty<SemanticsNode>('semantics node', debugSemantics, defaultValue: null),
     );
-    properties.add(
-      FlagProperty(
-        'isBlockingSemanticsOfPreviouslyPaintedNodes',
-        value: _semantics.configProvider.effective.isBlockingSemanticsOfPreviouslyPaintedNodes,
-        ifTrue: 'blocks semantics of earlier render objects below the common boundary',
-      ),
-    );
-    properties.add(
-      FlagProperty(
-        'isSemanticBoundary',
-        value: _semantics.configProvider.effective.isSemanticBoundary,
-        ifTrue: 'semantic boundary',
-      ),
-    );
+    // Avoid reading _semantics.configProvider.effective after disposal because
+    // it lazily invokes describeSemanticsConfiguration, which may access state
+    // released by dispose (such as RenderParagraph.text).
+    if (!_debugDisposed) {
+      properties.add(
+        FlagProperty(
+          'isBlockingSemanticsOfPreviouslyPaintedNodes',
+          value: _semantics.configProvider.effective.isBlockingSemanticsOfPreviouslyPaintedNodes,
+          ifTrue: 'blocks semantics of earlier render objects below the common boundary',
+        ),
+      );
+      properties.add(
+        FlagProperty(
+          'isSemanticBoundary',
+          value: _semantics.configProvider.effective.isSemanticBoundary,
+          ifTrue: 'semantic boundary',
+        ),
+      );
+    }
   }
 
   @override

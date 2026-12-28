@@ -1494,8 +1494,14 @@ class RenderParagraph extends RenderBox
 
   @override
   List<DiagnosticsNode> debugDescribeChildren() {
+    // Read _textPainter.text directly instead of the text getter because
+    // TextPainter.dispose clears it, and diagnostics may still be collected
+    // after disposal (for example when serializing a deferred error).
+    final InlineSpan? text = _textPainter.text;
+    assert(text != null || _textPainter.debugDisposed);
     return <DiagnosticsNode>[
-      text.toDiagnosticsNode(name: 'text', style: DiagnosticsTreeStyle.transition),
+      if (text != null)
+        text.toDiagnosticsNode(name: 'text', style: DiagnosticsTreeStyle.transition),
     ];
   }
 
