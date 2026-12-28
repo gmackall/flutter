@@ -2479,11 +2479,27 @@ class _VerticalOuterDimensionState extends ScrollableState {
   }
 
   @override
+  bool _shouldUpdatePosition(covariant _VerticalOuterDimension oldWidget) {
+    return super._shouldUpdatePosition(oldWidget) ||
+        (oldWidget.diagonalDragBehavior == DiagonalDragBehavior.none) !=
+            (diagonalDragBehavior == DiagonalDragBehavior.none);
+  }
+
+  @override
   void setCanDrag(bool value) {
     switch (diagonalDragBehavior) {
       case DiagonalDragBehavior.none:
         // If we aren't scrolling diagonally, the default drag gesture recognizer
         // is used.
+        if (_gestureRecognizers.containsKey(PanGestureRecognizer)) {
+          // Cancel any active hold/drag on both axes before replacing the
+          // PanGestureRecognizer, since _handleDragCancel no longer forwards to
+          // the horizontal axis for DiagonalDragBehavior.none and
+          // super.setCanDrag(true) does not cancel active drags.
+          (widget as _VerticalOuterDimension).horizontalKey.currentState?._handleDragCancel();
+          _handleDragCancel();
+          _lastCanDrag = null;
+        }
         super.setCanDrag(value);
         return;
       case DiagonalDragBehavior.weightedEvent:
@@ -2510,7 +2526,8 @@ class _VerticalOuterDimensionState extends ScrollableState {
                   ..maxFlingVelocity = _physics?.maxFlingVelocity
                   ..velocityTrackerBuilder = _configuration.velocityTrackerBuilder(context)
                   ..dragStartBehavior = widget.dragStartBehavior
-                  ..gestureSettings = _mediaQueryGestureSettings;
+                  ..gestureSettings = _mediaQueryGestureSettings
+                  ..supportedDevices = _configuration.dragDevices;
               },
             ),
           };
@@ -2523,6 +2540,8 @@ class _VerticalOuterDimensionState extends ScrollableState {
           if (_gestureDetectorKey.currentState != null) {
             _gestureDetectorKey.currentState!.replaceGestureRecognizers(_gestureRecognizers);
           }
+        } else if (_gestureRecognizers.containsKey(VerticalDragGestureRecognizer)) {
+          super.setCanDrag(false);
         }
         return;
     }
@@ -2614,11 +2633,21 @@ class _HorizontalInnerDimensionState extends ScrollableState {
   }
 
   @override
+  bool _shouldUpdatePosition(covariant _HorizontalInnerDimension oldWidget) {
+    return super._shouldUpdatePosition(oldWidget) ||
+        (oldWidget.diagonalDragBehavior == DiagonalDragBehavior.none) !=
+            (diagonalDragBehavior == DiagonalDragBehavior.none);
+  }
+
+  @override
   void setCanDrag(bool value) {
     switch (diagonalDragBehavior) {
       case DiagonalDragBehavior.none:
         // If we aren't scrolling diagonally, the default drag gesture
         // recognizer is used.
+        if (value && _gestureRecognizers.isEmpty) {
+          _lastCanDrag = null;
+        }
         super.setCanDrag(value);
         return;
       case DiagonalDragBehavior.weightedEvent:
@@ -2641,6 +2670,8 @@ class _HorizontalInnerDimensionState extends ScrollableState {
           if (_gestureDetectorKey.currentState != null) {
             _gestureDetectorKey.currentState!.replaceGestureRecognizers(_gestureRecognizers);
           }
+        } else if (_gestureRecognizers.isNotEmpty) {
+          super.setCanDrag(false);
         }
         return;
     }
