@@ -1010,7 +1010,7 @@ class SliverMultiBoxAdaptorElement extends RenderObjectElement
 
       for (final int index in _childElements.keys.toList()) {
         final Key? key = _childElements[index]!.widget.key;
-        final int? newIndex = key == null ? null : adaptorWidget.delegate.findIndexByKey(key);
+        final int newIndex = key == null ? -1 : adaptorWidget.delegate.findIndexByKey(key) ?? -1;
         final childParentData =
             _childElements[index]!.renderObject?.parentData as SliverMultiBoxAdaptorParentData?;
 
@@ -1018,7 +1018,7 @@ class SliverMultiBoxAdaptorElement extends RenderObjectElement
           indexToLayoutOffset[index] = childParentData.layoutOffset!;
         }
 
-        if (newIndex != null && newIndex != index) {
+        if (newIndex >= 0 && newIndex != index) {
           // The layout offset of the child being moved is no longer accurate.
           if (childParentData != null) {
             childParentData.layoutOffset = null;

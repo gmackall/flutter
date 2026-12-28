@@ -204,7 +204,9 @@ abstract class SliverChildDelegate {
   ///
   /// This will be called during `performRebuild` in [SliverMultiBoxAdaptorElement]
   /// to check if a child has moved to a different position. It should return the
-  /// index of the child element with associated key, null if not found.
+  /// index of the child element with associated key, or null if not found.
+  /// Returning a negative value (such as `-1`) is treated the same as returning
+  /// null.
   ///
   /// If not provided, a child widget may not map to its existing [RenderObject]
   /// when the order of children returned from the children builder changes.
@@ -242,6 +244,8 @@ class _SaltedValueKey extends ValueKey<Key> {
 /// reordering.
 ///
 /// If the child with the `key` is no longer present, null is returned.
+/// Returning a negative value (such as `-1`) is treated the same as returning
+/// null.
 ///
 /// Used by [SliverChildBuilderDelegate.findChildIndexCallback].
 typedef ChildIndexGetter = int? Function(Key key);
@@ -524,6 +528,8 @@ class SliverChildBuilderDelegate extends SliverChildDelegate {
   ///
   /// This callback should take an input [Key], and it should return the
   /// index of the child element with that associated key, or null if not found.
+  /// Returning a negative value (such as `-1`) is treated the same as returning
+  /// null.
   /// {@endtemplate}
   final ChildIndexGetter? findChildIndexCallback;
 
