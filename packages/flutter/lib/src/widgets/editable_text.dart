@@ -5576,7 +5576,7 @@ class EditableTextState extends State<EditableText>
   TextBoundary _paragraphBoundary() => ParagraphBoundary(_value.text);
   TextBoundary _documentBoundary() => DocumentBoundary(_value.text);
 
-  Action<T> _makeOverridable<T extends Intent>(Action<T> defaultAction) {
+  Action<T> _makeOverridable<T extends Intent>(_NonOverrideAction<T> defaultAction) {
     return Action<T>.overridable(context: context, defaultAction: defaultAction);
   }
 
@@ -5622,8 +5622,8 @@ class EditableTextState extends State<EditableText>
     );
   }
 
-  late final Action<TransposeCharactersIntent> _transposeCharactersAction =
-      CallbackAction<TransposeCharactersIntent>(onInvoke: _transposeCharacters);
+  late final _NonOverrideAction<TransposeCharactersIntent> _transposeCharactersAction =
+      _NonOverrideCallbackAction<TransposeCharactersIntent>(onInvoke: _transposeCharacters);
 
   void _replaceText(ReplaceTextIntent intent) {
     final TextEditingValue oldValue = _value;
@@ -6602,7 +6602,58 @@ class _CodePointBoundary extends TextBoundary {
 }
 
 // -------------------------------  Text Actions -------------------------------
-class _DeleteTextAction<T extends DirectionalTextEditingIntent> extends ContextAction<T> {
+
+/// A [ContextAction] that does not override any [Action.overridable] in the
+/// subtree.
+///
+/// If this action is invoked as an override of a descendant
+/// [Action.overridable], it forwards [invoke], [isActionEnabled], [isEnabled],
+/// and [consumesKey] directly to [callingAction]. Otherwise, it runs this
+/// action's own [isDefaultActionEnabled] and [invokeAction].
+///
+/// Subclassing (rather than wrapping in a helper) ensures each action keeps its
+/// concrete intent type argument `T` when passed to [Action.overridable] inside
+/// a `Map<Type, Action<Intent>>` literal.
+abstract class _NonOverrideAction<T extends Intent> extends ContextAction<T> {
+  bool get isDefaultActionEnabled => true;
+
+  Object? invokeAction(T intent, [BuildContext? context]);
+
+  @override
+  bool get isActionEnabled => callingAction?.isActionEnabled ?? isDefaultActionEnabled;
+
+  @override
+  bool isEnabled(T intent, [BuildContext? context]) {
+    return switch (callingAction) {
+      final ContextAction<T> contextAction => contextAction.isEnabled(intent, context),
+      final Action<T> action => action.isEnabled(intent),
+      null => isDefaultActionEnabled,
+    };
+  }
+
+  @override
+  bool consumesKey(T intent) => callingAction?.consumesKey(intent) ?? super.consumesKey(intent);
+
+  @override
+  Object? invoke(T intent, [BuildContext? context]) {
+    return switch (callingAction) {
+      final ContextAction<T> contextAction => contextAction.invoke(intent, context),
+      final Action<T> action => action.invoke(intent),
+      null => invokeAction(intent, context),
+    };
+  }
+}
+
+class _NonOverrideCallbackAction<T extends Intent> extends _NonOverrideAction<T> {
+  _NonOverrideCallbackAction({required this.onInvoke});
+
+  final OnInvokeCallback<T> onInvoke;
+
+  @override
+  Object? invokeAction(T intent, [BuildContext? context]) => onInvoke(intent);
+}
+
+class _DeleteTextAction<T extends DirectionalTextEditingIntent> extends _NonOverrideAction<T> {
   _DeleteTextAction(this.state, this.getTextBoundary, this._applyTextBoundary);
 
   final EditableTextState state;
@@ -6627,7 +6678,7 @@ class _DeleteTextAction<T extends DirectionalTextEditingIntent> extends ContextA
   }
 
   @override
-  Object? invoke(T intent, [BuildContext? context]) {
+  Object? invokeAction(T intent, [BuildContext? context]) {
     final TextSelection selection = state._value.selection;
     if (!selection.isValid) {
       return null;
@@ -6671,11 +6722,11 @@ class _DeleteTextAction<T extends DirectionalTextEditingIntent> extends ContextA
   }
 
   @override
-  bool get isActionEnabled => !state.widget.readOnly && state._value.selection.isValid;
+  bool get isDefaultActionEnabled => !state.widget.readOnly && state._value.selection.isValid;
 }
 
 class _UpdateTextSelectionAction<T extends DirectionalCaretMovementIntent>
-    extends ContextAction<T> {
+    extends _NonOverrideAction<T> {
   _UpdateTextSelectionAction(
     this.state,
     this.getTextBoundary,
@@ -6716,7 +6767,7 @@ class _UpdateTextSelectionAction<T extends DirectionalCaretMovementIntent>
   }
 
   @override
-  Object? invoke(T intent, [BuildContext? context]) {
+  Object? invokeAction(T intent, [BuildContext? context]) {
     final TextSelection selection = state._value.selection;
     assert(selection.isValid);
 
@@ -6775,7 +6826,7 @@ class _UpdateTextSelectionAction<T extends DirectionalCaretMovementIntent>
   }
 
   @override
-  bool get isActionEnabled {
+  bool get isDefaultActionEnabled {
     if (kIsWeb && state.widget.selectionEnabled && state._value.composing.isValid) {
       return false;
     }
@@ -6785,7 +6836,7 @@ class _UpdateTextSelectionAction<T extends DirectionalCaretMovementIntent>
 }
 
 class _UpdateTextSelectionVerticallyAction<T extends DirectionalCaretMovementIntent>
-    extends ContextAction<T> {
+    extends _NonOverrideAction<T> {
   _UpdateTextSelectionVerticallyAction(this.state);
 
   final EditableTextState state;
@@ -6813,7 +6864,7 @@ class _UpdateTextSelectionVerticallyAction<T extends DirectionalCaretMovementInt
   }
 
   @override
-  void invoke(T intent, [BuildContext? context]) {
+  void invokeAction(T intent, [BuildContext? context]) {
     assert(state._value.selection.isValid);
 
     final bool collapseSelection = intent.collapseSelection || !state.widget.selectionEnabled;
@@ -6856,7 +6907,7 @@ class _UpdateTextSelectionVerticallyAction<T extends DirectionalCaretMovementInt
   }
 
   @override
-  bool get isActionEnabled {
+  bool get isDefaultActionEnabled {
     if (kIsWeb && state.widget.selectionEnabled && state._value.composing.isValid) {
       return false;
     }
@@ -6865,28 +6916,28 @@ class _UpdateTextSelectionVerticallyAction<T extends DirectionalCaretMovementInt
   }
 }
 
-class _WebComposingDisablingCallbackAction<T extends Intent> extends CallbackAction<T> {
+class _WebComposingDisablingCallbackAction<T extends Intent> extends _NonOverrideCallbackAction<T> {
   _WebComposingDisablingCallbackAction(this.state, {required super.onInvoke});
 
   final EditableTextState state;
 
   @override
-  bool get isActionEnabled {
+  bool get isDefaultActionEnabled {
     if (kIsWeb && state.widget.selectionEnabled && state._value.composing.isValid) {
       return false;
     }
 
-    return super.isActionEnabled;
+    return super.isDefaultActionEnabled;
   }
 }
 
-class _SelectAllAction extends ContextAction<SelectAllTextIntent> {
+class _SelectAllAction extends _NonOverrideAction<SelectAllTextIntent> {
   _SelectAllAction(this.state);
 
   final EditableTextState state;
 
   @override
-  Object? invoke(SelectAllTextIntent intent, [BuildContext? context]) {
+  Object? invokeAction(SelectAllTextIntent intent, [BuildContext? context]) {
     if (!state.widget.selectionEnabled) {
       return null;
     }
@@ -6902,13 +6953,13 @@ class _SelectAllAction extends ContextAction<SelectAllTextIntent> {
   }
 }
 
-class _CopySelectionAction extends ContextAction<CopySelectionTextIntent> {
+class _CopySelectionAction extends _NonOverrideAction<CopySelectionTextIntent> {
   _CopySelectionAction(this.state);
 
   final EditableTextState state;
 
   @override
-  void invoke(CopySelectionTextIntent intent, [BuildContext? context]) {
+  void invokeAction(CopySelectionTextIntent intent, [BuildContext? context]) {
     if (!state._value.selection.isValid || state._value.selection.isCollapsed) {
       return;
     }
@@ -6925,13 +6976,13 @@ class _CopySelectionAction extends ContextAction<CopySelectionTextIntent> {
   }
 }
 
-class _PasteSelectionAction extends ContextAction<PasteTextIntent> {
+class _PasteSelectionAction extends _NonOverrideAction<PasteTextIntent> {
   _PasteSelectionAction(this.state);
 
   final EditableTextState state;
 
   @override
-  void invoke(PasteTextIntent intent, [BuildContext? context]) {
+  void invokeAction(PasteTextIntent intent, [BuildContext? context]) {
     if (!state.widget.selectionEnabled) {
       return;
     }
@@ -6955,11 +7006,11 @@ class _WebClipboardStatusNotifier extends ClipboardStatusNotifier {
   }
 }
 
-class _EditableTextTapOutsideAction extends ContextAction<EditableTextTapOutsideIntent> {
+class _EditableTextTapOutsideAction extends _NonOverrideAction<EditableTextTapOutsideIntent> {
   _EditableTextTapOutsideAction();
 
   @override
-  void invoke(EditableTextTapOutsideIntent intent, [BuildContext? context]) {
+  void invokeAction(EditableTextTapOutsideIntent intent, [BuildContext? context]) {
     // The focus dropping behavior is only present on desktop platforms.
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
@@ -6988,11 +7039,11 @@ class _EditableTextTapOutsideAction extends ContextAction<EditableTextTapOutside
   }
 }
 
-class _EditableTextTapUpOutsideAction extends ContextAction<EditableTextTapUpOutsideIntent> {
+class _EditableTextTapUpOutsideAction extends _NonOverrideAction<EditableTextTapUpOutsideIntent> {
   _EditableTextTapUpOutsideAction();
 
   @override
-  void invoke(EditableTextTapUpOutsideIntent intent, [BuildContext? context]) {
+  void invokeAction(EditableTextTapUpOutsideIntent intent, [BuildContext? context]) {
     // The default action is a no-op.
   }
 }
