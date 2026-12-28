@@ -8,6 +8,7 @@ import 'dart:io' as io show Process, ProcessSignal;
 import 'dart:typed_data';
 
 import 'package:args/args.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:file/file.dart';
 import 'package:file/memory.dart';
 import 'package:file_testing/file_testing.dart';
@@ -454,6 +455,431 @@ void main() {
 
     expect(report.syncedBytes, 5);
     expect(report.success, isTrue);
+  });
+
+  test('DevFS stops retrying uploads after exhausting retries', () async {
+    final fileSystem = MemoryFileSystem.test();
+    final logger = BufferLogger.test();
+    final residentCompiler = FakeResidentCompiler()
+      ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) async {
+        fileSystem.file('lib/foo.dill')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(<int>[1, 2, 3, 4, 5]);
+        return const CompilerOutput('lib/foo.dill', 0, <Uri>[]);
+      };
+    final fakeVmServiceHost = FakeVmServiceHost(
+      requests: <VmServiceExpectation>[createDevFSRequest],
+      httpAddress: Uri.parse('http://localhost'),
+    );
+    final httpClient = _CountingFakeHttpClient(<FakeRequest>[
+      for (var i = 0; i < 11; i++)
+        FakeRequest(
+          Uri.parse('http://localhost'),
+          method: HttpMethod.put,
+          responseError: const OSError('Connection Reset by peer'),
+        ),
+    ]);
+
+    final devFS = DevFS(
+      fakeVmServiceHost.vmService,
+      'test',
+      fileSystem.currentDirectory,
+      buildMode: BuildMode.debug,
+      context: _TestDevFSContext(
+        artifacts: Artifacts.test(),
+        fs: fileSystem,
+        logger: logger,
+        os: FakeOperatingSystemUtils(),
+        processManager: FakeProcessManager.empty(),
+      ),
+      httpClient: httpClient,
+      uploadRetryThrottle: Duration.zero,
+    );
+    await devFS.create();
+
+    await expectLater(
+      devFS.update(
+        mainUri: Uri.parse('lib/foo.txt'),
+        dillOutputPath: 'lib/foo.dill',
+        generator: residentCompiler,
+        pathToReload: 'lib/foo.txt.dill',
+        trackWidgetCreation: false,
+        invalidatedFiles: <Uri>[],
+        packageConfig: PackageConfig.empty,
+        shaderCompiler: const FakeShaderCompiler(),
+      ),
+      throwsA(
+        isA<DevFSException>().having((DevFSException e) => e.message, 'message', 'Sync failed'),
+      ),
+    );
+    await pumpEventQueue();
+
+    expect(httpClient.putCount, 11);
+    expect(logger.traceText, contains('trying again in a few - 0 more attempts left'));
+    expect(logger.errorText, contains('Could not update files on device'));
+  });
+
+  test('DevFS succeeds when upload recovers on the final retry attempt', () async {
+    final fileSystem = MemoryFileSystem.test();
+    final residentCompiler = FakeResidentCompiler()
+      ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) async {
+        fileSystem.file('lib/foo.dill')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(<int>[1, 2, 3, 4, 5]);
+        return const CompilerOutput('lib/foo.dill', 0, <Uri>[]);
+      };
+    final fakeVmServiceHost = FakeVmServiceHost(
+      requests: <VmServiceExpectation>[createDevFSRequest],
+      httpAddress: Uri.parse('http://localhost'),
+    );
+    final httpClient = _CountingFakeHttpClient(<FakeRequest>[
+      for (var i = 0; i < 10; i++)
+        FakeRequest(
+          Uri.parse('http://localhost'),
+          method: HttpMethod.put,
+          responseError: const OSError('Connection Reset by peer'),
+        ),
+      FakeRequest(Uri.parse('http://localhost'), method: HttpMethod.put),
+    ]);
+
+    final devFS = DevFS(
+      fakeVmServiceHost.vmService,
+      'test',
+      fileSystem.currentDirectory,
+      buildMode: BuildMode.debug,
+      context: _TestDevFSContext(
+        artifacts: Artifacts.test(),
+        fs: fileSystem,
+        logger: BufferLogger.test(),
+        os: FakeOperatingSystemUtils(),
+        processManager: FakeProcessManager.empty(),
+      ),
+      httpClient: httpClient,
+      uploadRetryThrottle: Duration.zero,
+    );
+    await devFS.create();
+
+    final UpdateFSReport report = await devFS.update(
+      mainUri: Uri.parse('lib/foo.txt'),
+      dillOutputPath: 'lib/foo.dill',
+      generator: residentCompiler,
+      pathToReload: 'lib/foo.txt.dill',
+      trackWidgetCreation: false,
+      invalidatedFiles: <Uri>[],
+      packageConfig: PackageConfig.empty,
+      shaderCompiler: const FakeShaderCompiler(),
+    );
+
+    expect(report.success, isTrue);
+    expect(httpClient.putCount, 11);
+  });
+
+  test('DevFS stops sibling in-flight uploads and skips queued entries after sync fails', () async {
+    final fileSystem = MemoryFileSystem.test();
+    final residentCompiler = FakeResidentCompiler()
+      ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) async {
+        return const CompilerOutput('', 0, <Uri>[]);
+      };
+    final fakeVmServiceHost = FakeVmServiceHost(
+      requests: <VmServiceExpectation>[createDevFSRequest],
+      httpAddress: Uri.parse('http://localhost'),
+    );
+    final releaseB = Completer<void>();
+    final releaseC = Completer<void>();
+    final contentB = _ControlledDevFSContent(releaseOn: releaseB.future);
+    final contentC = _ControlledDevFSContent(releaseOn: releaseC.future);
+    final contentD = _ControlledDevFSContent();
+    final bundle = FakeBundle()
+      ..entries['a.txt'] = AssetBundleEntry(
+        DevFSByteContent(const <int>[1]),
+        kind: AssetKind.regular,
+        transformers: const <AssetTransformerEntry>[],
+      )
+      ..entries['b.txt'] = AssetBundleEntry(
+        contentB,
+        kind: AssetKind.regular,
+        transformers: const <AssetTransformerEntry>[],
+      )
+      ..entries['c.txt'] = AssetBundleEntry(
+        contentC,
+        kind: AssetKind.regular,
+        transformers: const <AssetTransformerEntry>[],
+      )
+      ..entries['d.txt'] = AssetBundleEntry(
+        contentD,
+        kind: AssetKind.regular,
+        transformers: const <AssetTransformerEntry>[],
+      );
+    // 11 attempts for a.txt plus 1 in-flight attempt each for b.txt and c.txt.
+    // d.txt exceeds kMaxInFlight (3) and should never be scheduled.
+    final httpClient = _CountingFakeHttpClient(<FakeRequest>[
+      for (var i = 0; i < 13; i++)
+        FakeRequest(
+          Uri.parse('http://localhost'),
+          method: HttpMethod.put,
+          responseError: const OSError('Connection Reset by peer'),
+        ),
+    ]);
+
+    final devFS = DevFS(
+      fakeVmServiceHost.vmService,
+      'test',
+      fileSystem.currentDirectory,
+      buildMode: BuildMode.debug,
+      context: _TestDevFSContext(
+        artifacts: Artifacts.test(),
+        fs: fileSystem,
+        logger: BufferLogger.test(),
+        os: FakeOperatingSystemUtils(),
+        processManager: FakeProcessManager.empty(),
+      ),
+      httpClient: httpClient,
+      uploadRetryThrottle: Duration.zero,
+    );
+    await devFS.create();
+
+    await expectLater(
+      devFS.update(
+        mainUri: Uri.parse('lib/foo.txt'),
+        dillOutputPath: 'lib/foo.dill',
+        generator: residentCompiler,
+        pathToReload: 'lib/foo.txt.dill',
+        trackWidgetCreation: false,
+        invalidatedFiles: <Uri>[],
+        packageConfig: PackageConfig.empty,
+        shaderCompiler: const FakeShaderCompiler(),
+        bundle: bundle,
+      ),
+      throwsA(isA<DevFSException>()),
+    );
+
+    releaseB.complete();
+    releaseC.complete();
+    await pumpEventQueue();
+
+    expect(httpClient.putCount, 13);
+    expect(contentB.streamCount, 1);
+    expect(contentC.streamCount, 1);
+    expect(contentD.streamCount, 0);
+  });
+
+  test('DevFS does not start a delayed sibling retry after sync fails', () async {
+    final fileSystem = MemoryFileSystem.test();
+    final logger = BufferLogger.test();
+    final residentCompiler = FakeResidentCompiler()
+      ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) async {
+        return const CompilerOutput('', 0, <Uri>[]);
+      };
+    final fakeVmServiceHost = FakeVmServiceHost(
+      requests: <VmServiceExpectation>[createDevFSRequest],
+      httpAddress: Uri.parse('http://localhost'),
+    );
+    // 11 attempts for a.txt plus 1 initial attempt for b.txt.
+    final httpClient = _CountingFakeHttpClient(<FakeRequest>[
+      for (var i = 0; i < 12; i++)
+        FakeRequest(
+          Uri.parse('http://localhost'),
+          method: HttpMethod.put,
+          responseError: const OSError('Connection Reset by peer'),
+        ),
+    ]);
+
+    final devFS = DevFS(
+      fakeVmServiceHost.vmService,
+      'test',
+      fileSystem.currentDirectory,
+      buildMode: BuildMode.debug,
+      context: _TestDevFSContext(
+        artifacts: Artifacts.test(),
+        fs: fileSystem,
+        logger: logger,
+        os: FakeOperatingSystemUtils(),
+        processManager: FakeProcessManager.empty(),
+      ),
+      httpClient: httpClient,
+      uploadRetryThrottle: const Duration(milliseconds: 500),
+    );
+    await devFS.create();
+
+    fakeAsync((FakeAsync async) {
+      final releaseB = Completer<void>();
+      final contentB = _ControlledDevFSContent(releaseOn: releaseB.future);
+      final bundle = FakeBundle()
+        ..entries['a.txt'] = AssetBundleEntry(
+          DevFSByteContent(const <int>[1]),
+          kind: AssetKind.regular,
+          transformers: const <AssetTransformerEntry>[],
+        )
+        ..entries['b.txt'] = AssetBundleEntry(
+          contentB,
+          kind: AssetKind.regular,
+          transformers: const <AssetTransformerEntry>[],
+        );
+      Object? caughtError;
+      devFS
+          .update(
+            mainUri: Uri.parse('lib/foo.txt'),
+            dillOutputPath: 'lib/foo.dill',
+            generator: residentCompiler,
+            pathToReload: 'lib/foo.txt.dill',
+            trackWidgetCreation: false,
+            invalidatedFiles: <Uri>[],
+            packageConfig: PackageConfig.empty,
+            shaderCompiler: const FakeShaderCompiler(),
+            bundle: bundle,
+          )
+          .then<void>(
+            (_) {},
+            onError: (Object error) {
+              caughtError = error;
+            },
+          );
+
+      // Drive a.txt through attempts 1..10 (t = 0..4500ms) while b.txt stays parked on attempt 1.
+      for (var i = 0; i < 10; i++) {
+        async.elapse(Duration.zero);
+        async.flushMicrotasks();
+        if (i < 9) {
+          async.elapse(const Duration(milliseconds: 500));
+        }
+      }
+      expect(httpClient.putCount, 11);
+
+      // Halfway through a.txt's final retry delay (t = 4750ms), fail b.txt so its
+      // retry timer is scheduled for t = 5250ms (after a.txt exhausts retries).
+      async.elapse(const Duration(milliseconds: 250));
+      expect(contentB.streamCount, 1);
+      releaseB.complete();
+      async.flushMicrotasks();
+      async.elapse(Duration.zero);
+      expect(logger.traceText, contains('Error writing "build/flutter_assets/b.txt"'));
+      expect(caughtError, isNull);
+
+      // At t = 5000ms, a.txt runs attempt 11 and fails the sync while b.txt is still waiting.
+      async.elapse(const Duration(milliseconds: 250));
+      async.flushMicrotasks();
+      async.elapse(Duration.zero);
+      async.flushMicrotasks();
+      expect(caughtError, isA<DevFSException>());
+      expect(httpClient.putCount, 12);
+
+      // Advance past b.txt's pending retry timer; it must not issue another PUT.
+      async.elapse(const Duration(seconds: 10));
+      expect(httpClient.putCount, 12);
+      expect(contentB.streamCount, 1);
+    });
+  });
+
+  test('DevFS allows a subsequent update while a failed sibling upload finishes', () async {
+    final fileSystem = MemoryFileSystem.test();
+    final residentCompiler = FakeResidentCompiler()
+      ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) async {
+        return const CompilerOutput('', 0, <Uri>[]);
+      };
+    final fakeVmServiceHost = FakeVmServiceHost(
+      requests: <VmServiceExpectation>[createDevFSRequest],
+      httpAddress: Uri.parse('http://localhost'),
+    );
+    final releaseB = Completer<void>();
+    final contentB = _ControlledDevFSContent(releaseOn: releaseB.future);
+    final bundle = FakeBundle()
+      ..entries['a.txt'] = AssetBundleEntry(
+        DevFSByteContent(const <int>[1]),
+        kind: AssetKind.regular,
+        transformers: const <AssetTransformerEntry>[],
+      )
+      ..entries['b.txt'] = AssetBundleEntry(
+        contentB,
+        kind: AssetKind.regular,
+        transformers: const <AssetTransformerEntry>[],
+      );
+    final httpClient = _CountingFakeHttpClient(<FakeRequest>[
+      for (var i = 0; i < 12; i++)
+        FakeRequest(
+          Uri.parse('http://localhost'),
+          method: HttpMethod.put,
+          responseError: const SocketException('Connection refused'),
+        ),
+      FakeRequest(Uri.parse('http://localhost'), method: HttpMethod.put),
+    ]);
+
+    final devFS = DevFS(
+      fakeVmServiceHost.vmService,
+      'test',
+      fileSystem.currentDirectory,
+      buildMode: BuildMode.debug,
+      context: _TestDevFSContext(
+        artifacts: Artifacts.test(),
+        fs: fileSystem,
+        logger: BufferLogger.test(),
+        os: FakeOperatingSystemUtils(),
+        processManager: FakeProcessManager.empty(),
+      ),
+      httpClient: httpClient,
+      uploadRetryThrottle: Duration.zero,
+    );
+    await devFS.create();
+
+    await expectLater(
+      devFS.update(
+        mainUri: Uri.parse('lib/foo.txt'),
+        dillOutputPath: 'lib/foo.dill',
+        generator: residentCompiler,
+        pathToReload: 'lib/foo.txt.dill',
+        trackWidgetCreation: false,
+        invalidatedFiles: <Uri>[],
+        packageConfig: PackageConfig.empty,
+        shaderCompiler: const FakeShaderCompiler(),
+        bundle: bundle,
+      ),
+      throwsA(
+        isA<DevFSException>().having(
+          (DevFSException e) => e.message,
+          'message',
+          'Lost connection to device.',
+        ),
+      ),
+    );
+
+    // Start a second update before the first update's sibling upload fails.
+    bundle.entries['c.txt'] = AssetBundleEntry(
+      DevFSByteContent(const <int>[2]),
+      kind: AssetKind.regular,
+      transformers: const <AssetTransformerEntry>[],
+    );
+    UpdateFSReport? report;
+    Object? secondError;
+    unawaited(
+      devFS
+          .update(
+            mainUri: Uri.parse('lib/foo.txt'),
+            dillOutputPath: 'lib/foo.dill',
+            generator: residentCompiler,
+            pathToReload: 'lib/foo.txt.dill',
+            trackWidgetCreation: false,
+            invalidatedFiles: <Uri>[],
+            packageConfig: PackageConfig.empty,
+            shaderCompiler: const FakeShaderCompiler(),
+            bundle: bundle,
+          )
+          .then<void>(
+            (UpdateFSReport value) {
+              report = value;
+            },
+            onError: (Object error) {
+              secondError = error;
+            },
+          ),
+    );
+    await pumpEventQueue();
+
+    releaseB.complete();
+    await pumpEventQueue();
+
+    expect(secondError, isNull);
+    expect(report?.success, isTrue);
+    expect(httpClient.putCount, 13);
+    expect(contentB.streamCount, 1);
   });
 
   test('DevFS reports unsuccessful compile when errors are returned', () async {
@@ -1456,4 +1882,32 @@ class FakeShaderCompiler implements DevelopmentShaderCompiler {
 
   @override
   bool areDependenciesModified(DevFSContent shaderContent) => false;
+}
+
+class _CountingFakeHttpClient extends FakeHttpClient {
+  _CountingFakeHttpClient(super.requests) : super.list();
+
+  int putCount = 0;
+
+  @override
+  Future<HttpClientRequest> putUrl(Uri url) {
+    putCount += 1;
+    return super.putUrl(url);
+  }
+}
+
+class _ControlledDevFSContent extends DevFSByteContent {
+  _ControlledDevFSContent({this.releaseOn}) : super(const <int>[1, 2, 3]);
+
+  final Future<void>? releaseOn;
+  int streamCount = 0;
+
+  @override
+  Stream<List<int>> contentsAsStream() async* {
+    streamCount += 1;
+    if (releaseOn case final Future<void> gate) {
+      await gate;
+    }
+    yield bytes;
+  }
 }
