@@ -807,7 +807,7 @@ mixin RestorationMixin<S extends StatefulWidget> on State<S> {
     );
 
     property.initWithValue(initialValue);
-    if (!hasSerializedValue && property.enabled && bucket != null) {
+    if (bucket != null && hasSerializedValue != property.enabled) {
       _updateProperty(property);
     }
 

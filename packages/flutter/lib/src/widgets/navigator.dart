@@ -6331,7 +6331,10 @@ typedef RouteCompletionCallback<T> = void Function(T result);
 /// If the property is restored to a state in which [present] had been called on
 /// it, but the route has not completed yet, the [RestorableRouteFuture] will
 /// obtain the restored route object from the navigator again and call
-/// [onComplete] once it completes.
+/// [onComplete] once it completes. If the route is no longer present in the
+/// navigator when the property is restored (for example, because it was removed
+/// before the owning widget was mounted, or was not restored), [route] is null
+/// and [onComplete] is not called.
 ///
 /// The [RestorableRouteFuture] can only keep track of one active [route].
 /// When [present] has been called to add a route, it may only be called again
@@ -6384,7 +6387,9 @@ class RestorableRouteFuture<T> extends RestorableProperty<String?> {
     assert(!isPresent);
     assert(isRegistered);
     final String routeId = onPresent(_navigator, arguments);
-    _hookOntoRouteFuture(routeId);
+    final Route<T>? route = _navigator._getRouteById<T>(routeId);
+    assert(route != null);
+    _hookOntoRouteFuture(route!);
     notifyListeners();
   }
 
@@ -6404,8 +6409,14 @@ class RestorableRouteFuture<T> extends RestorableProperty<String?> {
 
   @override
   void initWithValue(String? value) {
-    if (value != null) {
-      _hookOntoRouteFuture(value);
+    final Route<T>? route = value != null ? _navigator._getRouteById<T>(value) : null;
+    if (route == _route) {
+      return;
+    }
+    _route?.restorationScopeId.removeListener(notifyListeners);
+    _route = null;
+    if (route != null) {
+      _hookOntoRouteFuture(route);
     }
   }
 
@@ -6439,15 +6450,14 @@ class RestorableRouteFuture<T> extends RestorableProperty<String?> {
     return navigator;
   }
 
-  void _hookOntoRouteFuture(String id) {
-    _route = _navigator._getRouteById<T>(id);
-    assert(_route != null);
-    route!.restorationScopeId.addListener(notifyListeners);
-    route!.popped.then((dynamic result) {
-      if (_disposed) {
+  void _hookOntoRouteFuture(Route<T> route) {
+    _route = route;
+    route.restorationScopeId.addListener(notifyListeners);
+    route.popped.then((dynamic result) {
+      if (_disposed || _route != route) {
         return;
       }
-      _route?.restorationScopeId.removeListener(notifyListeners);
+      route.restorationScopeId.removeListener(notifyListeners);
       _route = null;
       notifyListeners();
       onComplete?.call(result as T);
