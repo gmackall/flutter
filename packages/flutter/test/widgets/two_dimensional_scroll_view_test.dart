@@ -6,8 +6,8 @@
 library;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/src/gestures/monodrag.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -1016,7 +1016,473 @@ void main() {
       expect(viewport.cacheExtent, 1.0);
       expect(viewport.cacheExtentStyle, CacheExtentStyle.viewport);
     });
+
+    testWidgets(
+      'Locking ScrollBehavior.dragDevices and diagonalDragBehavior disables dragging on both axes',
+      (WidgetTester tester) async {
+        // Regression test for https://github.com/flutter/flutter/issues/152308
+        final verticalController = ScrollController();
+        addTearDown(verticalController.dispose);
+        final horizontalController = ScrollController();
+        addTearDown(horizontalController.dispose);
+        final delegate = TwoDimensionalChildBuilderDelegate(
+          maxXIndex: 9,
+          maxYIndex: 9,
+          builder: _testChildBuilder,
+        );
+        addTearDown(delegate.dispose);
+
+        Widget buildFrame({
+          required Set<PointerDeviceKind> dragDevices,
+          required DiagonalDragBehavior diagonalDragBehavior,
+        }) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: ScrollConfiguration(
+              behavior: const ScrollBehavior().copyWith(
+                scrollbars: false,
+                dragDevices: dragDevices,
+              ),
+              child: SimpleBuilderTableView(
+                verticalDetails: ScrollableDetails.vertical(controller: verticalController),
+                horizontalDetails: ScrollableDetails.horizontal(controller: horizontalController),
+                diagonalDragBehavior: diagonalDragBehavior,
+                delegate: delegate,
+              ),
+            ),
+          );
+        }
+
+        final Finder scrollableFinder = find.byType(TwoDimensionalScrollable);
+
+        await tester.pumpWidget(
+          buildFrame(
+            dragDevices: PointerDeviceKind.values.toSet(),
+            diagonalDragBehavior: DiagonalDragBehavior.free,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Diagonal mouse drag works initially on both axes.
+        await tester.drag(
+          scrollableFinder,
+          const Offset(-100.0, -100.0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 100.0);
+        expect(horizontalController.offset, 100.0);
+
+        // Lock dragging: empty dragDevices and DiagonalDragBehavior.none.
+        await tester.pumpWidget(
+          buildFrame(
+            dragDevices: const <PointerDeviceKind>{},
+            diagonalDragBehavior: DiagonalDragBehavior.none,
+          ),
+        );
+        await tester.pump();
+
+        // Scroll offsets are preserved and recognizers switch to axis-locked ones.
+        expect(verticalController.offset, 100.0);
+        expect(horizontalController.offset, 100.0);
+        expect(
+          _activeGestures(tester, find.byType(RawGestureDetector).first),
+          equals(<String>['vertical drag']),
+        );
+        expect(
+          _activeGestures(tester, find.byType(RawGestureDetector).last),
+          equals(<String>['horizontal drag']),
+        );
+
+        // Neither mouse nor touch drags scroll vertically, horizontally, or diagonally.
+        for (final kind in const <PointerDeviceKind>[
+          PointerDeviceKind.mouse,
+          PointerDeviceKind.touch,
+        ]) {
+          await tester.drag(scrollableFinder, const Offset(0.0, -100.0), kind: kind);
+          await tester.drag(scrollableFinder, const Offset(-100.0, 0.0), kind: kind);
+          await tester.drag(scrollableFinder, const Offset(-100.0, -100.0), kind: kind);
+          await tester.pumpAndSettle();
+          expect(verticalController.offset, 100.0);
+          expect(horizontalController.offset, 100.0);
+        }
+
+        // Pointer scroll events (mouse wheel) still scroll while dragDevices is empty.
+        final Offset center = tester.getCenter(scrollableFinder);
+        final pointer = TestPointer(1, PointerDeviceKind.mouse);
+        pointer.hover(center);
+        await tester.sendEventToBinding(pointer.scroll(const Offset(0.0, 60.0)));
+        await tester.sendEventToBinding(pointer.scroll(const Offset(40.0, 0.0)));
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 160.0);
+        expect(horizontalController.offset, 140.0);
+
+        // Unlocking restores diagonal dragging on both axes.
+        await tester.pumpWidget(
+          buildFrame(
+            dragDevices: PointerDeviceKind.values.toSet(),
+            diagonalDragBehavior: DiagonalDragBehavior.free,
+          ),
+        );
+        await tester.pump();
+        await tester.drag(
+          scrollableFinder,
+          const Offset(-50.0, -50.0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 210.0);
+        expect(horizontalController.offset, 190.0);
+      },
+    );
+
+    testWidgets(
+      'Updating ScrollBehavior.dragDevices at runtime applies to diagonal drag behaviors',
+      (WidgetTester tester) async {
+        // Regression test for https://github.com/flutter/flutter/issues/152308
+        for (final behavior in const <DiagonalDragBehavior>[
+          DiagonalDragBehavior.free,
+          DiagonalDragBehavior.weightedEvent,
+          DiagonalDragBehavior.weightedContinuous,
+        ]) {
+          final verticalController = ScrollController();
+          addTearDown(verticalController.dispose);
+          final horizontalController = ScrollController();
+          addTearDown(horizontalController.dispose);
+          final delegate = TwoDimensionalChildBuilderDelegate(
+            maxXIndex: 9,
+            maxYIndex: 9,
+            builder: _testChildBuilder,
+          );
+          addTearDown(delegate.dispose);
+
+          Widget buildFrame(Set<PointerDeviceKind> dragDevices) {
+            return Directionality(
+              key: ValueKey<DiagonalDragBehavior>(behavior),
+              textDirection: TextDirection.ltr,
+              child: ScrollConfiguration(
+                behavior: const ScrollBehavior().copyWith(
+                  scrollbars: false,
+                  dragDevices: dragDevices,
+                ),
+                child: SimpleBuilderTableView(
+                  verticalDetails: ScrollableDetails.vertical(controller: verticalController),
+                  horizontalDetails: ScrollableDetails.horizontal(controller: horizontalController),
+                  diagonalDragBehavior: behavior,
+                  delegate: delegate,
+                ),
+              ),
+            );
+          }
+
+          final Finder scrollableFinder = find.byType(TwoDimensionalScrollable);
+
+          await tester.pumpWidget(buildFrame(const <PointerDeviceKind>{PointerDeviceKind.mouse}));
+          await tester.pumpAndSettle();
+
+          await tester.drag(
+            scrollableFinder,
+            const Offset(-100.0, -100.0),
+            kind: PointerDeviceKind.mouse,
+          );
+          await tester.pumpAndSettle();
+          expect(verticalController.offset, 100.0, reason: '$behavior initial mouse vertical');
+          expect(horizontalController.offset, 100.0, reason: '$behavior initial mouse horizontal');
+
+          // Disable all drag devices without changing diagonalDragBehavior.
+          await tester.pumpWidget(buildFrame(const <PointerDeviceKind>{}));
+          await tester.pump();
+          await tester.drag(
+            scrollableFinder,
+            const Offset(-100.0, -100.0),
+            kind: PointerDeviceKind.mouse,
+          );
+          await tester.pumpAndSettle();
+          expect(verticalController.offset, 100.0, reason: '$behavior locked vertical');
+          expect(horizontalController.offset, 100.0, reason: '$behavior locked horizontal');
+
+          // Switch to stylus only.
+          await tester.pumpWidget(buildFrame(const <PointerDeviceKind>{PointerDeviceKind.stylus}));
+          await tester.pump();
+          await tester.drag(
+            scrollableFinder,
+            const Offset(-100.0, -100.0),
+            kind: PointerDeviceKind.mouse,
+          );
+          await tester.pumpAndSettle();
+          expect(verticalController.offset, 100.0, reason: '$behavior stylus-only blocks mouse y');
+          expect(
+            horizontalController.offset,
+            100.0,
+            reason: '$behavior stylus-only blocks mouse x',
+          );
+
+          await tester.drag(
+            scrollableFinder,
+            const Offset(-100.0, -100.0),
+            kind: PointerDeviceKind.stylus,
+          );
+          await tester.pumpAndSettle();
+          expect(verticalController.offset, greaterThan(100.0), reason: '$behavior stylus y');
+          expect(horizontalController.offset, greaterThan(100.0), reason: '$behavior stylus x');
+        }
+      },
+    );
+
+    testWidgets(
+      'Switching diagonalDragBehavior between free and none updates recognizers at runtime',
+      (WidgetTester tester) async {
+        // Regression test for https://github.com/flutter/flutter/issues/152308
+        final verticalController = ScrollController();
+        addTearDown(verticalController.dispose);
+        final horizontalController = ScrollController();
+        addTearDown(horizontalController.dispose);
+        final delegate = TwoDimensionalChildBuilderDelegate(
+          maxXIndex: 9,
+          maxYIndex: 9,
+          builder: _testChildBuilder,
+        );
+        addTearDown(delegate.dispose);
+
+        Widget buildFrame({
+          required DiagonalDragBehavior diagonalDragBehavior,
+          Set<PointerDeviceKind>? dragDevices,
+        }) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: ScrollConfiguration(
+              behavior: const ScrollBehavior().copyWith(
+                scrollbars: false,
+                dragDevices: dragDevices ?? PointerDeviceKind.values.toSet(),
+              ),
+              child: SimpleBuilderTableView(
+                verticalDetails: ScrollableDetails.vertical(controller: verticalController),
+                horizontalDetails: ScrollableDetails.horizontal(controller: horizontalController),
+                diagonalDragBehavior: diagonalDragBehavior,
+                delegate: delegate,
+              ),
+            ),
+          );
+        }
+
+        final Finder scrollableFinder = find.byType(TwoDimensionalScrollable);
+
+        await tester.pumpWidget(buildFrame(diagonalDragBehavior: DiagonalDragBehavior.free));
+        await tester.pumpAndSettle();
+
+        await tester.drag(
+          scrollableFinder,
+          const Offset(-50.0, -50.0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 50.0);
+        expect(horizontalController.offset, 50.0);
+
+        // Switch from free to none without changing dragDevices.
+        await tester.pumpWidget(buildFrame(diagonalDragBehavior: DiagonalDragBehavior.none));
+        await tester.pump();
+
+        // Both axes remain independently draggable, and diagonal drags lock to the dominant axis.
+        await tester.drag(
+          scrollableFinder,
+          const Offset(-50.0, 0.0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 50.0);
+        expect(horizontalController.offset, 80.0);
+
+        await tester.drag(scrollableFinder, const Offset(-20.0, -50.0));
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 80.0);
+        expect(horizontalController.offset, 80.0);
+
+        // Switch back from none to free without changing dragDevices.
+        await tester.pumpWidget(buildFrame(diagonalDragBehavior: DiagonalDragBehavior.free));
+        await tester.pump();
+        await tester.drag(
+          scrollableFinder,
+          const Offset(-50.0, -50.0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 130.0);
+        expect(horizontalController.offset, 130.0);
+
+        // Switch from free to none while narrowing dragDevices to touch only.
+        await tester.pumpWidget(
+          buildFrame(
+            diagonalDragBehavior: DiagonalDragBehavior.none,
+            dragDevices: const <PointerDeviceKind>{PointerDeviceKind.touch},
+          ),
+        );
+        await tester.pump();
+        await tester.drag(
+          scrollableFinder,
+          const Offset(-50.0, -50.0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, 130.0);
+        expect(horizontalController.offset, 130.0);
+
+        await tester.drag(scrollableFinder, const Offset(-100.0, 0.0));
+        await tester.pumpAndSettle();
+        expect(horizontalController.offset, greaterThan(130.0));
+        expect(verticalController.offset, 130.0);
+
+        final double horizontalAfterTouch = horizontalController.offset;
+        await tester.drag(scrollableFinder, const Offset(0.0, -100.0));
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, greaterThan(130.0));
+        expect(horizontalController.offset, horizontalAfterTouch);
+      },
+    );
+
+    testWidgets(
+      'Switching diagonalDragBehavior during an active drag or with single-axis content',
+      (WidgetTester tester) async {
+        // Regression test for https://github.com/flutter/flutter/issues/152308
+        final verticalController = ScrollController();
+        addTearDown(verticalController.dispose);
+        final horizontalController = ScrollController();
+        addTearDown(horizontalController.dispose);
+        final bothAxesDelegate = TwoDimensionalChildBuilderDelegate(
+          maxXIndex: 9,
+          maxYIndex: 9,
+          builder: _testChildBuilder,
+        );
+        addTearDown(bothAxesDelegate.dispose);
+        final horizontalOnlyDelegate = TwoDimensionalChildBuilderDelegate(
+          maxXIndex: 20,
+          maxYIndex: 1,
+          builder: _testChildBuilder,
+        );
+        addTearDown(horizontalOnlyDelegate.dispose);
+        final nonScrollableDelegate = TwoDimensionalChildBuilderDelegate(
+          maxXIndex: 0,
+          maxYIndex: 0,
+          builder: _testChildBuilder,
+        );
+        addTearDown(nonScrollableDelegate.dispose);
+
+        Widget buildFrame({
+          required DiagonalDragBehavior diagonalDragBehavior,
+          required TwoDimensionalChildBuilderDelegate delegate,
+        }) {
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: ScrollConfiguration(
+              behavior: const ScrollBehavior().copyWith(
+                scrollbars: false,
+                dragDevices: PointerDeviceKind.values.toSet(),
+              ),
+              child: SimpleBuilderTableView(
+                verticalDetails: ScrollableDetails.vertical(controller: verticalController),
+                horizontalDetails: ScrollableDetails.horizontal(controller: horizontalController),
+                diagonalDragBehavior: diagonalDragBehavior,
+                delegate: delegate,
+              ),
+            ),
+          );
+        }
+
+        final Finder scrollableFinder = find.byType(TwoDimensionalScrollable);
+
+        // Active drag during free -> none cancels cleanly on both axes.
+        await tester.pumpWidget(
+          buildFrame(diagonalDragBehavior: DiagonalDragBehavior.free, delegate: bothAxesDelegate),
+        );
+        await tester.pumpAndSettle();
+
+        final TestGesture gesture = await tester.startGesture(
+          tester.getCenter(scrollableFinder),
+          kind: PointerDeviceKind.mouse,
+        );
+        await gesture.moveBy(const Offset(-50.0, -50.0));
+        await tester.pump();
+        expect(verticalController.offset, greaterThan(0.0));
+        expect(horizontalController.offset, greaterThan(0.0));
+        final double verticalBeforeSwitch = verticalController.offset;
+        final double horizontalBeforeSwitch = horizontalController.offset;
+
+        await tester.pumpWidget(
+          buildFrame(diagonalDragBehavior: DiagonalDragBehavior.none, delegate: bothAxesDelegate),
+        );
+        await tester.pump();
+        await gesture.moveBy(const Offset(-50.0, -50.0));
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(verticalController.offset, verticalBeforeSwitch);
+        expect(horizontalController.offset, horizontalBeforeSwitch);
+        expect(verticalController.position.activity?.isScrolling, isFalse);
+        expect(horizontalController.position.activity?.isScrolling, isFalse);
+
+        // Single-axis (horizontal only) content: free -> none removes outer PanGestureRecognizer
+        // and installs inner HorizontalDragGestureRecognizer.
+        await tester.pumpWidget(
+          buildFrame(
+            diagonalDragBehavior: DiagonalDragBehavior.free,
+            delegate: horizontalOnlyDelegate,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          buildFrame(
+            diagonalDragBehavior: DiagonalDragBehavior.none,
+            delegate: horizontalOnlyDelegate,
+          ),
+        );
+        await tester.pump();
+        expect(_activeGestures(tester, find.byType(RawGestureDetector).first), isEmpty);
+        expect(
+          _activeGestures(tester, find.byType(RawGestureDetector).last),
+          equals(<String>['horizontal drag']),
+        );
+
+        // Horizontal dragging still works after switching from free to none on horizontal-only content.
+        final double horizontalStart = horizontalController.offset;
+        await tester.drag(
+          scrollableFinder,
+          const Offset(-50.0, 0.0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pumpAndSettle();
+        expect(horizontalController.offset, greaterThan(horizontalStart));
+        expect(verticalController.offset, 0.0);
+
+        // Switching none -> free while shrinking content to be non-scrollable leaves no stale
+        // single-axis recognizers behind.
+        await tester.pumpWidget(
+          buildFrame(diagonalDragBehavior: DiagonalDragBehavior.none, delegate: bothAxesDelegate),
+        );
+        await tester.pumpAndSettle();
+        verticalController.jumpTo(0.0);
+        horizontalController.jumpTo(0.0);
+        await tester.pump();
+        await tester.pumpWidget(
+          buildFrame(
+            diagonalDragBehavior: DiagonalDragBehavior.free,
+            delegate: nonScrollableDelegate,
+          ),
+        );
+        await tester.pump();
+        expect(_activeGestures(tester, find.byType(RawGestureDetector).first), isEmpty);
+        expect(_activeGestures(tester, find.byType(RawGestureDetector).last), isEmpty);
+      },
+    );
   });
+}
+
+List<String> _activeGestures(WidgetTester tester, Finder finder) {
+  final RawGestureDetectorState state = tester.state<RawGestureDetectorState>(finder);
+  final IterableProperty<String> property = state
+      .toDiagnosticsNode()
+      .getProperties()
+      .whereType<IterableProperty<String>>()
+      .firstWhere((IterableProperty<String> p) => p.name == 'gestures');
+  return property.value!.toList();
 }
 
 /// A simple container that can show an overlay on top of its child,
