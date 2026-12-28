@@ -75,6 +75,7 @@ abstract class AssetBundle {
     return ui.ImmutableBuffer.fromUint8List(Uint8List.sublistView(data));
   }
 
+  /// {@template flutter.services.AssetBundle.loadString}
   /// Retrieve a string from the asset bundle.
   ///
   /// Throws an exception if the asset is not found.
@@ -88,6 +89,7 @@ abstract class AssetBundle {
   /// [Utf8Codec] will be used for decoding the string. If the string is
   /// larger than 50 KB, the decoding process is delegated to an
   /// isolate to avoid jank on the main thread.
+  /// {@endtemplate}
   Future<String> loadString(String key, {bool cache = true}) async {
     final ByteData data = await load(key);
     // 50 KB of data should take 2-3 ms to parse on a Moto G4, and about 400 μs
@@ -183,16 +185,49 @@ class NetworkAssetBundle extends AssetBundle {
 ///
 /// Binary resources (from [load]) are not cached.
 abstract class CachingAssetBundle extends AssetBundle {
-  final Map<String, Future<String>> _stringCache = <String, Future<String>>{};
+  final Map<String, String> _stringCache = <String, String>{};
+  final Map<String, Future<String>> _pendingStringCache = <String, Future<String>>{};
   final Map<String, Future<dynamic>> _structuredDataCache = <String, Future<dynamic>>{};
   final Map<String, Future<dynamic>> _structuredBinaryDataCache = <String, Future<dynamic>>{};
 
+  /// {@macro flutter.services.AssetBundle.loadString}
+  ///
+  /// When `cache` is true, the decoded string is cached once loading succeeds
+  /// and subsequent calls return a new [Future] completing with that string.
+  /// Failures are not cached, and are returned as [Future]s with errors.
   @override
   Future<String> loadString(String key, {bool cache = true}) {
-    if (cache) {
-      return _stringCache.putIfAbsent(key, () => super.loadString(key));
+    if (!cache) {
+      return super.loadString(key);
     }
-    return super.loadString(key);
+    final String? cached = _stringCache[key];
+    if (cached != null) {
+      // Return a fresh Future in the caller's Zone so awaiting a cached string
+      // from a different Zone (such as another FakeAsync widget test) does not
+      // schedule its continuation in the Zone that originally loaded it.
+      return Future<String>.value(cached);
+    }
+    return _pendingStringCache.putIfAbsent(key, () {
+      late final Future<String> future;
+      future = super
+          .loadString(key)
+          .then<String>(
+            (String value) {
+              if (identical(_pendingStringCache[key], future)) {
+                _pendingStringCache.remove(key);
+                _stringCache[key] = value;
+              }
+              return value;
+            },
+            onError: (Object error, StackTrace stack) {
+              if (identical(_pendingStringCache[key], future)) {
+                _pendingStringCache.remove(key);
+              }
+              Error.throwWithStackTrace(error, stack);
+            },
+          );
+      return future;
+    });
   }
 
   /// Retrieve a string from the asset bundle, parse it with the given function,
@@ -302,6 +337,7 @@ abstract class CachingAssetBundle extends AssetBundle {
   @override
   void evict(String key) {
     _stringCache.remove(key);
+    _pendingStringCache.remove(key);
     _structuredDataCache.remove(key);
     _structuredBinaryDataCache.remove(key);
   }
@@ -309,6 +345,7 @@ abstract class CachingAssetBundle extends AssetBundle {
   @override
   void clear() {
     _stringCache.clear();
+    _pendingStringCache.clear();
     _structuredDataCache.clear();
     _structuredBinaryDataCache.clear();
   }
