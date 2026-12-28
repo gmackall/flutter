@@ -560,6 +560,281 @@ void main() {
       expect(result!.violations, isEmpty);
       handle.dispose();
     });
+
+    testWidgets('evaluates text behind empty EditableText in the same semantics node', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+
+      Widget buildField(Color hintColor) {
+        return TestWidgetsApp(
+          home: ColoredBox(
+            color: const Color(0xFFFFFFFF),
+            child: Center(
+              child: MergeSemantics(
+                child: SizedBox(
+                  width: 200.0,
+                  child: Stack(
+                    children: <Widget>[
+                      Text('placeholder', style: TextStyle(color: hintColor, fontSize: 14.0)),
+                      EditableText(
+                        controller: controller,
+                        focusNode: focusNode,
+                        style: const TextStyle(color: Color(0xFF000000), fontSize: 14.0),
+                        cursorColor: const Color(0xFF000000),
+                        backgroundCursorColor: const Color(0xFF000000),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildField(const Color(0xFFEEEEEE)));
+      final AccessibilityEvaluationResult? lowContrastResult = await tester
+          .runAsync<AccessibilityEvaluationResult>(() => evaluation.evaluate(tester.binding));
+      expect(lowContrastResult!.violations, hasLength(1));
+      expect(
+        lowContrastResult.violations.single.reason,
+        contains('Expected contrast ratio of at least 4.5'),
+      );
+
+      await tester.pumpWidget(buildField(const Color(0xFF000000)));
+      final AccessibilityEvaluationResult? highContrastResult = await tester
+          .runAsync<AccessibilityEvaluationResult>(() => evaluation.evaluate(tester.binding));
+      expect(highContrastResult!.violations, isEmpty);
+      handle.dispose();
+    });
+
+    testWidgets('skips text behind empty EditableText when obscured by another widget', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      await tester.pumpWidget(
+        TestWidgetsApp(
+          home: Stack(
+            children: <Widget>[
+              Center(
+                child: MergeSemantics(
+                  child: SizedBox(
+                    width: 200.0,
+                    child: Stack(
+                      children: <Widget>[
+                        const Text(
+                          'placeholder',
+                          style: TextStyle(color: Color(0xFF000000), fontSize: 14.0),
+                        ),
+                        EditableText(
+                          controller: controller,
+                          focusNode: focusNode,
+                          style: const TextStyle(color: Color(0xFF000000), fontSize: 14.0),
+                          cursorColor: const Color(0xFF000000),
+                          backgroundCursorColor: const Color(0xFF000000),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const Positioned.fill(child: ColoredBox(color: Color(0xFFFFFFFF))),
+            ],
+          ),
+        ),
+      );
+      final AccessibilityEvaluationResult? result = await tester
+          .runAsync<AccessibilityEvaluationResult>(() => evaluation.evaluate(tester.binding));
+      expect(result!.violations, isEmpty);
+      handle.dispose();
+    });
+
+    testWidgets('skips text behind empty EditableText in a different semantics node', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      await tester.pumpWidget(
+        TestWidgetsApp(
+          home: ColoredBox(
+            color: const Color(0xFFFFFFFF),
+            child: Center(
+              child: SizedBox(
+                width: 200.0,
+                child: Stack(
+                  children: <Widget>[
+                    Semantics(
+                      container: true,
+                      textField: true,
+                      child: const Text(
+                        'separate',
+                        style: TextStyle(color: Color(0xFFEEEEEE), fontSize: 14.0),
+                      ),
+                    ),
+                    EditableText(
+                      controller: controller,
+                      focusNode: focusNode,
+                      style: const TextStyle(color: Color(0xFF000000), fontSize: 14.0),
+                      cursorColor: const Color(0xFF000000),
+                      backgroundCursorColor: const Color(0xFF000000),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final AccessibilityEvaluationResult? result = await tester
+          .runAsync<AccessibilityEvaluationResult>(() => evaluation.evaluate(tester.binding));
+      expect(result!.violations, isEmpty);
+      handle.dispose();
+    });
+
+    testWidgets('skips zero-opacity and value-shadowed text behind EditableText', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      // #949494 on #FFFFFF is ~3.03:1, which passes at 24px (>= 3.0) and fails at 12px (>= 4.5).
+      const mediumGray = Color(0xFF949494);
+
+      await tester.pumpWidget(
+        TestWidgetsApp(
+          home: ColoredBox(
+            color: const Color(0xFFFFFFFF),
+            child: Center(
+              child: MergeSemantics(
+                child: SizedBox(
+                  width: 200.0,
+                  child: Stack(
+                    children: <Widget>[
+                      const Opacity(
+                        opacity: 0.0,
+                        child: Text('same', style: TextStyle(color: mediumGray, fontSize: 12.0)),
+                      ),
+                      const Text('same', style: TextStyle(color: mediumGray, fontSize: 24.0)),
+                      EditableText(
+                        controller: controller,
+                        focusNode: focusNode,
+                        style: const TextStyle(color: mediumGray, fontSize: 24.0),
+                        cursorColor: const Color(0xFF000000),
+                        backgroundCursorColor: const Color(0xFF000000),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final AccessibilityEvaluationResult? hiddenHintResult = await tester
+          .runAsync<AccessibilityEvaluationResult>(() => evaluation.evaluate(tester.binding));
+      expect(hiddenHintResult!.violations, isEmpty);
+
+      // When EditableText is non-empty with the same text and large font size,
+      // the hidden smaller-font Text is not evaluated as a label.
+      controller.text = 'same';
+      await tester.pumpWidget(
+        TestWidgetsApp(
+          home: ColoredBox(
+            color: const Color(0xFFFFFFFF),
+            child: Center(
+              child: MergeSemantics(
+                child: SizedBox(
+                  width: 200.0,
+                  child: Stack(
+                    children: <Widget>[
+                      const Opacity(
+                        opacity: 0.0,
+                        child: Text('same', style: TextStyle(color: mediumGray, fontSize: 12.0)),
+                      ),
+                      EditableText(
+                        controller: controller,
+                        focusNode: focusNode,
+                        style: const TextStyle(color: mediumGray, fontSize: 24.0),
+                        cursorColor: const Color(0xFF000000),
+                        backgroundCursorColor: const Color(0xFF000000),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final AccessibilityEvaluationResult? nonEmptyResult = await tester
+          .runAsync<AccessibilityEvaluationResult>(() => evaluation.evaluate(tester.binding));
+      expect(nonEmptyResult!.violations, isEmpty);
+      handle.dispose();
+    });
+
+    testWidgets('skips visible matching label text behind non-empty EditableText', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      final controller = TextEditingController(text: 'same');
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      // #949494 on #FFFFFF is ~3.03:1, which passes at 24px (>= 3.0) and fails at 12px (>= 4.5).
+      const mediumGray = Color(0xFF949494);
+
+      await tester.pumpWidget(
+        TestWidgetsApp(
+          home: ColoredBox(
+            color: const Color(0xFFFFFFFF),
+            child: Center(
+              child: MergeSemantics(
+                child: SizedBox(
+                  width: 200.0,
+                  child: Stack(
+                    children: <Widget>[
+                      const Text('same', style: TextStyle(color: mediumGray, fontSize: 12.0)),
+                      EditableText(
+                        controller: controller,
+                        focusNode: focusNode,
+                        style: const TextStyle(color: mediumGray, fontSize: 24.0),
+                        cursorColor: const Color(0xFF000000),
+                        backgroundCursorColor: const Color(0xFF000000),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final SemanticsData data = tester
+          .getSemantics(find.byType(MergeSemantics))
+          .getSemanticsData();
+      expect(data.flagsCollection.isTextField, isTrue);
+      expect(data.label, 'same');
+      expect(data.value, 'same');
+
+      final AccessibilityEvaluationResult? result = await tester
+          .runAsync<AccessibilityEvaluationResult>(() => evaluation.evaluate(tester.binding));
+      expect(result!.violations, isEmpty);
+      handle.dispose();
+    });
   });
 
   group('UnlabeledLeafNodeEvaluation', () {

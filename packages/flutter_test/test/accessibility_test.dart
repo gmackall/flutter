@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -244,6 +245,158 @@ void main() {
         _boilerplate(SizedBox(width: 100, child: TextField(controller: controller))),
       );
       await tester.idle();
+      await expectLater(tester, meetsGuideline(textContrastGuideline));
+      handle.dispose();
+    });
+
+    testWidgets('Material text field - low contrast hint', (WidgetTester tester) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      await tester.pumpWidget(
+        _boilerplate(
+          Padding(
+            padding: const EdgeInsets.all(32.0),
+            child: TextField(
+              decoration: InputDecoration(
+                hintText: 'Type something here...',
+                hintStyle: TextStyle(color: Colors.black.withAlpha(32)),
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectLater(tester, doesNotMeetGuideline(textContrastGuideline));
+
+      await tester.tap(find.byType(TextField));
+      await tester.pumpAndSettle();
+      await expectLater(tester, doesNotMeetGuideline(textContrastGuideline));
+      handle.dispose();
+    });
+
+    testWidgets('Material text field - default hint style', (WidgetTester tester) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      await tester.pumpWidget(
+        _boilerplate(
+          const Padding(
+            padding: EdgeInsets.all(32.0),
+            child: TextField(
+              decoration: InputDecoration(
+                hintText: 'Type something here...',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectLater(tester, meetsGuideline(textContrastGuideline));
+      handle.dispose();
+    });
+
+    testWidgets('Material text field - low contrast hint ignored when non-empty', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      final controller = TextEditingController(text: 'hello');
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        _boilerplate(
+          Padding(
+            padding: const EdgeInsets.all(32.0),
+            child: TextField(
+              controller: controller,
+              decoration: InputDecoration(
+                hintText: 'Type something here...',
+                hintStyle: TextStyle(color: Colors.black.withAlpha(32)),
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectLater(tester, meetsGuideline(textContrastGuideline));
+      handle.dispose();
+    });
+
+    testWidgets('Material text field - obscured hint is skipped', (WidgetTester tester) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      await tester.pumpWidget(
+        _boilerplate(
+          Stack(
+            children: <Widget>[
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(32.0),
+                  child: TextField(
+                    decoration: InputDecoration(
+                      hintText: 'Type something here...',
+                      hintStyle: TextStyle(color: Colors.black.withAlpha(32)),
+                    ),
+                  ),
+                ),
+              ),
+              const Positioned.fill(child: ColoredBox(color: Colors.white)),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectLater(tester, meetsGuideline(textContrastGuideline));
+      handle.dispose();
+    });
+
+    testWidgets('Material text field - low contrast inline label', (WidgetTester tester) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      await tester.pumpWidget(
+        _boilerplate(
+          Padding(
+            padding: const EdgeInsets.all(32.0),
+            child: TextField(
+              decoration: InputDecoration(
+                labelText: 'Email',
+                labelStyle: TextStyle(color: Colors.black.withAlpha(32)),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectLater(tester, doesNotMeetGuideline(textContrastGuideline));
+      handle.dispose();
+    });
+
+    testWidgets('Cupertino text field - placeholder contrast', (WidgetTester tester) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      await tester.pumpWidget(
+        CupertinoApp(
+          home: CupertinoPageScaffold(
+            child: Center(
+              child: CupertinoTextField(
+                placeholder: 'Search',
+                placeholderStyle: TextStyle(color: Colors.black.withAlpha(32)),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectLater(tester, doesNotMeetGuideline(textContrastGuideline));
+
+      await tester.pumpWidget(
+        const CupertinoApp(
+          home: CupertinoPageScaffold(
+            child: Center(
+              child: CupertinoTextField(
+                placeholder: 'Search',
+                placeholderStyle: TextStyle(color: Colors.black),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
       await expectLater(tester, meetsGuideline(textContrastGuideline));
       handle.dispose();
     });
