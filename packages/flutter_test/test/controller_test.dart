@@ -696,6 +696,274 @@ void main() {
     }
   });
 
+  testWidgets('WidgetTester.flingFrom initialOffset drags a BottomSheet', (
+    WidgetTester tester,
+  ) async {
+    final scaffoldKey = GlobalKey<ScaffoldState>();
+    var closed = false;
+    const sheetHeight = 500.0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          key: scaffoldKey,
+          body: const Center(child: Text('body')),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final Future<void> closedFuture = scaffoldKey.currentState!
+        .showBottomSheet(
+          (BuildContext context) => const SizedBox(
+            height: sheetHeight,
+            child: Align(alignment: Alignment.topCenter, child: Text('BottomSheet')),
+          ),
+        )
+        .closed
+        .whenComplete(() => closed = true);
+
+    await tester.pumpAndSettle();
+    expect(closed, isFalse);
+
+    // Without initialOffset, a slow 100px downward fling is below the close threshold.
+    await tester.flingFrom(
+      tester.getCenter(find.text('BottomSheet')),
+      const Offset(0.0, 100.0),
+      100.0,
+    );
+    await tester.pumpAndSettle();
+    expect(closed, isFalse);
+    expect(find.text('BottomSheet'), findsOneWidget);
+
+    // With initialOffset exceeding kDragSlopDefault, the initial drag moves the
+    // sheet past the close threshold before the slow fling finishes.
+    await tester.flingFrom(
+      tester.getCenter(find.text('BottomSheet')),
+      const Offset(0.0, 100.0),
+      100.0,
+      initialOffset: const Offset(0.0, sheetHeight * 0.8),
+    );
+    await tester.pumpAndSettle();
+    expect(closed, isTrue);
+    expect(find.text('BottomSheet'), findsNothing);
+    await closedFuture;
+  });
+
+  testWidgets('WidgetTester.fling splits initialOffset across touch slop like drag', (
+    WidgetTester tester,
+  ) async {
+    const cases = <(Offset, List<Offset>)>[
+      (Offset(0.0, 200.0), <Offset>[Offset(0.0, kDragSlopDefault), Offset(0.0, 180.0)]),
+      (Offset(-150.0, 0.0), <Offset>[Offset(-kDragSlopDefault, 0.0), Offset(-130.0, 0.0)]),
+      (Offset(100.0, 50.0), <Offset>[Offset(20.0, 10.0), Offset(20.0, 10.0), Offset(60.0, 30.0)]),
+      (
+        Offset(40.0, 30.0),
+        <Offset>[
+          Offset(20.0, 15.0),
+          Offset(6.666666666666667, 5.0),
+          Offset(13.333333333333334, 10.0),
+        ],
+      ),
+      (Offset(40.0, 40.0), <Offset>[Offset(20.0, 20.0), Offset(20.0, 20.0)]),
+      (Offset(0.0, kDragSlopDefault), <Offset>[Offset(0.0, kDragSlopDefault)]),
+      (Offset(5.0, -10.0), <Offset>[Offset(5.0, -10.0)]),
+    ];
+
+    final moves = <PointerMoveEvent>[];
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Listener(
+          onPointerMove: moves.add,
+          child: const Center(child: Text('test')),
+        ),
+      ),
+    );
+
+    final Offset start = tester.getCenter(find.text('test'));
+    const delay = Duration(seconds: 1);
+
+    for (final (Offset initialOffset, List<Offset> expectedDeltas) in cases) {
+      moves.clear();
+      await tester.fling(
+        find.text('test'),
+        const Offset(0.0, 50.0),
+        500.0,
+        initialOffset: initialOffset,
+      );
+
+      final List<PointerMoveEvent> initialMoves = moves
+          .where((PointerMoveEvent event) => event.timeStamp == Duration.zero)
+          .toList();
+      expect(initialMoves.length, expectedDeltas.length, reason: 'initialOffset: $initialOffset');
+      for (var i = 0; i < expectedDeltas.length; i += 1) {
+        expect(
+          initialMoves[i].delta,
+          offsetMoreOrLessEquals(expectedDeltas[i]),
+          reason: 'initialOffset: $initialOffset, index: $i',
+        );
+      }
+      expect(initialMoves.last.position, start + initialOffset);
+
+      final PointerMoveEvent firstFlingMove = moves[initialMoves.length];
+      expect(firstFlingMove.timeStamp, delay);
+      expect(firstFlingMove.delta, Offset.zero);
+    }
+  });
+
+  testWidgets(
+    'WidgetTester.fling initialOffset delivers drag updates for DragStartBehavior.start and down',
+    (WidgetTester tester) async {
+      const delay = Duration(seconds: 1);
+
+      for (final behavior in <DragStartBehavior>[DragStartBehavior.start, DragStartBehavior.down]) {
+        final updates = <DragUpdateDetails>[];
+        Velocity? endVelocity;
+
+        await tester.pumpWidget(
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            dragStartBehavior: behavior,
+            // Compete in the gesture arena so the drag recognizer stays possible
+            // until the pointer moves past touch slop.
+            onTap: () {},
+            onVerticalDragUpdate: updates.add,
+            onVerticalDragEnd: (DragEndDetails details) => endVelocity = details.velocity,
+            child: const SizedBox.expand(),
+          ),
+        );
+
+        await tester.fling(
+          find.byType(GestureDetector),
+          const Offset(0.0, -50.0),
+          500.0,
+          initialOffset: const Offset(0.0, 200.0),
+        );
+
+        final double initialDelta = updates
+            .where((DragUpdateDetails d) => d.sourceTimeStamp! < delay)
+            .fold<double>(0.0, (double sum, DragUpdateDetails d) => sum + d.primaryDelta!);
+        final double flingDelta = updates
+            .where((DragUpdateDetails d) => d.sourceTimeStamp! >= delay)
+            .fold<double>(0.0, (double sum, DragUpdateDetails d) => sum + d.primaryDelta!);
+
+        final double expectedInitialDelta = behavior == DragStartBehavior.start
+            ? 200.0 - kDragSlopDefault
+            : 200.0;
+        expect(initialDelta, closeTo(expectedInitialDelta, 1e-6), reason: '$behavior');
+        expect(flingDelta, closeTo(-50.0, 1e-6), reason: '$behavior');
+        expect(endVelocity!.pixelsPerSecond.dy, closeTo(-500.0, 1.0), reason: '$behavior');
+      }
+    },
+  );
+
+  testWidgets('WidgetTester.trackpadFling splits initialOffset across touch slop', (
+    WidgetTester tester,
+  ) async {
+    const delay = Duration(seconds: 1);
+    final panZoomUpdates = <PointerPanZoomUpdateEvent>[];
+    final dragDeltas = <double>[];
+
+    await tester.pumpWidget(
+      Listener(
+        onPointerPanZoomUpdate: panZoomUpdates.add,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onHorizontalDragUpdate: (_) {},
+          onVerticalDragUpdate: (DragUpdateDetails details) {
+            dragDeltas.add(details.primaryDelta!);
+          },
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
+
+    await tester.trackpadFling(
+      find.byType(GestureDetector),
+      const Offset(0.0, 50.0),
+      500.0,
+      initialOffset: const Offset(0.0, 200.0),
+    );
+
+    final List<PointerPanZoomUpdateEvent> initialUpdates = panZoomUpdates
+        .where((PointerPanZoomUpdateEvent event) => event.timeStamp == Duration.zero)
+        .toList();
+    expect(initialUpdates.map((PointerPanZoomUpdateEvent event) => event.panDelta), <Offset>[
+      const Offset(0.0, kDragSlopDefault),
+      const Offset(0.0, 180.0),
+    ]);
+    expect(initialUpdates.last.pan, const Offset(0.0, 200.0));
+    expect(panZoomUpdates[initialUpdates.length].timeStamp, delay);
+    expect(panZoomUpdates[initialUpdates.length].panDelta, Offset.zero);
+    expect(
+      dragDeltas.fold<double>(0.0, (double sum, double delta) => sum + delta),
+      closeTo(230.0, 1e-6),
+    );
+
+    // An initialOffset within kDragSlopDefault stays a single pan-zoom update.
+    panZoomUpdates.clear();
+    await tester.trackpadFling(
+      find.byType(GestureDetector),
+      const Offset(0.0, 50.0),
+      500.0,
+      initialOffset: const Offset(0.0, 10.0),
+    );
+    final List<PointerPanZoomUpdateEvent> smallInitialUpdates = panZoomUpdates
+        .where((PointerPanZoomUpdateEvent event) => event.timeStamp == Duration.zero)
+        .toList();
+    expect(smallInitialUpdates.map((PointerPanZoomUpdateEvent event) => event.panDelta), <Offset>[
+      const Offset(0.0, 10.0),
+    ]);
+  });
+
+  testWidgets('WidgetTester.flingFrom and trackpadFlingFrom route split initialOffset to view', (
+    WidgetTester tester,
+  ) async {
+    final FlutterView view0 = FakeView(tester.view);
+    final moveViewIds = <int>[];
+    final panZoomViewIds = <int>[];
+
+    await tester.pumpWidget(
+      wrapWithView: false,
+      View(
+        view: view0,
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerMove: (PointerMoveEvent event) {
+            if (event.timeStamp == Duration.zero) {
+              moveViewIds.add(event.viewId);
+            }
+          },
+          onPointerPanZoomUpdate: (PointerPanZoomUpdateEvent event) {
+            if (event.timeStamp == Duration.zero) {
+              panZoomViewIds.add(event.viewId);
+            }
+          },
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
+
+    await tester.flingFrom(
+      const Offset(100.0, 100.0),
+      const Offset(0.0, 50.0),
+      500.0,
+      initialOffset: const Offset(0.0, 100.0),
+      view: view0,
+    );
+    expect(moveViewIds, <int>[view0.viewId, view0.viewId]);
+
+    await tester.trackpadFlingFrom(
+      const Offset(100.0, 100.0),
+      const Offset(0.0, 50.0),
+      500.0,
+      initialOffset: const Offset(0.0, 100.0),
+      view: view0,
+    );
+    expect(panZoomViewIds, <int>[view0.viewId, view0.viewId]);
+  });
+
   testWidgets('WidgetTester.timedDrag must respect buttons', (WidgetTester tester) async {
     final logs = <String>[];
 
