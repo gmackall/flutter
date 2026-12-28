@@ -1139,15 +1139,33 @@ class FinderResult<CandidateType> extends Iterable<CandidateType> {
 /// Provides backwards compatibility with the original [Finder] API.
 mixin _LegacyFinderMixin on FinderBase<Element> {
   Iterable<Element>? _precacheResults;
+  bool _resolvingDescription = false;
 
   /// Describes what the finder is looking for. The description should be
   /// a brief English noun phrase describing the finder's requirements.
+  ///
+  /// When implementing finders that inherit from [Finder], [describeMatch] is
+  /// the main method to override. This getter delegates to [describeMatch] with
+  /// [Plurality.many] for backwards compatibility and will be removed in a
+  /// future version of Flutter.
   @Deprecated(
     'Use FinderBase.describeMatch instead. '
     'FinderBase.describeMatch allows for more readable descriptions and removes ambiguity about pluralization. '
     'This feature was deprecated after v3.13.0-0.2.pre.',
   )
-  String get description;
+  String get description {
+    if (_resolvingDescription) {
+      throw UnimplementedError(
+        '$runtimeType must override describeMatch (or the deprecated description getter).',
+      );
+    }
+    _resolvingDescription = true;
+    try {
+      return describeMatch(Plurality.many);
+    } finally {
+      _resolvingDescription = false;
+    }
+  }
 
   /// Returns all the elements in the given list that match this
   /// finder's pattern.
@@ -1195,8 +1213,8 @@ mixin _LegacyFinderMixin on FinderBase<Element> {
 /// A base class for creating finders that search the [Element] tree for
 /// [Widget]s.
 ///
-/// The [findInCandidates] method must be overridden and will be enforced at
-/// compilation after [apply] is removed.
+/// The [findInCandidates] and [describeMatch] methods must be overridden and
+/// will be enforced at compilation after [apply] and [description] are removed.
 abstract class Finder extends FinderBase<Element> with _LegacyFinderMixin {
   /// Creates a new [Finder] with the given `skipOffstage` value.
   Finder({this.skipOffstage = true});
@@ -1394,9 +1412,6 @@ class _FirstFinder<CandidateType> extends FinderBase<CandidateType>
 
 class _FirstWidgetFinder extends ChainedFinder with _FirstFinderMixin<Element> {
   _FirstWidgetFinder(super.parent);
-
-  @override
-  String get description => describeMatch(Plurality.many);
 }
 
 mixin _LastFinderMixin<CandidateType> on ChainedFinderMixin<CandidateType> {
@@ -1421,9 +1436,6 @@ class _LastFinder<CandidateType> extends FinderBase<CandidateType>
 
 class _LastWidgetFinder extends ChainedFinder with _LastFinderMixin<Element> {
   _LastWidgetFinder(super.parent);
-
-  @override
-  String get description => describeMatch(Plurality.many);
 }
 
 mixin _IndexFinderMixin<CandidateType> on ChainedFinderMixin<CandidateType> {
@@ -1456,9 +1468,6 @@ class _IndexWidgetFinder extends ChainedFinder with _IndexFinderMixin<Element> {
 
   @override
   final int index;
-
-  @override
-  String get description => describeMatch(Plurality.many);
 }
 
 class _HitTestableWidgetFinder extends ChainedFinder {
@@ -1470,9 +1479,6 @@ class _HitTestableWidgetFinder extends ChainedFinder {
   String describeMatch(Plurality plurality) {
     return '${parent.describeMatch(plurality)} (considering only hit-testable widgets with a RenderBox)';
   }
-
-  @override
-  String get description => describeMatch(Plurality.many);
 
   @override
   Iterable<Element> filter(Iterable<Element> parentCandidates) sync* {
@@ -1804,9 +1810,6 @@ class _DescendantWidgetFinder extends Finder with _DescendantFinderMixin<Element
   final bool matchRoot;
 
   @override
-  String get description => describeMatch(Plurality.many);
-
-  @override
   Iterable<Element> _collectDescendants(Element root) {
     return collectAllElementsFrom(root, skipOffstage: skipOffstage);
   }
@@ -1874,9 +1877,6 @@ class _AncestorWidgetFinder extends Finder with _AncestorFinderMixin<Element> {
   final FinderBase<Element> descendant;
   @override
   final bool matchLeaves;
-
-  @override
-  String get description => describeMatch(Plurality.many);
 
   @override
   Iterable<Element> _collectAncestors(Element child) {
