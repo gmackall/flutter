@@ -36,6 +36,87 @@ import 'window.dart';
 /// This value must be greater than [kTouchSlop].
 const double kDragSlopDefault = 20.0;
 
+// Splits `offset` into one to three parallel move deltas so that a drag
+// exceeding `touchSlopX` or `touchSlopY` crosses each axis's slop threshold
+// before dispatching the remaining movement.
+//
+// Without splitting, a single move larger than touch slop only starts the drag
+// for recognizers using `DragStartBehavior.start` without delivering an update.
+List<Offset> _splitDragOffset(
+  Offset offset, {
+  required double touchSlopX,
+  required double touchSlopY,
+}) {
+  final double xSign = offset.dx.sign;
+  final double ySign = offset.dy.sign;
+
+  final double offsetX = offset.dx;
+  final double offsetY = offset.dy;
+
+  final bool separateX = offset.dx.abs() > touchSlopX && touchSlopX > 0;
+  final bool separateY = offset.dy.abs() > touchSlopY && touchSlopY > 0;
+
+  if (separateY || separateX) {
+    final double offsetSlope = offsetY / offsetX;
+    final double inverseOffsetSlope = offsetX / offsetY;
+    final double slopSlope = touchSlopY / touchSlopX;
+    final double absoluteOffsetSlope = offsetSlope.abs();
+    final double signedSlopX = touchSlopX * xSign;
+    final double signedSlopY = touchSlopY * ySign;
+    if (absoluteOffsetSlope != slopSlope) {
+      // The drag goes through one or both of the extents of the edges of the box.
+      if (absoluteOffsetSlope < slopSlope) {
+        assert(offsetX.abs() > touchSlopX);
+        // The drag goes through the vertical edge of the box.
+        // It is guaranteed that the |offsetX| > touchSlopX.
+        final double diffY = offsetSlope.abs() * touchSlopX * ySign;
+
+        if (offsetY.abs() <= touchSlopY) {
+          // The drag ends on or before getting to the horizontal extension of the horizontal edge.
+          return <Offset>[
+            Offset(signedSlopX, diffY),
+            Offset(offsetX - signedSlopX, offsetY - diffY),
+          ];
+        }
+        final double diffY2 = signedSlopY - diffY;
+        final double diffX2 = inverseOffsetSlope * diffY2;
+
+        // The vector from the edge of the box to the horizontal extension of the horizontal edge.
+        return <Offset>[
+          Offset(signedSlopX, diffY),
+          Offset(diffX2, diffY2),
+          Offset(offsetX - diffX2 - signedSlopX, offsetY - signedSlopY),
+        ];
+      }
+      assert(offsetY.abs() > touchSlopY);
+      // The drag goes through the horizontal edge of the box.
+      // It is guaranteed that the |offsetY| > touchSlopY.
+      final double diffX = inverseOffsetSlope.abs() * touchSlopY * xSign;
+
+      if (offsetX.abs() <= touchSlopX) {
+        // The drag ends on or before getting to the vertical extension of the vertical edge.
+        return <Offset>[Offset(diffX, signedSlopY), Offset(offsetX - diffX, offsetY - signedSlopY)];
+      }
+      final double diffX2 = signedSlopX - diffX;
+      final double diffY2 = offsetSlope * diffX2;
+
+      // The vector from the edge of the box to the vertical extension of the vertical edge.
+      return <Offset>[
+        Offset(diffX, signedSlopY),
+        Offset(diffX2, diffY2),
+        Offset(offsetX - signedSlopX, offsetY - diffY2 - signedSlopY),
+      ];
+    }
+    // The drag goes through the corner of the box.
+    return <Offset>[
+      Offset(signedSlopX, signedSlopY),
+      Offset(offsetX - signedSlopX, offsetY - signedSlopY),
+    ];
+  }
+  // The drag ends inside the box.
+  return <Offset>[offset];
+}
+
 // Finds the end index (exclusive) of the span at `startIndex`, or `endIndex` if
 // there are no other spans between `startIndex` and `endIndex`.
 // The InlineSpan protocol doesn't expose the length of the span so we'll
@@ -1387,7 +1468,10 @@ abstract class WidgetController {
   /// used to simulate a drag followed by a fling, including dragging in the
   /// opposite direction of the fling (e.g. dragging 200 pixels to the right,
   /// then fling to the left over 200 pixels, ending at the exact point that the
-  /// drag started).
+  /// drag started). If the x or y component of `initialOffset` exceeds
+  /// [kDragSlopDefault], the initial offset is broken up into multiple moves,
+  /// matching [drag], so that drag recognizers with [DragStartBehavior.start]
+  /// receive drag updates.
   /// {@endtemplate}
   ///
   /// A fling is essentially a drag that ends at a particular speed. If you
@@ -1440,6 +1524,7 @@ abstract class WidgetController {
   }) {
     assert(offset.distance > 0.0);
     assert(speed > 0.0); // speed is pixels/second
+    assert(kDragSlopDefault > kTouchSlop);
     return TestAsyncUtils.guard<void>(() async {
       final testPointer = TestPointer(pointer ?? _getNextPointer(), deviceKind, null, buttons);
       const kMoveCount =
@@ -1455,13 +1540,21 @@ abstract class WidgetController {
         ),
       );
       if (initialOffset.distance > 0.0) {
-        await sendEventToBinding(
-          testPointer.move(
-            startLocation + initialOffset,
-            timeStamp: Duration(microseconds: timeStamp.round()),
-            view: view,
-          ),
+        final List<Offset> initialMoves = _splitDragOffset(
+          initialOffset,
+          touchSlopX: kDragSlopDefault,
+          touchSlopY: kDragSlopDefault,
         );
+        final initialTimeStamp = Duration(microseconds: timeStamp.round());
+        var currentLocation = startLocation;
+        for (var i = 0; i < initialMoves.length; i += 1) {
+          currentLocation = i == initialMoves.length - 1
+              ? startLocation + initialOffset
+              : currentLocation + initialMoves[i];
+          await sendEventToBinding(
+            testPointer.move(currentLocation, timeStamp: initialTimeStamp, view: view),
+          );
+        }
         timeStamp += initialOffsetDelay.inMicroseconds;
         await pump(initialOffsetDelay);
       }
@@ -1546,6 +1639,7 @@ abstract class WidgetController {
   }) {
     assert(offset.distance > 0.0);
     assert(speed > 0.0); // speed is pixels/second
+    assert(kDragSlopDefault > kTouchSlop);
     return TestAsyncUtils.guard<void>(() async {
       final testPointer = TestPointer(
         pointer ?? _getNextPointer(),
@@ -1566,14 +1660,24 @@ abstract class WidgetController {
         ),
       );
       if (initialOffset.distance > 0.0) {
-        await sendEventToBinding(
-          testPointer.panZoomUpdate(
-            startLocation,
-            pan: initialOffset,
-            timeStamp: Duration(microseconds: timeStamp.round()),
-            view: view,
-          ),
+        final List<Offset> initialMoves = _splitDragOffset(
+          initialOffset,
+          touchSlopX: kDragSlopDefault,
+          touchSlopY: kDragSlopDefault,
         );
+        final initialTimeStamp = Duration(microseconds: timeStamp.round());
+        Offset currentPan = Offset.zero;
+        for (var i = 0; i < initialMoves.length; i += 1) {
+          currentPan = i == initialMoves.length - 1 ? initialOffset : currentPan + initialMoves[i];
+          await sendEventToBinding(
+            testPointer.panZoomUpdate(
+              startLocation,
+              pan: currentPan,
+              timeStamp: initialTimeStamp,
+              view: view,
+            ),
+          );
+        }
         timeStamp += initialOffsetDelay.inMicroseconds;
         await pump(initialOffsetDelay);
       }
@@ -1751,77 +1855,12 @@ abstract class WidgetController {
         view: view,
       );
 
-      final double xSign = offset.dx.sign;
-      final double ySign = offset.dy.sign;
-
-      final double offsetX = offset.dx;
-      final double offsetY = offset.dy;
-
-      final bool separateX = offset.dx.abs() > touchSlopX && touchSlopX > 0;
-      final bool separateY = offset.dy.abs() > touchSlopY && touchSlopY > 0;
-
-      if (separateY || separateX) {
-        final double offsetSlope = offsetY / offsetX;
-        final double inverseOffsetSlope = offsetX / offsetY;
-        final double slopSlope = touchSlopY / touchSlopX;
-        final double absoluteOffsetSlope = offsetSlope.abs();
-        final double signedSlopX = touchSlopX * xSign;
-        final double signedSlopY = touchSlopY * ySign;
-        if (absoluteOffsetSlope != slopSlope) {
-          // The drag goes through one or both of the extents of the edges of the box.
-          if (absoluteOffsetSlope < slopSlope) {
-            assert(offsetX.abs() > touchSlopX);
-            // The drag goes through the vertical edge of the box.
-            // It is guaranteed that the |offsetX| > touchSlopX.
-            final double diffY = offsetSlope.abs() * touchSlopX * ySign;
-
-            // The vector from the origin to the vertical edge.
-            await gesture.moveBy(Offset(signedSlopX, diffY), view: view);
-            if (offsetY.abs() <= touchSlopY) {
-              // The drag ends on or before getting to the horizontal extension of the horizontal edge.
-              await gesture.moveBy(Offset(offsetX - signedSlopX, offsetY - diffY), view: view);
-            } else {
-              final double diffY2 = signedSlopY - diffY;
-              final double diffX2 = inverseOffsetSlope * diffY2;
-
-              // The vector from the edge of the box to the horizontal extension of the horizontal edge.
-              await gesture.moveBy(Offset(diffX2, diffY2), view: view);
-              await gesture.moveBy(
-                Offset(offsetX - diffX2 - signedSlopX, offsetY - signedSlopY),
-                view: view,
-              );
-            }
-          } else {
-            assert(offsetY.abs() > touchSlopY);
-            // The drag goes through the horizontal edge of the box.
-            // It is guaranteed that the |offsetY| > touchSlopY.
-            final double diffX = inverseOffsetSlope.abs() * touchSlopY * xSign;
-
-            // The vector from the origin to the vertical edge.
-            await gesture.moveBy(Offset(diffX, signedSlopY), view: view);
-            if (offsetX.abs() <= touchSlopX) {
-              // The drag ends on or before getting to the vertical extension of the vertical edge.
-              await gesture.moveBy(Offset(offsetX - diffX, offsetY - signedSlopY), view: view);
-            } else {
-              final double diffX2 = signedSlopX - diffX;
-              final double diffY2 = offsetSlope * diffX2;
-
-              // The vector from the edge of the box to the vertical extension of the vertical edge.
-              await gesture.moveBy(Offset(diffX2, diffY2), view: view);
-              await gesture.moveBy(
-                Offset(offsetX - signedSlopX, offsetY - diffY2 - signedSlopY),
-                view: view,
-              );
-            }
-          }
-        } else {
-          // The drag goes through the corner of the box.
-          await gesture.moveBy(Offset(signedSlopX, signedSlopY), view: view);
-          await gesture.moveBy(Offset(offsetX - signedSlopX, offsetY - signedSlopY), view: view);
-        }
-      } else {
-        // The drag ends inside the box.
-        await gesture.moveBy(offset, view: view);
+      for (final Offset move in _splitDragOffset(
+        offset,
+        touchSlopX: touchSlopX,
+        touchSlopY: touchSlopY,
+      )) {
+        await gesture.moveBy(move, view: view);
       }
       await gesture.up(view: view);
     });
