@@ -766,6 +766,8 @@ class SliverReorderableListState extends State<SliverReorderableList>
   final Map<int, _ReorderableItemState> _items = <int, _ReorderableItemState>{};
 
   OverlayEntry? _overlayEntry;
+  Key? _removedOverlayChildKey;
+  Size? _removedOverlayItemSize;
   int? _dragIndex;
   _DragInfo? _dragInfo;
   int? _insertIndex;
@@ -997,16 +999,39 @@ class SliverReorderableListState extends State<SliverReorderableList>
         dragItem.rebuild();
         _dragIndex = null;
       }
-      _dragInfo?.dispose();
+      final _DragInfo dragInfo = _dragInfo!;
+      final OverlayEntry? overlayEntry = _overlayEntry;
+      final bool deferChildRestore =
+          overlayEntry != null &&
+          overlayEntry.mounted &&
+          SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks;
+      dragInfo.dispose();
       _dragInfo = null;
       _autoScroller?.stopAutoScroll();
       _resetItemGap();
       _recognizer?.dispose();
       _recognizer = null;
-      _overlayEntry?.remove();
-      _overlayEntry?.dispose();
+      overlayEntry?.remove();
+      overlayEntry?.dispose();
       _overlayEntry = null;
       _finalDropPosition = null;
+      if (deferChildRestore) {
+        // OverlayEntry.remove defers rebuilding the overlay until a post-frame
+        // callback during persistentCallbacks. Keep the dragged child out of
+        // the list until the next frame so it is not mounted with the same
+        // GlobalKey while the overlay entry is still active.
+        final Key overlayChildKey = dragInfo.childKey;
+        _removedOverlayChildKey = overlayChildKey;
+        _removedOverlayItemSize = _extentSize(dragInfo.itemExtent, dragInfo.scrollDirection);
+        SchedulerBinding.instance.addPostFrameCallback((Duration _) {
+          if (mounted && _removedOverlayChildKey == overlayChildKey) {
+            setState(() {
+              _removedOverlayChildKey = null;
+              _removedOverlayItemSize = null;
+            });
+          }
+        }, debugLabel: 'SliverReorderableList.clearRemovedOverlayChild');
+      }
     }
   }
 
@@ -1145,11 +1170,17 @@ class SliverReorderableListState extends State<SliverReorderableList>
     final Widget child = widget.itemBuilder(context, index);
     assert(child.key != null, 'All list items must have a key');
     final OverlayState overlay = Overlay.of(context, debugRequiredFor: widget);
+    final Widget keyedChild = child.key is GlobalKey
+        ? child
+        : KeyedSubtree(key: _ReorderableItemChildGlobalKey(child.key!, this), child: child);
     return _ReorderableItem(
       key: _ReorderableItemGlobalKey(child.key!, index, this),
+      childKey: keyedChild.key!,
       index: index,
       capturedThemes: InheritedTheme.capture(from: context, to: overlay.context),
-      child: _wrapWithSemantics(child, index),
+      child: keyedChild.key == _removedOverlayChildKey
+          ? SizedBox.fromSize(size: _removedOverlayItemSize)
+          : _wrapWithSemantics(keyedChild, index),
     );
   }
 
@@ -1230,11 +1261,13 @@ class SliverReorderableListState extends State<SliverReorderableList>
 class _ReorderableItem extends StatefulWidget {
   const _ReorderableItem({
     required Key super.key,
+    required this.childKey,
     required this.index,
     required this.child,
     required this.capturedThemes,
   });
 
+  final Key childKey;
   final int index;
   final Widget child;
   final CapturedThemes capturedThemes;
@@ -1513,6 +1546,7 @@ class _DragInfo extends Drag {
     final itemRenderBox = item.context.findRenderObject()! as RenderBox;
     listState = item._listState;
     index = item.index;
+    childKey = item.widget.childKey;
     child = item.widget.child;
     capturedThemes = item.widget.capturedThemes;
     dragOffset = itemRenderBox.globalToLocal(initialPosition);
@@ -1540,6 +1574,7 @@ class _DragInfo extends Drag {
   late DragBoundaryDelegate<Rect>? boundary;
   late SliverReorderableListState listState;
   late int index;
+  late Key childKey;
   late Widget child;
   late Offset dragPosition;
   late Offset dragOffset;
@@ -1755,4 +1790,30 @@ class _ReorderableItemGlobalKey extends GlobalObjectKey {
 
   @override
   int get hashCode => Object.hash(subKey, index, state);
+}
+
+// A global key that preserves an item's subtree and state across index changes
+// and while the item is moved into the drag overlay.
+//
+// Unlike [GlobalObjectKey], it uses [==] instead of [identical] to compare
+// keys, scoped to [state] without including the item's index.
+@optionalTypeArgs
+class _ReorderableItemChildGlobalKey extends GlobalObjectKey {
+  const _ReorderableItemChildGlobalKey(this.subKey, this.state) : super(subKey);
+
+  final Key subKey;
+  final SliverReorderableListState state;
+
+  @override
+  bool operator ==(Object other) {
+    if (other.runtimeType != runtimeType) {
+      return false;
+    }
+    return other is _ReorderableItemChildGlobalKey &&
+        other.subKey == subKey &&
+        other.state == state;
+  }
+
+  @override
+  int get hashCode => Object.hash(subKey, state);
 }
