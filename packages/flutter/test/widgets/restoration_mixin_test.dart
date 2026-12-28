@@ -568,6 +568,36 @@ void main() {
     expect(state.property.value, 40);
   });
 
+  testWidgets('Restoring disabled property removes serialized data', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      const RootRestorationScope(
+        restorationId: 'root-child',
+        child: _TestRestorableWidget(restorationId: 'widget'),
+      ),
+    );
+    _TestRestorableWidgetState state = tester.state(find.byType(_TestRestorableWidget));
+    state.setProperties(() {
+      state.property.value = 30;
+    });
+    await tester.pump();
+    final TestRestorationData data = await tester.getRestorationData();
+
+    state.setProperties(() {
+      state.property.enabled = false;
+    });
+    await tester.pump();
+    _clearLogs(state);
+
+    await tester.restoreFrom(data);
+    expect(state.property.log, <String>['fromPrimitives', 'initWithValue']);
+    expect(state.property.value, 30);
+    expect(state.bucket!.contains('foo'), isFalse);
+
+    await tester.restartAndRestore();
+    state = tester.state(find.byType(_TestRestorableWidget));
+    expect(state.property.value, 10);
+  });
+
   testWidgets('Unregistering a property removes its data', (WidgetTester tester) async {
     await tester.pumpWidget(
       const RootRestorationScope(

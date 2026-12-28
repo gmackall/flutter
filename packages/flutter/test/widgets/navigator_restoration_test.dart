@@ -751,6 +751,204 @@ void main() {
     expect(findRoute('home'), findsOneWidget);
   });
 
+  testWidgets('RestorableRouteFuture restored after route was removed', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      const _LazyRouteFutureTestWidget(transitionDuration: Duration(milliseconds: 300)),
+    );
+    expect(find.byType(RouteFutureWidget), findsNothing);
+
+    tester.state<_LazyChildHostState>(find.byType(_LazyChildHost)).show();
+    await tester.pump();
+
+    final RestorableRouteFuture<int> routeFuture = tester
+        .state<RouteFutureWidgetState>(find.byType(RouteFutureWidget))
+        .routeFuture;
+    routeFuture.present('Foo');
+    await tester.pumpAndSettle();
+    expect(find.text('Route: Foo'), findsOneWidget);
+
+    // After restart, _LazyChildHost starts hidden so RouteFutureWidget is not
+    // mounted yet (e.g. awaiting async data or inside an unselected tab).
+    await tester.restartAndRestore();
+    expect(find.text('Route: Foo'), findsOneWidget);
+    expect(find.byType(RouteFutureWidget, skipOffstage: false), findsNothing);
+
+    // Pop the restored route before RouteFutureWidget mounts.
+    tester.state<NavigatorState>(find.byType(Navigator)).pop(42);
+    await tester.pumpAndSettle();
+    expect(find.text('Route: Foo'), findsNothing);
+
+    // Mounting RouteFutureWidget claims its saved bucket whose route ID is now
+    // gone; it should reset cleanly without asserting or throwing.
+    tester.state<_LazyChildHostState>(find.byType(_LazyChildHost)).show();
+    await tester.pump();
+
+    final RouteFutureWidgetState restoredState = tester.state<RouteFutureWidgetState>(
+      find.byType(RouteFutureWidget),
+    );
+    expect(restoredState.routeFuture.route, isNull);
+    expect(restoredState.routeFuture.isPresent, isFalse);
+    expect(restoredState.routeFuture.enabled, isFalse);
+    expect(restoredState.value, isNull);
+    expect(restoredState.bucket!.contains('routeFuture'), isFalse);
+
+    // Presenting a new route afterwards continues to work normally.
+    restoredState.routeFuture.present('Bar');
+    await tester.pumpAndSettle();
+    expect(find.text('Route: Bar'), findsOneWidget);
+    tester.state<NavigatorState>(find.byType(Navigator)).pop(99);
+    await tester.pumpAndSettle();
+    expect(restoredState.value, 99);
+    expect(restoredState.routeFuture.isPresent, isFalse);
+    expect(restoredState.bucket!.contains('routeFuture'), isFalse);
+  });
+
+  testWidgets('RestorableRouteFuture restored lazily while route is still present', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      const _LazyRouteFutureTestWidget(transitionDuration: Duration(milliseconds: 300)),
+    );
+    tester.state<_LazyChildHostState>(find.byType(_LazyChildHost)).show();
+    await tester.pump();
+
+    tester.state<RouteFutureWidgetState>(find.byType(RouteFutureWidget)).routeFuture.present('Foo');
+    await tester.pumpAndSettle();
+
+    await tester.restartAndRestore();
+    expect(find.text('Route: Foo'), findsOneWidget);
+
+    tester.state<_LazyChildHostState>(find.byType(_LazyChildHost, skipOffstage: false)).show();
+    await tester.pump();
+
+    final RouteFutureWidgetState restoredState = tester.state<RouteFutureWidgetState>(
+      find.byType(RouteFutureWidget, skipOffstage: false),
+    );
+    expect(restoredState.routeFuture.route!.settings.name, 'Foo');
+    expect(restoredState.routeFuture.isPresent, isTrue);
+    expect(restoredState.routeFuture.enabled, isTrue);
+
+    tester.state<NavigatorState>(find.byType(Navigator)).pop(7);
+    await tester.pumpAndSettle();
+    expect(restoredState.value, 7);
+    expect(restoredState.routeFuture.isPresent, isFalse);
+    expect(restoredState.routeFuture.enabled, isFalse);
+  });
+
+  testWidgets('RestorableRouteFuture restored lazily while route is popping', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      const _LazyRouteFutureTestWidget(transitionDuration: Duration(milliseconds: 300)),
+    );
+    tester.state<_LazyChildHostState>(find.byType(_LazyChildHost)).show();
+    await tester.pump();
+
+    tester.state<RouteFutureWidgetState>(find.byType(RouteFutureWidget)).routeFuture.present('Foo');
+    await tester.pumpAndSettle();
+
+    await tester.restartAndRestore();
+    expect(find.text('Route: Foo'), findsOneWidget);
+
+    // Start popping 'Foo' without settling so it remains in the history with
+    // restoration disabled while animating out (its popped future completes
+    // immediately via didPop).
+    tester.state<NavigatorState>(find.byType(Navigator)).pop(13);
+    await tester.pump();
+    expect(find.text('Route: Foo'), findsOneWidget);
+
+    tester.state<_LazyChildHostState>(find.byType(_LazyChildHost, skipOffstage: false)).show();
+    await tester.pump();
+
+    final RouteFutureWidgetState restoredState = tester.state<RouteFutureWidgetState>(
+      find.byType(RouteFutureWidget, skipOffstage: false),
+    );
+    expect(restoredState.routeFuture.isPresent, isFalse);
+    expect(restoredState.routeFuture.enabled, isFalse);
+    expect(restoredState.bucket!.contains('routeFuture'), isFalse);
+    expect(restoredState.value, 13);
+    expect(restoredState.completionCount, 1);
+
+    await tester.pumpAndSettle();
+    expect(find.text('Route: Foo'), findsNothing);
+    expect(restoredState.completionCount, 1);
+  });
+
+  testWidgets('RestorableRouteFuture.present asserts when route ID is missing', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      RootRestorationScope(
+        restorationId: 'app',
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData.fromView(tester.view),
+            child: Navigator(
+              restorationScopeId: 'nav',
+              onGenerateRoute: (RouteSettings settings) {
+                return TestRoute<void>(
+                  maintainState: true,
+                  settings: settings,
+                  builder: (BuildContext context) =>
+                      RouteFutureWidget(onPresent: (NavigatorState _, Object? _) => 'missing'),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final RestorableRouteFuture<int> routeFuture = tester
+        .state<RouteFutureWidgetState>(find.byType(RouteFutureWidget))
+        .routeFuture;
+    expect(routeFuture.present, throwsAssertionError);
+  });
+
+  testWidgets('RestorableRouteFuture.initWithValue replaces previous route cleanly', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      const _LazyRouteFutureTestWidget(transitionDuration: Duration(milliseconds: 300)),
+    );
+    tester.state<_LazyChildHostState>(find.byType(_LazyChildHost)).show();
+    await tester.pump();
+
+    final RouteFutureWidgetState state = tester.state<RouteFutureWidgetState>(
+      find.byType(RouteFutureWidget),
+    );
+    state.routeFuture.present('Foo');
+    await tester.pumpAndSettle();
+    final String firstRouteId = state.routeFuture.route!.restorationScopeId.value!;
+
+    // Re-initializing with the same route ID does not attach a duplicate listener.
+    state.routeFuture.initWithValue(firstRouteId);
+    expect(state.routeFuture.route!.settings.name, 'Foo');
+
+    // Re-initializing with an absent route ID detaches the previous route and
+    // ignores its eventual pop completion.
+    state.routeFuture.initWithValue('missing');
+    expect(state.routeFuture.route, isNull);
+    expect(state.routeFuture.isPresent, isFalse);
+
+    tester.state<NavigatorState>(find.byType(Navigator)).pop(1);
+    await tester.pumpAndSettle();
+    expect(state.value, isNull);
+    expect(state.completionCount, 0);
+
+    // Re-initializing with the same route ID still completes only once.
+    state.routeFuture.present('Bar');
+    await tester.pumpAndSettle();
+    state.routeFuture.initWithValue(state.routeFuture.route!.restorationScopeId.value);
+    tester.state<NavigatorState>(find.byType(Navigator)).pop(2);
+    await tester.pumpAndSettle();
+    expect(state.value, 2);
+    expect(state.completionCount, 1);
+  });
+
   testWidgets('Illegal arguments throw', (WidgetTester tester) async {
     await tester.pumpWidget(const TestWidget());
     tester.state<NavigatorState>(find.byType(Navigator)).restorablePushNamed('Bar');
@@ -1316,7 +1514,9 @@ class RouteWidgetState extends State<RouteWidget> with RestorationMixin {
 }
 
 class RouteFutureWidget extends StatefulWidget {
-  const RouteFutureWidget({super.key});
+  const RouteFutureWidget({super.key, this.onPresent});
+
+  final RoutePresentationCallback? onPresent;
 
   @override
   State<RouteFutureWidget> createState() => RouteFutureWidgetState();
@@ -1325,15 +1525,19 @@ class RouteFutureWidget extends StatefulWidget {
 class RouteFutureWidgetState extends State<RouteFutureWidget> with RestorationMixin {
   late RestorableRouteFuture<int> routeFuture;
   int? value;
+  int completionCount = 0;
 
   @override
   void initState() {
     super.initState();
     routeFuture = RestorableRouteFuture<int>(
-      onPresent: (NavigatorState navigatorState, Object? arguments) {
-        return navigatorState.restorablePushNamed(arguments! as String);
-      },
+      onPresent:
+          widget.onPresent ??
+          (NavigatorState navigatorState, Object? arguments) {
+            return navigatorState.restorablePushNamed(arguments! as String);
+          },
       onComplete: (int i) {
+        completionCount += 1;
         setState(() {
           value = i;
         });
@@ -1358,6 +1562,65 @@ class RouteFutureWidgetState extends State<RouteFutureWidget> with RestorationMi
   @override
   Widget build(BuildContext context) {
     return Center(child: Text('Return value: $value'));
+  }
+}
+
+class _LazyRouteFutureTestWidget extends StatelessWidget {
+  const _LazyRouteFutureTestWidget({this.transitionDuration = Duration.zero});
+
+  final Duration transitionDuration;
+
+  @override
+  Widget build(BuildContext context) {
+    return RootRestorationScope(
+      restorationId: 'app',
+      child: Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: MediaQueryData.fromView(View.of(context)),
+          child: Navigator(
+            initialRoute: 'home',
+            restorationScopeId: 'nav',
+            onGenerateRoute: (RouteSettings settings) {
+              return TestRoute<int>(
+                maintainState: true,
+                settings: settings,
+                transitionDuration: transitionDuration,
+                reverseTransitionDuration: transitionDuration,
+                builder: (BuildContext context) {
+                  if (settings.name == 'home') {
+                    return const _LazyChildHost();
+                  }
+                  return Text('Route: ${settings.name}');
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LazyChildHost extends StatefulWidget {
+  const _LazyChildHost();
+
+  @override
+  State<_LazyChildHost> createState() => _LazyChildHostState();
+}
+
+class _LazyChildHostState extends State<_LazyChildHost> {
+  bool _show = false;
+
+  void show() {
+    setState(() {
+      _show = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _show ? const RouteFutureWidget() : const SizedBox.shrink();
   }
 }
 
