@@ -226,6 +226,216 @@ void main() {
         expect(bOffset.dy, greaterThan(100.0));
       },
     );
+
+    testWidgets('predicate skips routes that are currently popping', (WidgetTester tester) async {
+      await tester.pumpWidget(
+        _buildApp(
+          home: const Text('home'),
+          routes: <String, WidgetBuilder>{
+            '/page_one': (BuildContext context) => const Text('page_one'),
+            '/page_two': (BuildContext context) => const Text('page_two'),
+            '/page_three': (BuildContext context) => const Text('page_three'),
+            '/page_four': (BuildContext context) => const Text('page_four'),
+          },
+        ),
+      );
+
+      final NavigatorState navigator = tester.state(find.byType(Navigator));
+      navigator.pushNamed('/page_one');
+      navigator.pushNamed('/page_two');
+      navigator.pushNamed('/page_three');
+      await tester.pumpAndSettle();
+
+      navigator.pop();
+      final visited = <String?>[];
+      navigator.pushNamedAndRemoveUntil('/page_four', (Route<dynamic> route) {
+        visited.add(route.settings.name);
+        return true;
+      });
+
+      expect(visited, <String?>['/page_two']);
+      await tester.pumpAndSettle();
+      expect(find.text('page_four'), findsOneWidget);
+      expect(find.text('page_three', skipOffstage: false), findsNothing);
+      expect(find.text('page_two', skipOffstage: false), findsOneWidget);
+    });
+
+    testWidgets('predicate skips popped route immediately after awaiting push', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(_buildApp(home: const Text('home')));
+
+      final NavigatorState navigator = tester.state(find.byType(Navigator));
+      final Future<bool?> pushFuture = navigator.push<bool>(
+        _pageRouteBuilder<bool>(
+          const RouteSettings(name: '/dialog'),
+          (BuildContext context) => const Text('dialog'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      navigator.pop(true);
+      expect(await pushFuture, isTrue);
+
+      final visited = <String?>[];
+      navigator.pushAndRemoveUntil<void>(
+        _pageRouteBuilder<void>(
+          const RouteSettings(name: '/next'),
+          (BuildContext context) => const Text('next'),
+        ),
+        (Route<dynamic> route) {
+          expect(route.isActive, isTrue);
+          visited.add(route.settings.name);
+          return true;
+        },
+      );
+
+      expect(visited, <String?>['/']);
+      await tester.pumpAndSettle();
+      expect(find.text('next'), findsOneWidget);
+      expect(find.text('dialog', skipOffstage: false), findsNothing);
+    });
+
+    testWidgets('predicate does not stop early on a popping route with matching name', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(
+        _buildApp(
+          home: const Text('home'),
+          routes: <String, WidgetBuilder>{
+            '/a': (BuildContext context) => const Text('a'),
+            '/b': (BuildContext context) => const Text('b'),
+            '/c': (BuildContext context) => const Text('c'),
+          },
+        ),
+      );
+
+      final NavigatorState navigator = tester.state(find.byType(Navigator));
+      navigator.pushNamed('/a');
+      navigator.pushNamed('/b');
+      navigator.pushNamed('/a');
+      await tester.pumpAndSettle();
+
+      navigator.pop();
+      navigator.pushNamedAndRemoveUntil('/c', ModalRoute.withName('/a'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('c'), findsOneWidget);
+      expect(find.text('b', skipOffstage: false), findsNothing);
+
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('a'), findsOneWidget);
+
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('home'), findsOneWidget);
+      expect(navigator.canPop(), isFalse);
+    });
+
+    testWidgets('predicate skips routes currently being removed and still visits pushing routes', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(
+        _buildApp(
+          home: const Text('home'),
+          routes: <String, WidgetBuilder>{
+            '/a': (BuildContext context) => const Text('a'),
+            '/b': (BuildContext context) => const Text('b'),
+            '/c': (BuildContext context) => const Text('c'),
+            '/d': (BuildContext context) => const Text('d'),
+          },
+        ),
+      );
+
+      final NavigatorState navigator = tester.state(find.byType(Navigator));
+      navigator.pushNamed('/a');
+      navigator.pushNamed('/b');
+      await tester.pumpAndSettle();
+
+      // '/a' and '/b' remain in the history in the removing state until '/c' finishes pushing.
+      navigator.pushNamedAndRemoveUntil('/c', ModalRoute.withName('/'));
+
+      final visited = <String?>[];
+      navigator.pushNamedAndRemoveUntil('/d', (Route<dynamic> route) {
+        visited.add(route.settings.name);
+        return route.isFirst;
+      });
+
+      expect(visited, <String?>['/c', '/']);
+      await tester.pumpAndSettle();
+      expect(find.text('d'), findsOneWidget);
+      expect(find.text('c', skipOffstage: false), findsNothing);
+      expect(find.text('b', skipOffstage: false), findsNothing);
+      expect(find.text('a', skipOffstage: false), findsNothing);
+      expect(find.text('home', skipOffstage: false), findsOneWidget);
+    });
+
+    testWidgets('predicate is not called when all previous routes are popping', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(
+        _buildApp(
+          home: const Text('home'),
+          routes: <String, WidgetBuilder>{'/a': (BuildContext context) => const Text('a')},
+        ),
+      );
+
+      final NavigatorState navigator = tester.state(find.byType(Navigator));
+      navigator.pop();
+
+      final visited = <String?>[];
+      navigator.pushNamedAndRemoveUntil('/a', (Route<dynamic> route) {
+        visited.add(route.settings.name);
+        return true;
+      });
+
+      expect(visited, isEmpty);
+      await tester.pumpAndSettle();
+      expect(find.text('a'), findsOneWidget);
+      expect(find.text('home', skipOffstage: false), findsNothing);
+    });
+
+    testWidgets('predicate still visits a route that handled pop internally', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(
+        _buildApp(
+          home: const Text('home'),
+          routes: <String, WidgetBuilder>{'/b': (BuildContext context) => const Text('b')},
+        ),
+      );
+
+      final NavigatorState navigator = tester.state(find.byType(Navigator));
+      var localHistoryRemoved = false;
+      final PageRoute<void> routeA = _pageRouteBuilder<void>(
+        const RouteSettings(name: '/a'),
+        (BuildContext context) => const Text('a'),
+      );
+      navigator.push<void>(routeA);
+      await tester.pumpAndSettle();
+      routeA.addLocalHistoryEntry(
+        LocalHistoryEntry(
+          onRemove: () {
+            localHistoryRemoved = true;
+          },
+        ),
+      );
+
+      navigator.pop();
+      expect(localHistoryRemoved, isTrue);
+
+      final visited = <String?>[];
+      navigator.pushNamedAndRemoveUntil('/b', (Route<dynamic> route) {
+        visited.add(route.settings.name);
+        return true;
+      });
+
+      expect(visited, <String?>['/a']);
+      await tester.pumpAndSettle();
+      expect(find.text('b'), findsOneWidget);
+      expect(find.text('a', skipOffstage: false), findsOneWidget);
+    });
   });
 }
 
