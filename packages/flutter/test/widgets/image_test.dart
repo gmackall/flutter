@@ -1384,6 +1384,199 @@ void main() {
     expect(tester.widget<RawImage>(find.byType(RawImage)).image?.width, 50);
   });
 
+  testWidgets('Image does not reload after delegated route transition and memory pressure', (
+    WidgetTester tester,
+  ) async {
+    final provider = _AsyncCountingImageProvider();
+    final navKey = GlobalKey<NavigatorState>();
+    final frames = <int?>[];
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Navigator(
+          key: navKey,
+          onGenerateRoute: (RouteSettings settings) {
+            return PageRouteBuilder<void>(
+              settings: settings,
+              pageBuilder: (_, _, _) => Image(
+                excludeFromSemantics: true,
+                image: provider,
+                frameBuilder: (_, Widget child, int? frame, bool wasSynchronouslyLoaded) {
+                  frames.add(frame);
+                  return child;
+                },
+              ),
+              transitionsBuilder: (_, _, _, Widget child) => child,
+            );
+          },
+        ),
+      ),
+    );
+    expect(provider.loadCount, 1);
+    provider.pending.single.complete(ImageInfo(image: image10x10.clone()));
+    await tester.idle();
+    await tester.pump();
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+
+    // Push a route with a delegated transition (like CupertinoPageRoute over
+    // MaterialPageRoute), which pauses TickerMode and reparents the previous
+    // route's GlobalKey subtree.
+    unawaited(
+      navKey.currentState!.push<void>(
+        _DelegatedPageRoute(pageBuilder: (_, _, _) => const Text('Page 2')),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Simulate memory pressure while backgrounded, clearing cached images.
+    PaintingBinding.instance.handleMemoryPressure();
+    SchedulerBinding.instance.scheduleFrame();
+    await tester.pump();
+    expect(imageCache.currentSize, 0);
+    expect(imageCache.liveImageCount, 0);
+
+    // Pop back to the first route; verify no reload or blank frame occurs.
+    navKey.currentState!.pop();
+    await tester.pump();
+    expect(tester.widget<RawImage>(find.byType(RawImage, skipOffstage: false)).image, isNotNull);
+    await tester.pumpAndSettle();
+
+    expect(provider.loadCount, 1);
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+    expect(frames.first, isNull);
+    expect(frames.skip(1), everyElement(0));
+  });
+
+  testWidgets('Image does not reload when non-configuration MediaQuery aspects change', (
+    WidgetTester tester,
+  ) async {
+    final provider = _AsyncCountingImageProvider();
+    final image = Image(excludeFromSemantics: true, image: provider);
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(),
+        child: TickerMode(enabled: true, child: image),
+      ),
+    );
+    provider.pending.single.complete(ImageInfo(image: image10x10.clone()));
+    await tester.idle();
+    await tester.pump();
+    expect(provider.loadCount, 1);
+
+    // Pause via disableAnimations, evict the cache, then resume.
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(disableAnimations: true),
+        child: TickerMode(enabled: true, child: image),
+      ),
+    );
+    PaintingBinding.instance.handleMemoryPressure();
+    SchedulerBinding.instance.scheduleFrame();
+    await tester.pump();
+    expect(imageCache.currentSize, 0);
+    expect(imageCache.liveImageCount, 0);
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(),
+        child: TickerMode(enabled: true, child: image),
+      ),
+    );
+    expect(provider.loadCount, 1);
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+
+    // Pause via TickerMode, evict the cache, then toggle invertColors while resuming.
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(),
+        child: TickerMode(enabled: false, child: image),
+      ),
+    );
+    PaintingBinding.instance.handleMemoryPressure();
+    SchedulerBinding.instance.scheduleFrame();
+    await tester.pump();
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(invertColors: true),
+        child: TickerMode(enabled: true, child: image),
+      ),
+    );
+    expect(provider.loadCount, 1);
+    final RawImage rawImage = tester.widget<RawImage>(find.byType(RawImage));
+    expect(rawImage.image, isNotNull);
+    expect(rawImage.invertColors, isTrue);
+  });
+
+  testWidgets('Image with async obtainKey does not re-resolve on unchanged reparenting', (
+    WidgetTester tester,
+  ) async {
+    final provider = _AsyncCountingImageProvider(asyncKey: true);
+    final GlobalKey imageKey = GlobalKey();
+    final image = Image(key: imageKey, excludeFromSemantics: true, image: provider);
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(),
+        child: SizedBox(child: image),
+      ),
+    );
+    await tester.pump();
+    expect(provider.obtainKeyCount, 1);
+    expect(provider.loadCount, 1);
+    provider.pending.single.complete(ImageInfo(image: image10x10.clone()));
+    await tester.idle();
+    await tester.pump();
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+
+    // Reparent via GlobalKey with identical ImageConfiguration.
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(),
+        child: ColoredBox(color: const Color(0x00000000), child: image),
+      ),
+    );
+    expect(provider.obtainKeyCount, 1);
+    expect(provider.loadCount, 1);
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+  });
+
+  testWidgets('Image keeps inherited dependencies registered after unchanged reparenting', (
+    WidgetTester tester,
+  ) async {
+    final provider = _DprImageProvider(image: image10x10);
+    final GlobalKey imageKey = GlobalKey();
+    final image = Image(key: imageKey, excludeFromSemantics: true, image: provider);
+
+    Widget build({required bool inFirst, required double secondDpr}) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: Row(
+          children: <Widget>[
+            MediaQuery(data: const MediaQueryData(), child: inFirst ? image : const SizedBox()),
+            MediaQuery(
+              data: MediaQueryData(devicePixelRatio: secondDpr),
+              child: inFirst ? const SizedBox() : image,
+            ),
+          ],
+        ),
+      );
+    }
+
+    await tester.pumpWidget(build(inFirst: true, secondDpr: 1.0));
+    expect(tester.widget<RawImage>(find.byType(RawImage)).scale, 1.0);
+
+    // Move to the second MediaQuery while its configuration still matches.
+    await tester.pumpWidget(build(inFirst: false, secondDpr: 1.0));
+    expect(tester.widget<RawImage>(find.byType(RawImage)).scale, 1.0);
+
+    // Updating the new MediaQuery must still trigger re-resolution.
+    await tester.pumpWidget(build(inFirst: false, secondDpr: 2.0));
+    expect(tester.widget<RawImage>(find.byType(RawImage)).scale, 2.0);
+  });
+
   testWidgets(
     'TickerMode controls stream registration',
     experimentalLeakTesting: LeakTesting.settings
@@ -3946,4 +4139,46 @@ class _SyncReloadingImageProvider extends ImageProvider<Object> {
       SynchronousFuture<ImageInfo>(ImageInfo(image: image.clone())),
     );
   }
+}
+
+class _AsyncCountingImageProvider extends ImageProvider<Object> {
+  _AsyncCountingImageProvider({this.asyncKey = false});
+
+  final bool asyncKey;
+  int obtainKeyCount = 0;
+  int loadCount = 0;
+  final List<Completer<ImageInfo>> pending = <Completer<ImageInfo>>[];
+
+  @override
+  Future<Object> obtainKey(ImageConfiguration configuration) {
+    obtainKeyCount += 1;
+    if (asyncKey) {
+      return Future<Object>.value(this);
+    }
+    return SynchronousFuture<Object>(this);
+  }
+
+  @override
+  ImageStreamCompleter loadImage(Object key, ImageDecoderCallback decode) {
+    loadCount += 1;
+    final completer = Completer<ImageInfo>();
+    pending.add(completer);
+    return OneFrameImageStreamCompleter(completer.future);
+  }
+}
+
+class _DelegatedPageRoute extends PageRouteBuilder<void> {
+  _DelegatedPageRoute({required super.pageBuilder});
+
+  @override
+  DelegatedTransitionBuilder get delegatedTransition =>
+      (
+        BuildContext context,
+        Animation<double> animation,
+        Animation<double> secondaryAnimation,
+        bool allowSnapshotting,
+        Widget? child,
+      ) {
+        return ColoredBox(color: const Color(0x00000000), child: child);
+      };
 }
