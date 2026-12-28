@@ -189,7 +189,6 @@ class RawAutocomplete<T extends Object> extends StatefulWidget {
              (key != null && focusNode != null && textEditingController != null),
          'Pass in a fieldViewBuilder, or otherwise create a separate field and pass in the FocusNode, TextEditingController, and a key. Use the key with RawAutocomplete.onFieldSubmitted.',
        ),
-       assert((focusNode == null) == (textEditingController == null)),
        assert(
          !(textEditingController != null && initialValue != null),
          'textEditingController and initialValue cannot be simultaneously defined.',
@@ -238,8 +237,10 @@ class RawAutocomplete<T extends Object> extends StatefulWidget {
   /// </callout-box>
   /// {@endtemplate}
   ///
-  /// If this parameter is not null, then [textEditingController] must also be
-  /// non-null.
+  /// If null, a [FocusNode] is created internally and passed to
+  /// [fieldViewBuilder].
+  ///
+  /// Must be non-null when [fieldViewBuilder] is null.
   final FocusNode? focusNode;
 
   /// {@template flutter.widgets.RawAutocomplete.optionsViewBuilder}
@@ -293,7 +294,10 @@ class RawAutocomplete<T extends Object> extends StatefulWidget {
   ///
   /// {@macro flutter.widgets.RawAutocomplete.split}
   ///
-  /// If this parameter is not null, then [focusNode] must also be non-null.
+  /// If null, a [TextEditingController] is created internally and passed to
+  /// [fieldViewBuilder].
+  ///
+  /// Must be non-null when [fieldViewBuilder] is null.
   final TextEditingController? textEditingController;
 
   /// {@template flutter.widgets.RawAutocomplete.initialValue}
