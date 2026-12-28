@@ -2298,10 +2298,12 @@ class _TabBarViewState extends State<TabBarView> {
 
     if (_controllerIsValid) {
       _controller!.animation!.removeListener(_handleTabControllerAnimationTick);
+      _controller!.removeListener(_handleTabControllerTick);
     }
     _controller = newController;
     if (_controller != null) {
       _controller!.animation!.addListener(_handleTabControllerAnimationTick);
+      _controller!.addListener(_handleTabControllerTick);
     }
   }
 
@@ -2364,6 +2366,7 @@ class _TabBarViewState extends State<TabBarView> {
   void dispose() {
     if (_controllerIsValid) {
       _controller!.animation!.removeListener(_handleTabControllerAnimationTick);
+      _controller!.removeListener(_handleTabControllerTick);
     }
     _controller = null;
     _pageController?.dispose();
@@ -2390,8 +2393,30 @@ class _TabBarViewState extends State<TabBarView> {
     }
   }
 
+  void _handleTabControllerTick() {
+    if (_scrollUnderwayCount > 0 || _controller!.indexIsChanging) {
+      return;
+    }
+
+    // When TabController.animateTo targets the animation's current value,
+    // AnimationController completes without notifying its value listeners.
+    // Catch up here once the controller finishes changing its index.
+    if (_controller!.index != _currentIndex) {
+      _currentIndex = _controller!.index;
+      _warpToCurrentIndex();
+    }
+  }
+
   void _warpToCurrentIndex() {
-    if (!mounted || _pageController!.page == _currentIndex!.toDouble()) {
+    if (!mounted) {
+      return;
+    }
+    if (_pageController!.page == _currentIndex!.toDouble()) {
+      // Cancel any in-flight scroll or warp so it does not keep moving past
+      // the target page.
+      if (_pageController!.position.isScrollingNotifier.value) {
+        _jumpToPage(_currentIndex!);
+      }
       return;
     }
 
