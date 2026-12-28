@@ -2170,6 +2170,260 @@ The findRenderObject() method was called for the following element:
       expect(element.debugIsDefunct, true);
     },
   );
+
+  testWidgets(
+    'ComponentElement detaches failed child render object on update error and recovery',
+    experimentalLeakTesting: LeakTesting.settings
+        .withIgnoredAll(), // leaking by design because of exception
+    (WidgetTester tester) async {
+      var paddingValue = 5.0;
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SingleChildScrollView(
+            child: Builder(
+              builder: (BuildContext context) {
+                return Column(
+                  children: <Widget>[
+                    const Text('before'),
+                    Builder(
+                      builder: (BuildContext context) {
+                        return Padding(
+                          padding: EdgeInsets.all(paddingValue),
+                          child: const Text('A single widget'),
+                        );
+                      },
+                    ),
+                    const Text('after'),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      final RenderFlex flex = tester.renderObject<RenderFlex>(find.byType(Column));
+      final RenderObject before = tester.renderObject(find.text('before'));
+      final RenderObject after = tester.renderObject(find.text('after'));
+      final Element oldPaddingElement = tester.element(find.byType(Padding));
+      final Element oldTextElement = tester.element(find.text('A single widget'));
+      final RenderObject oldPadding = tester.renderObject(find.byType(Padding));
+      expect(flex.getChildrenAsList(), <RenderBox>[
+        before as RenderBox,
+        oldPadding as RenderBox,
+        after as RenderBox,
+      ]);
+
+      // Simulate hot reload introducing invalid negative padding.
+      paddingValue = -7.0;
+      final Future<void> firstReassemble = tester.binding.reassembleApplication();
+      await tester.pump();
+      await firstReassemble;
+
+      expect(tester.takeException(), isAssertionError);
+      expect(oldPadding.attached, isFalse);
+      expect(oldPaddingElement.debugIsActive, isFalse);
+      expect(oldPaddingElement.debugIsDefunct, isFalse);
+      expect(oldTextElement.debugIsActive, isFalse);
+      expect(oldTextElement.debugIsDefunct, isFalse);
+      final RenderObject errorBox = tester.renderObject(find.byType(ErrorWidget));
+      expect(flex.getChildrenAsList(), <RenderBox>[before, errorBox as RenderBox, after]);
+
+      // Simulate hot reload restoring valid positive padding.
+      paddingValue = 10.0;
+      final Future<void> secondReassemble = tester.binding.reassembleApplication();
+      await tester.pump();
+      await secondReassemble;
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ErrorWidget), findsNothing);
+      final RenderObject newPadding = tester.renderObject(find.byType(Padding));
+      expect(newPadding, isNot(same(oldPadding)));
+      expect(flex.getChildrenAsList(), <RenderBox>[before, newPadding as RenderBox, after]);
+    },
+  );
+
+  testWidgets(
+    'ComponentElement preserves deactivation of replaced child when new child fails to mount',
+    experimentalLeakTesting: LeakTesting.settings
+        .withIgnoredAll(), // leaking by design because of exception
+    (WidgetTester tester) async {
+      var deactivateCount = 0;
+      var disposeCount = 0;
+
+      Widget buildApp({required bool showInvalidPadding}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: SingleChildScrollView(
+            child: Column(
+              children: <Widget>[
+                Builder(
+                  builder: (BuildContext context) {
+                    if (showInvalidPadding) {
+                      return const Padding(padding: EdgeInsets.all(-7.0));
+                    }
+                    return StatefulWidgetSpy(
+                      onDeactivate: (_) => deactivateCount += 1,
+                      onDispose: (_) => disposeCount += 1,
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp(showInvalidPadding: false));
+      final Element oldSpyElement = tester.element(find.byType(StatefulWidgetSpy));
+      final RenderFlex flex = tester.renderObject<RenderFlex>(find.byType(Column));
+      expect(flex.childCount, 1);
+
+      await tester.pumpWidget(buildApp(showInvalidPadding: true));
+      expect(tester.takeException(), isAssertionError);
+      expect(flex.childCount, 1);
+      expect(deactivateCount, 1);
+      expect(disposeCount, 1);
+      expect(oldSpyElement.debugIsDefunct, isTrue);
+    },
+  );
+
+  testWidgets(
+    'ComponentElement skips already-deactivated descendants when failing update',
+    experimentalLeakTesting: LeakTesting.settings
+        .withIgnoredAll(), // leaking by design because of exception
+    (WidgetTester tester) async {
+      var singleChildDeactivateCount = 0;
+      var singleChildDisposeCount = 0;
+      var multiChildDeactivateCount = 0;
+      var multiChildDisposeCount = 0;
+
+      Widget buildSingleChild({required bool fail}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: SingleChildScrollView(
+            child: Column(
+              children: <Widget>[
+                Builder(
+                  builder: (BuildContext context) {
+                    return Opacity(
+                      opacity: 1.0,
+                      child: fail
+                          ? const Padding(padding: EdgeInsets.all(-7.0))
+                          : StatefulWidgetSpy(
+                              onDeactivate: (_) => singleChildDeactivateCount += 1,
+                              onDispose: (_) => singleChildDisposeCount += 1,
+                            ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildSingleChild(fail: false));
+      final RenderFlex singleFlex = tester.renderObject<RenderFlex>(find.byType(Column));
+      final RenderObject oldOpacity = tester.renderObject(find.byType(Opacity));
+
+      await tester.pumpWidget(buildSingleChild(fail: true));
+      expect(tester.takeException(), isAssertionError);
+      expect(singleFlex.childCount, 1);
+      expect(oldOpacity.attached, isFalse);
+      expect(singleChildDeactivateCount, 1);
+      expect(singleChildDisposeCount, 1);
+
+      Widget buildMultiChild({required bool fail}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: SingleChildScrollView(
+            child: Column(
+              children: <Widget>[
+                Builder(
+                  builder: (BuildContext context) {
+                    return Row(
+                      children: <Widget>[
+                        if (fail)
+                          const SizedBox()
+                        else
+                          StatefulWidgetSpy(
+                            onDeactivate: (_) => multiChildDeactivateCount += 1,
+                            onDispose: (_) => multiChildDisposeCount += 1,
+                          ),
+                        Padding(padding: EdgeInsets.all(fail ? -7.0 : 5.0)),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildMultiChild(fail: false));
+      final RenderFlex multiFlex = tester.renderObject<RenderFlex>(find.byType(Column));
+      final RenderObject oldRow = tester.renderObject(find.byType(Row));
+      final Element oldPaddingElement = tester.element(find.byType(Padding));
+
+      await tester.pumpWidget(buildMultiChild(fail: true));
+      expect(tester.takeException(), isAssertionError);
+      expect(multiFlex.childCount, 1);
+      expect(oldRow.attached, isFalse);
+      expect(oldPaddingElement.debugIsActive, isFalse);
+      expect(multiChildDeactivateCount, 1);
+      expect(multiChildDisposeCount, 1);
+    },
+  );
+
+  testWidgets(
+    'ComponentElement detaches descendant render object when child didUpdateWidget throws',
+    experimentalLeakTesting: LeakTesting.settings
+        .withIgnoredAll(), // leaking by design because of exception
+    (WidgetTester tester) async {
+      Widget buildApp({required bool shouldThrow}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: SingleChildScrollView(
+            child: Column(
+              children: <Widget>[
+                Builder(
+                  builder: (BuildContext context) {
+                    return StatefulWidgetSpy(
+                      onDidUpdateWidget: shouldThrow ? (_) => throw StateError('update') : null,
+                      onDeactivate: shouldThrow ? (_) => throw StateError('deactivate') : null,
+                      child: const SizedBox(width: 10, height: 10),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp(shouldThrow: false));
+      final RenderFlex flex = tester.renderObject<RenderFlex>(find.byType(Column));
+      final Element oldSpyElement = tester.element(find.byType(StatefulWidgetSpy));
+      final Element oldSizedBoxElement = tester.element(find.byType(SizedBox));
+      final RenderObject oldSizedBox = tester.renderObject(find.byType(SizedBox));
+      expect(flex.childCount, 1);
+
+      await tester.pumpWidget(buildApp(shouldThrow: true));
+      expect(tester.takeException(), isStateError);
+      expect(flex.childCount, 1);
+      expect(oldSizedBox.attached, isFalse);
+      expect(oldSpyElement.debugIsActive, isFalse);
+      expect(oldSizedBoxElement.debugIsActive, isFalse);
+
+      await tester.pumpWidget(buildApp(shouldThrow: false));
+      expect(tester.takeException(), isNull);
+      expect(flex.childCount, 1);
+    },
+  );
 }
 
 class _TestInheritedElement extends InheritedElement {
