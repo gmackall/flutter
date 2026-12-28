@@ -1463,7 +1463,17 @@ Future<ReassembleResult> _defaultReassembleHelper(
                 return Future<Object?>.error(error, stackTrace);
               }
               failedReassemble = true;
-              logger.printError('Reassembling ${view.uiIsolate!.name} failed: $error\n$stackTrace');
+              final String? isolateName = view.uiIsolate!.name;
+              if (_isFrameworkReassembleError(error)) {
+                logger.printError(
+                  'Reassembling $isolateName failed. '
+                  'The framework may be in a broken state; '
+                  'try performing a hot restart instead.',
+                );
+                logger.printTrace('Reassembling $isolateName failed: $error\n$stackTrace');
+              } else {
+                logger.printError('Reassembling $isolateName failed: $error\n$stackTrace');
+              }
             },
           ),
         );
@@ -1525,6 +1535,27 @@ Future<ReassembleResult> _defaultReassembleHelper(
     },
   );
   return ReassembleResult(reassembleViews, failedReassemble, shouldReportReloadTime);
+}
+
+/// Returns true when [error] is an `ext.flutter.reassemble` failure returned by
+/// `BindingBase.registerServiceExtension`, which already reports the exception
+/// and app stack trace via `FlutterError.reportError`.
+bool _isFrameworkReassembleError(Object error) {
+  if (error is! vm_service.RPCError || error.code != vm_service.RPCErrorKind.kServerError.code) {
+    return false;
+  }
+  final Object? details = error.data?['details'];
+  if (details is! String) {
+    return false;
+  }
+  try {
+    return switch (json.decode(details)) {
+      {'method': 'ext.flutter.reassemble', 'exception': String(), 'stack': String()} => true,
+      _ => false,
+    };
+  } on FormatException {
+    return false;
+  }
 }
 
 String _describePausedIsolates(int pausedIsolatesFound, String serviceEventKind) {
