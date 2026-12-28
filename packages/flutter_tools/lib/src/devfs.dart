@@ -352,7 +352,8 @@ class _DevFSHttpWriter implements DevFSWriter {
   }
 
   Future<void> _startWrite(Uri deviceUri, DevFSContent content, {int retry = 0}) async {
-    while (true) {
+    final Completer<void> completer = _completer;
+    while (!completer.isCompleted) {
       try {
         final HttpClientRequest request = await _client.putUrl(httpAddress!);
         request.headers.removeAll(HttpHeaders.acceptEncodingHeader);
@@ -382,7 +383,7 @@ class _DevFSHttpWriter implements DevFSWriter {
         }
         break;
       } on Exception catch (error, trace) {
-        if (!_completer.isCompleted) {
+        if (!completer.isCompleted) {
           _logger.printTrace('Error writing "$deviceUri" to DevFS: $error');
           if (retry > 0) {
             retry--;
@@ -390,8 +391,9 @@ class _DevFSHttpWriter implements DevFSWriter {
             await Future<void>.delayed(_uploadRetryThrottle ?? const Duration(milliseconds: 500));
             continue;
           }
-          _completer.completeError(error, trace);
+          completer.completeError(error, trace);
         }
+        break;
       }
     }
     _inFlight -= 1;
