@@ -604,6 +604,119 @@ void main() {
     );
   });
 
+  test('disposed RenderParagraph diagnostics do not throw', () {
+    // Regression test for https://github.com/flutter/flutter/issues/155919.
+    final paragraph = RenderParagraph(
+      const TextSpan(text: 'Hello'),
+      textDirection: TextDirection.ltr,
+      locale: const Locale('ja', 'JP'),
+    );
+    expect(paragraph.debugDescribeChildren(), hasLength(1));
+    expect(paragraph.debugDescribeChildren().single.name, 'text');
+
+    paragraph.layout(BoxConstraints.tight(Size.zero));
+    paragraph.dispose();
+
+    expect(paragraph.debugDescribeChildren(), isEmpty);
+    expect(() => paragraph.debugFillProperties(DiagnosticPropertiesBuilder()), returnsNormally);
+    expect(paragraph, hasAGoodToStringDeep);
+    expect(
+      paragraph.toStringDeep(minLevel: DiagnosticLevel.info),
+      equalsIgnoringHashCodes(
+        'RenderParagraph#00000 DISPOSED\n'
+        '   parentData: MISSING\n'
+        '   constraints: BoxConstraints(w=0.0, h=0.0)\n'
+        '   size: Size(0.0, 0.0)\n'
+        '   textAlign: start\n'
+        '   textDirection: ltr\n'
+        '   softWrap: wrapping at box width\n'
+        '   overflow: clip\n'
+        '   locale: ja_JP\n'
+        '   maxLines: unlimited\n',
+      ),
+    );
+    // Reading the public text getter after disposal must still fail rather than
+    // returning a placeholder span.
+    expect(() => paragraph.text, throwsA(isA<TypeError>()));
+    expect(
+      () => paragraph.describeSemanticsConfiguration(SemanticsConfiguration()),
+      throwsA(isA<TypeError>()),
+    );
+  });
+
+  test('disposed RenderParagraph serializes cleanly in deferred error', () {
+    // Regression test for https://github.com/flutter/flutter/issues/155919.
+    final expanded = RenderParagraph(
+      const TextSpan(text: 'some'),
+      textDirection: TextDirection.ltr,
+    );
+    final trailing = RenderParagraph(
+      const TextSpan(text: 'text'),
+      textDirection: TextDirection.ltr,
+    );
+    final flex = RenderFlex(children: <RenderBox>[expanded, trailing]);
+    (expanded.parentData! as FlexParentData).flex = 1;
+
+    final details = FlutterErrorDetails(
+      exception: FlutterError('A RenderFlex overflowed by 11 pixels on the right.'),
+      library: 'rendering library',
+      context: ErrorDescription('during layout'),
+      informationCollector: () => <DiagnosticsNode>[
+        flex.describeForError('The specific RenderFlex in question is'),
+      ],
+    );
+
+    // Simulate an unmounted subtree: RenderObjectElement.unmount disposes
+    // descendant and ancestor render objects without clearing internal child
+    // links on the detached RenderFlex.
+    expanded.dispose();
+    trailing.dispose();
+    flex.dispose();
+
+    expect(details.toString(), contains('A RenderFlex overflowed by 11 pixels on the right.'));
+    expect(details.toString(), contains('DISPOSED'));
+
+    const deepDelegate = DiagnosticsSerializationDelegate(subtreeDepth: 5, includeProperties: true);
+    final Map<String, Object?> json = details.toDiagnosticsNode().toJsonMap(deepDelegate);
+    expect(json['description'], 'Exception caught by rendering library');
+    expect(json.toString(), contains('RenderParagraph'));
+    expect(json.toString(), contains('DISPOSED'));
+
+    final Map<String, Object?> iterativeJson = details.toDiagnosticsNode().toJsonMapIterative(
+      deepDelegate,
+    );
+    expect(iterativeJson['description'], 'Exception caught by rendering library');
+
+    const shallowDelegate = DiagnosticsSerializationDelegate(includeProperties: true);
+    final Map<String, Object?> shallowJson = expanded.toDiagnosticsNode().toJsonMap(
+      shallowDelegate,
+    );
+    expect(shallowJson['hasChildren'], isNull);
+    expect(shallowJson['description'], contains('DISPOSED'));
+  });
+
+  test('disposed RenderParagraph with expandable DiagnosticsProperty and WidgetSpan', () {
+    final child = RenderConstrainedBox(additionalConstraints: const BoxConstraints.tightFor());
+    final paragraph = RenderParagraph(
+      const TextSpan(children: <InlineSpan>[WidgetSpan(child: SizedBox())]),
+      textDirection: TextDirection.ltr,
+      children: <RenderBox>[child],
+    );
+    expect(paragraph.debugDescribeChildren(), hasLength(1));
+
+    child.dispose();
+    paragraph.dispose();
+
+    final property = DiagnosticsProperty<RenderParagraph>(
+      'paragraph',
+      paragraph,
+      expandableValue: true,
+    );
+    expect(property.getChildren(), isEmpty);
+    expect(paragraph.debugDescribeChildren(), isEmpty);
+    expect(paragraph.toStringDeep(), contains('DISPOSED'));
+  });
+
   test('locale setter', () {
     // Regression test for https://github.com/flutter/flutter/issues/18175
 

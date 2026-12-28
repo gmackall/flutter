@@ -414,6 +414,32 @@ void main() {
     expect(renderObject.toStringShort(), contains('DISPOSED'));
   });
 
+  test('RenderObject.debugFillProperties does not compute semantics after dispose', () {
+    final live = TestRenderObject();
+    final List<DiagnosticsNode> liveProperties = live.toDiagnosticsNode().getProperties();
+    expect(live.describeSemanticsConfigurationCallCount, 1);
+    expect(
+      liveProperties.any(
+        (DiagnosticsNode node) => node.name == 'isSemanticBoundary' && node.value == true,
+      ),
+      isTrue,
+    );
+    live.dispose();
+
+    final disposed = TestRenderObject();
+    disposed.dispose();
+    final List<DiagnosticsNode> disposedProperties = disposed.toDiagnosticsNode().getProperties();
+    expect(disposed.describeSemanticsConfigurationCallCount, 0);
+    expect(
+      disposedProperties.any(
+        (DiagnosticsNode node) =>
+            node.name == 'isSemanticBoundary' ||
+            node.name == 'isBlockingSemanticsOfPreviouslyPaintedNodes',
+      ),
+      isFalse,
+    );
+  });
+
   test('Leader layer can switch to a different render object within one frame', () {
     List<FlutterErrorDetails?>? caughtErrors;
     TestRenderingFlutterBinding.instance.onErrors = () {
