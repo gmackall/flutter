@@ -257,8 +257,9 @@ class PaintingContext extends ClipContext {
     if (child.isRepaintBoundary) {
       stopRecordingIfNeeded();
       _compositeChild(child, offset);
-      // If a render object was a repaint boundary but no longer is one, this
-      // is where the framework managed layer is automatically disposed.
+      // If a render object was a repaint boundary but no longer is one (and its
+      // layer was not already disposed in _updateCompositingBits), dispose the
+      // framework managed layer here.
     } else if (child._wasRepaintBoundary) {
       assert(child._layerHandle.layer is OffsetLayer);
       child._layerHandle.layer = null;
@@ -3248,10 +3249,16 @@ abstract class RenderObject with DiagnosticableTreeMixin implements HitTestTarge
     // paint from. To do this, we mark it clean again so that the traversal
     // in markNeedsPaint is not short-circuited. It is removed from _nodesNeedingPaint
     // so that we do not attempt to paint from it after locating a parent.
+    // Its framework-managed layer is also disposed and _wasRepaintBoundary is
+    // cleared here rather than waiting for PaintingContext.paintChild, because
+    // an ancestor may skip painting this node (for example, a singular
+    // RenderTransform or an offstage RenderOffstage).
     if (!isRepaintBoundary && _wasRepaintBoundary) {
       _needsPaint = false;
       _needsCompositedLayerUpdate = false;
       owner?._nodesNeedingPaint.removeWhere((RenderObject t) => identical(t, this));
+      _layerHandle.layer = null;
+      _wasRepaintBoundary = false;
       _needsCompositingBitsUpdate = false;
       markNeedsPaint();
     } else if (oldNeedsCompositing != _needsCompositing) {
