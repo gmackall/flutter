@@ -339,4 +339,71 @@ void main() {
     await tester.pumpAndSettle();
     expect(notification, isA<ScrollEndNotification>());
   });
+
+  // Regression test for https://github.com/flutter/flutter/issues/160301
+  testWidgets('OverscrollNotification asserts with a message on invalid overscroll', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(const Placeholder());
+    final BuildContext context = tester.element(find.byType(Placeholder));
+    final ScrollMetrics metrics = FixedScrollMetrics(
+      minScrollExtent: 0.0,
+      maxScrollExtent: 100.0,
+      pixels: 0.0,
+      viewportDimension: 100.0,
+      axisDirection: AxisDirection.down,
+      devicePixelRatio: 1.0,
+    );
+
+    for (final invalidOverscroll in <double>[
+      double.infinity,
+      double.negativeInfinity,
+      double.nan,
+    ]) {
+      expect(
+        () => OverscrollNotification(
+          metrics: metrics,
+          context: context,
+          overscroll: invalidOverscroll,
+        ),
+        throwsA(
+          isAssertionError.having(
+            (AssertionError error) => error.message,
+            'message',
+            'OverscrollNotification.overscroll must be finite, got $invalidOverscroll.',
+          ),
+        ),
+      );
+    }
+
+    for (final zeroOverscroll in <double>[0.0, -0.0]) {
+      expect(
+        () =>
+            OverscrollNotification(metrics: metrics, context: context, overscroll: zeroOverscroll),
+        throwsA(
+          isAssertionError.having(
+            (AssertionError error) => error.message,
+            'message',
+            'OverscrollNotification.overscroll must not be zero.',
+          ),
+        ),
+      );
+    }
+
+    for (final validOverscroll in <double>[
+      10.0,
+      -10.0,
+      double.maxFinite,
+      -double.maxFinite,
+      double.minPositive,
+      -double.minPositive,
+    ]) {
+      final notification = OverscrollNotification(
+        metrics: metrics,
+        context: context,
+        overscroll: validOverscroll,
+      );
+      expect(notification.overscroll, validOverscroll);
+    }
+  });
 }
