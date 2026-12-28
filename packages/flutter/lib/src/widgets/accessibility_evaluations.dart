@@ -576,10 +576,12 @@ class MinimumTextContrastEvaluation extends _ContrastEvaluation {
     final violations = <AccessibilityViolation>[];
     final SemanticsData data = node.getSemanticsData();
     final String text = data.label.isEmpty ? data.value : data.label;
-    final Iterable<Element> elements = _collectElementsByText(
-      rootElement,
-      text,
-    ).where((Element element) => _isHitTestable(binding, element, renderView));
+    final SemanticsNode? textFieldLabelNode =
+        data.label.isNotEmpty && data.flagsCollection.isTextField ? node : null;
+    final Iterable<Element> elements = _collectElementsByText(rootElement, text).where(
+      (Element element) =>
+          _isHitTestable(binding, element, renderView, textFieldLabelNode: textFieldLabelNode),
+    );
     for (final element in elements) {
       violations.addAll(_evaluateElement(node, element, image, byteData, renderView));
     }
@@ -916,10 +918,51 @@ bool _isRenderObjectAncestorOfTarget(RenderObject renderObject, HitTestTarget ta
   return false;
 }
 
+// Returns whether [renderObject] contributes semantics to [node], either
+// directly or merged into an ancestor node, stopping if an ancestor excludes it
+// (for example, a faded-out hint wrapped in a zero-opacity widget).
+bool _contributesToSemanticsNode(RenderObject renderObject, SemanticsNode node) {
+  var current = renderObject;
+  while (true) {
+    final SemanticsNode? semantics = current.debugSemantics;
+    if (semantics != null) {
+      SemanticsNode merged = semantics;
+      while (merged.isMergedIntoParent && merged.parent != null) {
+        merged = merged.parent!;
+      }
+      return merged == node;
+    }
+    final RenderObject? parent = current.parent;
+    if (parent == null) {
+      return false;
+    }
+    var visited = false;
+    parent.visitChildrenForSemantics((RenderObject child) {
+      if (child == current) {
+        visited = true;
+      }
+    });
+    if (!visited) {
+      return false;
+    }
+    current = parent;
+  }
+}
+
 // Checks whether the center of [element] can be hit-tested in [renderView], so
 // obscured text (such as text behind a modal or backdrop) and elements in other
 // views are skipped.
-bool _isHitTestable(WidgetsBinding binding, Element element, RenderView renderView) {
+//
+// When [textFieldLabelNode] is provided and [element] is a [Text] widget, a hit
+// on an empty [RenderEditable] contributing to that same semantics node also
+// counts, because text field hints and inline labels are painted behind a
+// transparent [RenderEditable] that intercepts pointer events.
+bool _isHitTestable(
+  WidgetsBinding binding,
+  Element element,
+  RenderView renderView, {
+  SemanticsNode? textFieldLabelNode,
+}) {
   final RenderObject? object = element.renderObject;
   final RenderObject? root = object?.owner?.rootNode;
   if (root != renderView || object is! RenderBox || !object.hasSize) {
@@ -928,9 +971,21 @@ bool _isHitTestable(WidgetsBinding binding, Element element, RenderView renderVi
   final Offset absoluteOffset = object.localToGlobal(object.size.center(Offset.zero));
   final hitResult = HitTestResult();
   binding.hitTestInView(hitResult, absoluteOffset, renderView.flutterView.viewId);
-  return hitResult.path.any(
+  if (hitResult.path.any(
     (HitTestEntry entry) => _isRenderObjectAncestorOfTarget(object, entry.target),
-  );
+  )) {
+    return true;
+  }
+  if (textFieldLabelNode == null || element.widget is! Text) {
+    return false;
+  }
+  return hitResult.path.any((HitTestEntry entry) {
+        final HitTestTarget target = entry.target;
+        return target is RenderEditable &&
+            target.plainText.isEmpty &&
+            _contributesToSemanticsNode(target, textFieldLabelNode);
+      }) &&
+      _contributesToSemanticsNode(object, textFieldLabelNode);
 }
 
 final int _scrollingActions =
