@@ -1394,6 +1394,96 @@ void main() {
     expect(nodeJsonMap['childrenInTraversalOrder'], isEmpty);
     expect(nodeJsonMap['childrenInHitTestOrder'], isEmpty);
   });
+
+  test('SemanticsConfiguration.absorb preserves blocked actions for compatibility checks', () {
+    final blockedChild = SemanticsConfiguration()
+      ..isBlockingUserActions = true
+      ..onTap = () {}
+      ..onDidGainAccessibilityFocus = () {};
+    final parent = SemanticsConfiguration()..absorb(blockedChild);
+
+    // Blocked tap action is dropped from active handlers, while unblocked focus action remains.
+    expect(parent.getActionHandler(SemanticsAction.tap), isNull);
+    expect(parent.getActionHandler(SemanticsAction.didGainAccessibilityFocus), isNotNull);
+    final node = SemanticsNode()..updateWith(config: parent);
+    final SemanticsData data = node.getSemanticsData();
+    expect(data.hasAction(SemanticsAction.tap), isFalse);
+    expect(data.hasAction(SemanticsAction.didGainAccessibilityFocus), isTrue);
+
+    final unblockedTap = SemanticsConfiguration()..onTap = () {};
+    final blockedTap = SemanticsConfiguration()
+      ..isBlockingUserActions = true
+      ..onTap = () {};
+    final focusOnly = SemanticsConfiguration()..onDidGainAccessibilityFocus = () {};
+    final longPressOnly = SemanticsConfiguration()..onLongPress = () {};
+
+    expect(parent.isCompatibleWith(unblockedTap), isFalse);
+    expect(unblockedTap.isCompatibleWith(parent), isFalse);
+    expect(parent.isCompatibleWith(blockedTap), isFalse);
+    expect(blockedTap.isCompatibleWith(parent), isFalse);
+    expect(parent.isCompatibleWith(focusOnly), isFalse);
+    expect(parent.isCompatibleWith(longPressOnly), isTrue);
+    expect(longPressOnly.isCompatibleWith(parent), isTrue);
+
+    // Two distinct parents absorbing blocked tap actions still conflict with each other.
+    final otherParent = SemanticsConfiguration()..absorb(blockedTap);
+    expect(parent.isCompatibleWith(otherParent), isFalse);
+
+    // copy() preserves blocked actions and stays independent of later mutations.
+    final SemanticsConfiguration copied = parent.copy();
+    expect(copied.getActionHandler(SemanticsAction.tap), isNull);
+    expect(copied.isCompatibleWith(unblockedTap), isFalse);
+    expect(copied.isCompatibleWith(longPressOnly), isTrue);
+
+    // Multi-level absorb propagates blocked actions through both unblocked and blocked parents.
+    final unblockedGrandparent = SemanticsConfiguration()..absorb(parent);
+    expect(unblockedGrandparent.getActionHandler(SemanticsAction.tap), isNull);
+    expect(
+      unblockedGrandparent.getActionHandler(SemanticsAction.didGainAccessibilityFocus),
+      isNotNull,
+    );
+    expect(unblockedGrandparent.isCompatibleWith(unblockedTap), isFalse);
+    expect(unblockedGrandparent.isCompatibleWith(longPressOnly), isTrue);
+
+    final blockingMiddle = SemanticsConfiguration()
+      ..isBlockingUserActions = true
+      ..onLongPress = () {}
+      ..absorb(parent);
+    final top = SemanticsConfiguration()..absorb(blockingMiddle);
+    expect(top.getActionHandler(SemanticsAction.tap), isNull);
+    expect(top.getActionHandler(SemanticsAction.longPress), isNull);
+    expect(top.isCompatibleWith(unblockedTap), isFalse);
+    expect(top.isCompatibleWith(longPressOnly), isFalse);
+
+    // Mutating parent after copy() does not affect copied.
+    parent.absorb(
+      SemanticsConfiguration()
+        ..isBlockingUserActions = true
+        ..onLongPress = () {},
+    );
+    expect(parent.isCompatibleWith(longPressOnly), isFalse);
+    expect(copied.isCompatibleWith(longPressOnly), isTrue);
+
+    // Blocked custom actions are also tracked for compatibility without exposing the handler.
+    final blockedCustom = SemanticsConfiguration()
+      ..isBlockingUserActions = true
+      ..customSemanticsActions = <CustomSemanticsAction, VoidCallback>{
+        const CustomSemanticsAction(label: 'custom1'): () {},
+      };
+    final otherCustom = SemanticsConfiguration()
+      ..customSemanticsActions = <CustomSemanticsAction, VoidCallback>{
+        const CustomSemanticsAction(label: 'custom2'): () {},
+      };
+    final customParent = SemanticsConfiguration()..absorb(blockedCustom);
+    expect(customParent.getActionHandler(SemanticsAction.customAction), isNull);
+    expect(customParent.isCompatibleWith(otherCustom), isFalse);
+    expect(otherCustom.isCompatibleWith(customParent), isFalse);
+
+    // Absorbing an empty blocked configuration does not introduce spurious conflicts.
+    final emptyBlocked = SemanticsConfiguration()..isBlockingUserActions = true;
+    final emptyParent = SemanticsConfiguration()..absorb(emptyBlocked);
+    expect(emptyParent.isCompatibleWith(unblockedTap), isTrue);
+  });
 }
 
 class TestRender extends RenderProxyBox {

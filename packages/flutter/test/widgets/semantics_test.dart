@@ -2017,6 +2017,226 @@ void main() {
     );
   });
 
+  testWidgets('does not merge conflicting actions when blocked action is absorbed into parent', (
+    WidgetTester tester,
+  ) async {
+    final key = UniqueKey();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Semantics(
+          key: key,
+          container: true,
+          child: Column(
+            children: <Widget>[
+              IndexedSemantics(
+                index: 0,
+                child: Semantics(
+                  blockUserActions: true,
+                  label: 'label1',
+                  onTap: () {},
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+              IndexedSemantics(
+                index: 1,
+                child: Semantics(
+                  label: 'label2',
+                  onTap: () {},
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    final SemanticsNode node = tester.getSemantics(find.byKey(key));
+    expect(
+      node,
+      matchesSemantics(
+        children: <Matcher>[
+          matchesSemantics(label: 'label1'),
+          matchesSemantics(label: 'label2', hasTapAction: true),
+        ],
+      ),
+    );
+  });
+
+  testWidgets('does not merge when both absorbed conflicting actions are blocked', (
+    WidgetTester tester,
+  ) async {
+    final key = UniqueKey();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Semantics(
+          key: key,
+          container: true,
+          child: Column(
+            children: <Widget>[
+              IndexedSemantics(
+                index: 0,
+                child: Semantics(
+                  blockUserActions: true,
+                  label: 'label1',
+                  onTap: () {},
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+              IndexedSemantics(
+                index: 1,
+                child: Semantics(
+                  blockUserActions: true,
+                  label: 'label2',
+                  onTap: () {},
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    final SemanticsNode node = tester.getSemantics(find.byKey(key));
+    expect(
+      node,
+      matchesSemantics(
+        children: <Matcher>[
+          matchesSemantics(label: 'label1'),
+          matchesSemantics(label: 'label2'),
+        ],
+      ),
+    );
+  });
+
+  testWidgets('merges non-conflicting actions when blocked action is absorbed into parent', (
+    WidgetTester tester,
+  ) async {
+    final key = UniqueKey();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Semantics(
+          key: key,
+          container: true,
+          child: Column(
+            children: <Widget>[
+              IndexedSemantics(
+                index: 0,
+                child: Semantics(
+                  blockUserActions: true,
+                  label: 'label1',
+                  onTap: () {},
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+              IndexedSemantics(
+                index: 1,
+                child: Semantics(
+                  label: 'label2',
+                  onLongPress: () {},
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    expect(
+      tester.getSemantics(find.byKey(key)),
+      matchesSemantics(label: 'label1\nlabel2', hasLongPressAction: true),
+    );
+  });
+
+  testWidgets('does not merge parent action with absorbed blocked child action', (
+    WidgetTester tester,
+  ) async {
+    final key = UniqueKey();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Semantics(
+          key: key,
+          container: true,
+          label: 'parent',
+          onTap: () {},
+          child: IndexedSemantics(
+            index: 0,
+            child: Semantics(
+              blockUserActions: true,
+              label: 'child',
+              onTap: () {},
+              child: const SizedBox(width: 10, height: 10),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(
+      tester.getSemantics(find.byKey(key)),
+      matchesSemantics(
+        label: 'parent',
+        hasTapAction: true,
+        children: <Matcher>[matchesSemantics(label: 'child')],
+      ),
+    );
+  });
+
+  testWidgets('merges nodes after absorbed blocked conflicting action is removed', (
+    WidgetTester tester,
+  ) async {
+    final key = UniqueKey();
+    Widget buildTree({required bool hasBlockedTap}) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: Semantics(
+          key: key,
+          container: true,
+          child: Column(
+            children: <Widget>[
+              IndexedSemantics(
+                index: 0,
+                child: Semantics(
+                  blockUserActions: true,
+                  label: 'label1',
+                  onTap: hasBlockedTap ? () {} : null,
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+              IndexedSemantics(
+                index: 1,
+                child: Semantics(
+                  label: 'label2',
+                  onTap: () {},
+                  child: const SizedBox(width: 10, height: 10),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildTree(hasBlockedTap: true));
+    expect(
+      tester.getSemantics(find.byKey(key)),
+      matchesSemantics(
+        children: <Matcher>[
+          matchesSemantics(label: 'label1'),
+          matchesSemantics(label: 'label2', hasTapAction: true),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(buildTree(hasBlockedTap: false));
+    expect(
+      tester.getSemantics(find.byKey(key)),
+      matchesSemantics(label: 'label1\nlabel2', hasTapAction: true),
+    );
+  });
+
   testWidgets('supports heading levels', (WidgetTester tester) async {
     // Default: not a heading.
     expect(Semantics(child: const Text('dummy text')).properties.headingLevel, isNull);

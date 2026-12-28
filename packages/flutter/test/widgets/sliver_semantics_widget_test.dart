@@ -2535,6 +2535,44 @@ void main() {
     },
   );
 
+  testWidgets(
+    'SliverSemantics does not merge conflicting actions when one is blocked in SliverList',
+    (WidgetTester tester) async {
+      final key = UniqueKey();
+      await tester.pumpWidget(
+        boilerPlate(
+          slivers: <Widget>[
+            SliverSemantics(
+              key: key,
+              container: true,
+              sliver: SliverList.list(
+                children: <Widget>[
+                  Semantics(
+                    blockUserActions: true,
+                    label: 'label1',
+                    onTap: () {},
+                    child: const SizedBox(height: 10),
+                  ),
+                  Semantics(label: 'label2', onTap: () {}, child: const SizedBox(height: 10)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+      final SemanticsNode node = tester.getSemantics(find.byKey(key));
+      expect(
+        node,
+        matchesSemantics(
+          children: <Matcher>[
+            matchesSemantics(label: 'label1'),
+            matchesSemantics(label: 'label2', hasTapAction: true),
+          ],
+        ),
+      );
+    },
+  );
+
   testWidgets('SliverSemantics RenderSliverSemanticsAnnotations provides validation result', (
     WidgetTester tester,
   ) async {
