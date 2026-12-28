@@ -1685,6 +1685,13 @@ class SelectionOverlay {
     _contextMenuController.show(
       context: context,
       contextMenuBuilder: (BuildContext context) {
+        // The render box can be detached earlier in the same build pass (for
+        // example, when an earlier overlay entry updates and removes the widget
+        // before this context menu entry rebuilds and before State.dispose runs
+        // in finalizeTree).
+        if (!renderBox.attached) {
+          return const SizedBox.shrink();
+        }
         return _SelectionToolbarWrapper(
           visibility: toolbarVisible,
           layerLink: toolbarLayerLink,
@@ -1706,6 +1713,9 @@ class SelectionOverlay {
     _spellCheckToolbarController.show(
       context: context,
       contextMenuBuilder: (BuildContext context) {
+        if (!renderBox.attached) {
+          return const SizedBox.shrink();
+        }
         return _SelectionToolbarWrapper(
           layerLink: toolbarLayerLink,
           offset: -renderBox.localToGlobal(Offset.zero),
