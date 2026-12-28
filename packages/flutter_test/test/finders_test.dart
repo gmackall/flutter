@@ -2057,6 +2057,83 @@ void main() {
       });
     });
   });
+
+  group('Finder description backwards compatibility', () {
+    testWidgets('ChainedFinder can override only describeMatch', (WidgetTester tester) async {
+      await tester.pumpWidget(
+        _boilerplate(const Column(children: <Widget>[Text('alpha'), Text('beta')])),
+      );
+
+      final finder = _DescribeMatchChainedFinder(find.byType(Text));
+      expect(finder, findsNWidgets(2));
+      expect(finder.describeMatch(Plurality.zero), 'chained texts');
+      expect(finder.describeMatch(Plurality.one), 'chained text');
+      expect(finder.describeMatch(Plurality.many), 'chained texts');
+      expect(finder.toString(describeSelf: true), 'A finder that searches for chained texts.');
+      expect(finder.description, 'chained texts');
+    });
+
+    test('Finder and MatchFinder can override only describeMatch', () {
+      final finder = _DescribeMatchFinder();
+      expect(finder.describeMatch(Plurality.one), 'custom widget');
+      expect(finder.description, 'custom widgets');
+
+      final matchFinder = _DescribeMatchMatchFinder();
+      expect(matchFinder.describeMatch(Plurality.one), 'matched widget');
+      expect(matchFinder.description, 'matched widgets');
+    });
+
+    test('nested ChainedFinders can read parent description without false re-entrancy', () {
+      final parent = _DescribeMatchChainedFinder(find.byType(Text));
+      final child = _ParentDescriptionChainedFinder(parent);
+      expect(child.description, 'filtered chained texts');
+    });
+
+    test('description guard resets when describeMatch throws', () {
+      final finder = _ThrowingDescribeMatchFinder();
+      expect(() => finder.description, throwsStateError);
+      finder.shouldThrow = false;
+      expect(finder.description, 'recovered widgets');
+    });
+
+    test('throws UnimplementedError when neither describeMatch nor description is overridden', () {
+      final finder = _UndescribedChainedFinder(find.byType(Text));
+      expect(() => finder.describeMatch(Plurality.one), throwsUnimplementedError);
+      expect(() => finder.description, throwsUnimplementedError);
+      expect(() => finder.toString(describeSelf: true), throwsUnimplementedError);
+      expect(() => finder.describeMatch(Plurality.many), throwsUnimplementedError);
+    });
+
+    test('throws UnimplementedError when describeMatch calls description recursively', () {
+      final finder = _RecursiveDescribeMatchFinder();
+      expect(() => finder.describeMatch(Plurality.one), throwsUnimplementedError);
+      expect(() => finder.description, throwsUnimplementedError);
+    });
+
+    test('legacy Finder overriding only description keeps working', () {
+      final finder = _LegacyDescriptionChainedFinder(find.byType(Text));
+      expect(finder.description, 'legacy text');
+      expect(finder.describeMatch(Plurality.zero), 'widgets with legacy text');
+      expect(finder.describeMatch(Plurality.one), 'widget with legacy text');
+      expect(finder.describeMatch(Plurality.many), 'widgets with legacy text');
+    });
+
+    test('built-in describeMatch widget finders delegate description to describeMatch', () {
+      final Finder text = find.text('hello');
+      final Finder column = find.byType(Column);
+      final finders = <Finder>[
+        text.first,
+        text.last,
+        text.at(0),
+        text.hitTestable(),
+        find.descendant(of: column, matching: text),
+        find.ancestor(of: text, matching: column),
+      ];
+      for (final finder in finders) {
+        expect(finder.description, finder.describeMatch(Plurality.many));
+      }
+    });
+  });
 }
 
 Widget _boilerplate(Widget child) {
@@ -2250,6 +2327,101 @@ class _FakeFinder extends FinderBase<String> {
   Iterable<String> findInCandidates(Iterable<String> candidates) {
     return findInCandidatesCallback?.call(candidates) ?? candidates;
   }
+}
+
+class _DescribeMatchChainedFinder extends ChainedFinder {
+  _DescribeMatchChainedFinder(super.parent);
+
+  @override
+  String describeMatch(Plurality plurality) {
+    return switch (plurality) {
+      Plurality.one => 'chained text',
+      Plurality.zero || Plurality.many => 'chained texts',
+    };
+  }
+
+  @override
+  Iterable<Element> filter(Iterable<Element> parentCandidates) => parentCandidates;
+}
+
+class _ParentDescriptionChainedFinder extends ChainedFinder {
+  _ParentDescriptionChainedFinder(this._parentFinder) : super(_parentFinder);
+
+  final Finder _parentFinder;
+
+  @override
+  String describeMatch(Plurality plurality) {
+    return 'filtered ${_parentFinder.description}';
+  }
+
+  @override
+  Iterable<Element> filter(Iterable<Element> parentCandidates) => parentCandidates;
+}
+
+class _DescribeMatchFinder extends Finder {
+  @override
+  String describeMatch(Plurality plurality) {
+    return switch (plurality) {
+      Plurality.one => 'custom widget',
+      Plurality.zero || Plurality.many => 'custom widgets',
+    };
+  }
+
+  @override
+  Iterable<Element> findInCandidates(Iterable<Element> candidates) => candidates;
+}
+
+class _DescribeMatchMatchFinder extends MatchFinder {
+  @override
+  String describeMatch(Plurality plurality) {
+    return switch (plurality) {
+      Plurality.one => 'matched widget',
+      Plurality.zero || Plurality.many => 'matched widgets',
+    };
+  }
+
+  @override
+  bool matches(Element candidate) => false;
+}
+
+class _ThrowingDescribeMatchFinder extends Finder {
+  bool shouldThrow = true;
+
+  @override
+  String describeMatch(Plurality plurality) {
+    if (shouldThrow) {
+      throw StateError('failed');
+    }
+    return 'recovered widgets';
+  }
+
+  @override
+  Iterable<Element> findInCandidates(Iterable<Element> candidates) => candidates;
+}
+
+class _UndescribedChainedFinder extends ChainedFinder {
+  _UndescribedChainedFinder(super.parent);
+
+  @override
+  Iterable<Element> filter(Iterable<Element> parentCandidates) => parentCandidates;
+}
+
+class _RecursiveDescribeMatchFinder extends Finder {
+  @override
+  String describeMatch(Plurality plurality) => description;
+
+  @override
+  Iterable<Element> findInCandidates(Iterable<Element> candidates) => candidates;
+}
+
+class _LegacyDescriptionChainedFinder extends ChainedFinder {
+  _LegacyDescriptionChainedFinder(super.parent);
+
+  @override
+  String get description => 'legacy text';
+
+  @override
+  Iterable<Element> filter(Iterable<Element> parentCandidates) => parentCandidates;
 }
 
 class _ButtonWithTransform extends StatelessWidget {
