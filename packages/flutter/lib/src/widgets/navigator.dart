@@ -5343,13 +5343,11 @@ class NavigatorState extends State<Navigator> with TickerProviderStateMixin, Res
     assert(!entry.route._installed);
     assert(entry.route.overlayEntries.isEmpty);
     assert(entry.currentState == _RouteLifecycle.push);
-    int index = _history.length - 1;
+    int index = _getIndexBefore(_history.length - 1, _RouteEntry.isPresentPredicate);
     _history.add(entry);
     while (index >= 0 && !predicate(_history[index].route)) {
-      if (_history[index].isPresent) {
-        _history[index].complete(null, isReplaced: false, imperativeRemoval: true);
-      }
-      index -= 1;
+      _history[index].complete(null, isReplaced: false, imperativeRemoval: true);
+      index = _getIndexBefore(index - 1, _RouteEntry.isPresentPredicate);
     }
     _flushHistoryUpdates();
 
