@@ -2935,4 +2935,499 @@ void main() {
     },
     skip: !kIsWeb, // [intended] specific tests target web.
   );
+
+  group('Nested EditableText in WidgetSpan', () {
+    Widget buildNestedEditableTexts({
+      required _WidgetSpanTextEditingController parentController,
+      required FocusNode parentFocusNode,
+      bool parentReadOnly = false,
+      Map<Type, Action<Intent>>? ancestorActions,
+    }) {
+      Widget editor = Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox(
+          width: 300,
+          height: 300,
+          child: EditableText(
+            controller: parentController,
+            focusNode: parentFocusNode,
+            readOnly: parentReadOnly,
+            maxLines: null,
+            style: const TextStyle(fontSize: 12),
+            cursorColor: const Color(0xFF000000),
+            backgroundCursorColor: const Color(0xFF999999),
+          ),
+        ),
+      );
+      if (ancestorActions != null) {
+        editor = Actions(actions: ancestorActions, child: editor);
+      }
+      return TestWidgetsApp(home: editor);
+    }
+
+    Widget buildChildEditableText({
+      required TextEditingController controller,
+      required FocusNode focusNode,
+      bool readOnly = false,
+    }) {
+      return SizedBox(
+        width: 200,
+        height: 40,
+        child: EditableText(
+          controller: controller,
+          focusNode: focusNode,
+          readOnly: readOnly,
+          style: const TextStyle(fontSize: 12),
+          cursorColor: const Color(0xFF000000),
+          backgroundCursorColor: const Color(0xFF999999),
+        ),
+      );
+    }
+
+    testWidgets(
+      'delete, backspace, and arrow keys operate on child without copying parent text',
+      (WidgetTester tester) async {
+        final childController = TextEditingController(text: 'child');
+        addTearDown(childController.dispose);
+        final childFocusNode = FocusNode();
+        addTearDown(childFocusNode.dispose);
+
+        final parentController = _WidgetSpanTextEditingController(
+          text: 'Initial text in parent',
+          child: buildChildEditableText(controller: childController, focusNode: childFocusNode),
+        );
+        addTearDown(parentController.dispose);
+        final parentFocusNode = FocusNode();
+        addTearDown(parentFocusNode.dispose);
+
+        await tester.pumpWidget(
+          buildNestedEditableTexts(
+            parentController: parentController,
+            parentFocusNode: parentFocusNode,
+          ),
+        );
+
+        // Focus parent first so it has an explicit selection, then focus child.
+        parentFocusNode.requestFocus();
+        await tester.pump();
+        parentController.selection = const TextSelection.collapsed(offset: 7);
+        await tester.pump();
+
+        childFocusNode.requestFocus();
+        await tester.pump();
+        childController.selection = const TextSelection.collapsed(offset: 5);
+        await tester.pump();
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pump();
+        expect(childController.text, 'chil');
+        expect(childController.selection, const TextSelection.collapsed(offset: 4));
+        expect(parentController.text, 'Initial text in parent');
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pump();
+        expect(childController.text, 'chil');
+        expect(childController.selection, const TextSelection.collapsed(offset: 3));
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+        await tester.pump();
+        expect(childController.text, 'chi');
+        expect(childController.selection, const TextSelection.collapsed(offset: 3));
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump();
+        expect(childController.text, 'chi');
+        expect(childController.selection, const TextSelection.collapsed(offset: 3));
+        expect(parentController.text, 'Initial text in parent');
+        expect(parentController.selection, const TextSelection.collapsed(offset: 7));
+      },
+      skip: kIsWeb, // [intended] browser handles editing shortcuts on web.
+    );
+
+    testWidgets(
+      'direct focus on child handles arrow and editing actions without parent text',
+      (WidgetTester tester) async {
+        final childController = TextEditingController(text: 'child');
+        addTearDown(childController.dispose);
+        final childFocusNode = FocusNode();
+        addTearDown(childFocusNode.dispose);
+
+        final parentController = _WidgetSpanTextEditingController(
+          text: 'Initial text in parent',
+          child: buildChildEditableText(controller: childController, focusNode: childFocusNode),
+        );
+        addTearDown(parentController.dispose);
+        final parentFocusNode = FocusNode();
+        addTearDown(parentFocusNode.dispose);
+
+        await tester.pumpWidget(
+          buildNestedEditableTexts(
+            parentController: parentController,
+            parentFocusNode: parentFocusNode,
+          ),
+        );
+
+        // Focus child directly without focusing parent first.
+        childFocusNode.requestFocus();
+        await tester.pump();
+        childController.selection = const TextSelection.collapsed(offset: 5);
+        await tester.pump();
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pump();
+        expect(childController.text, 'child');
+        expect(childController.selection, const TextSelection.collapsed(offset: 4));
+
+        // Select all, copy, paste, and transpose all target the child.
+        Actions.invoke(
+          childFocusNode.context!,
+          const SelectAllTextIntent(SelectionChangedCause.keyboard),
+        );
+        await tester.pump();
+        expect(childController.text, 'child');
+        expect(childController.selection, const TextSelection(baseOffset: 0, extentOffset: 5));
+
+        Actions.invoke(childFocusNode.context!, CopySelectionTextIntent.copy);
+        await tester.pump();
+        expect((await Clipboard.getData(Clipboard.kTextPlain))?.text, 'child');
+
+        await Clipboard.setData(const ClipboardData(text: 'xy'));
+        Actions.invoke(
+          childFocusNode.context!,
+          const PasteTextIntent(SelectionChangedCause.keyboard),
+        );
+        await tester.pump();
+        expect(childController.text, 'xy');
+        expect(parentController.text, 'Initial text in parent');
+
+        childController.selection = const TextSelection.collapsed(offset: 2);
+        await tester.pump();
+        expect(
+          Actions.find<TransposeCharactersIntent>(childFocusNode.context!).isActionEnabled,
+          isTrue,
+        );
+        expect(
+          Actions.find<ScrollToDocumentBoundaryIntent>(childFocusNode.context!).isActionEnabled,
+          isTrue,
+        );
+        Actions.invoke(childFocusNode.context!, const TransposeCharactersIntent());
+        await tester.pump();
+        expect(childController.text, 'yx');
+        expect(parentController.text, 'Initial text in parent');
+      },
+      skip: kIsWeb, // [intended] browser handles editing shortcuts on web.
+    );
+
+    testWidgets(
+      'readOnly state is checked against the focused child, not the parent',
+      (WidgetTester tester) async {
+        final childController = TextEditingController(text: 'child');
+        addTearDown(childController.dispose);
+        final childFocusNode = FocusNode();
+        addTearDown(childFocusNode.dispose);
+
+        final parentController = _WidgetSpanTextEditingController(
+          text: 'parent',
+          child: buildChildEditableText(controller: childController, focusNode: childFocusNode),
+        );
+        addTearDown(parentController.dispose);
+        final parentFocusNode = FocusNode();
+        addTearDown(parentFocusNode.dispose);
+
+        // Parent is readOnly, child is editable.
+        await tester.pumpWidget(
+          buildNestedEditableTexts(
+            parentController: parentController,
+            parentFocusNode: parentFocusNode,
+            parentReadOnly: true,
+          ),
+        );
+        childFocusNode.requestFocus();
+        await tester.pump();
+        childController.selection = const TextSelection.collapsed(offset: 5);
+        await tester.pump();
+
+        const deleteBackward = DeleteCharacterIntent(forward: false);
+        expect(
+          Actions.find<DeleteCharacterIntent>(childFocusNode.context!).isActionEnabled,
+          isTrue,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pump();
+        expect(childController.text, 'chil');
+        expect(parentController.text, 'parent');
+
+        // Parent is editable, child is readOnly.
+        final readOnlyChildController = TextEditingController(text: 'locked');
+        addTearDown(readOnlyChildController.dispose);
+        final readOnlyChildFocusNode = FocusNode();
+        addTearDown(readOnlyChildFocusNode.dispose);
+        final editableParentController = _WidgetSpanTextEditingController(
+          text: 'parent',
+          child: buildChildEditableText(
+            controller: readOnlyChildController,
+            focusNode: readOnlyChildFocusNode,
+            readOnly: true,
+          ),
+        );
+        addTearDown(editableParentController.dispose);
+        final editableParentFocusNode = FocusNode();
+        addTearDown(editableParentFocusNode.dispose);
+
+        await tester.pumpWidget(
+          buildNestedEditableTexts(
+            parentController: editableParentController,
+            parentFocusNode: editableParentFocusNode,
+          ),
+        );
+        readOnlyChildFocusNode.requestFocus();
+        await tester.pump();
+        readOnlyChildController.selection = const TextSelection.collapsed(offset: 6);
+        await tester.pump();
+
+        final Action<DeleteCharacterIntent> readOnlyAction = Actions.find<DeleteCharacterIntent>(
+          readOnlyChildFocusNode.context!,
+        );
+        expect(readOnlyAction.isActionEnabled, isFalse);
+        expect(readOnlyAction.isEnabled(deleteBackward), isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pump();
+        expect(readOnlyChildController.text, 'locked');
+        expect(editableParentController.text, 'parent');
+      },
+      skip: kIsWeb, // [intended] browser handles editing shortcuts on web.
+    );
+
+    testWidgets(
+      'ancestor Actions override above parent still intercepts and delegates to child',
+      (WidgetTester tester) async {
+        final childController = TextEditingController(text: 'child');
+        addTearDown(childController.dispose);
+        final childFocusNode = FocusNode();
+        addTearDown(childFocusNode.dispose);
+
+        final parentController = _WidgetSpanTextEditingController(
+          text: 'parent',
+          child: buildChildEditableText(controller: childController, focusNode: childFocusNode),
+        );
+        addTearDown(parentController.dispose);
+        final parentFocusNode = FocusNode();
+        addTearDown(parentFocusNode.dispose);
+
+        var overrideCalls = 0;
+        var shouldForward = false;
+        final overrideAction = _ForwardingDeleteAction(
+          onInvokeCallback: (DeleteCharacterIntent intent) => overrideCalls += 1,
+          shouldForward: () => shouldForward,
+        );
+
+        await tester.pumpWidget(
+          buildNestedEditableTexts(
+            parentController: parentController,
+            parentFocusNode: parentFocusNode,
+            ancestorActions: <Type, Action<Intent>>{DeleteCharacterIntent: overrideAction},
+          ),
+        );
+        childFocusNode.requestFocus();
+        await tester.pump();
+        childController.selection = const TextSelection.collapsed(offset: 5);
+        await tester.pump();
+
+        // Without forwarding, the ancestor override blocks default deletion.
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pump();
+        expect(overrideCalls, 1);
+        expect(childController.text, 'child');
+        expect(parentController.text, 'parent');
+
+        // With forwarding, callingAction invokes the child's deletion, not the parent's.
+        shouldForward = true;
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pump();
+        expect(overrideCalls, 2);
+        expect(childController.text, 'chil');
+        expect(parentController.text, 'parent');
+      },
+      skip: kIsWeb, // [intended] browser handles editing shortcuts on web.
+    );
+
+    testWidgets(
+      'forwards context-aware isEnabled and consumesKey to descendant overridable action',
+      (WidgetTester tester) async {
+        late BuildContext leafContext;
+        BuildContext? receivedIsEnabledContext;
+        BuildContext? receivedInvokeContext;
+        final descendantAction = _RecordingOverridableContextAction(
+          enabled: true,
+          consumes: false,
+          onIsEnabled: (BuildContext? ctx) => receivedIsEnabledContext = ctx,
+          onInvoke: (BuildContext? ctx) => receivedInvokeContext = ctx,
+        );
+
+        final parentController = _WidgetSpanTextEditingController(
+          text: 'parent',
+          child: Builder(
+            builder: (BuildContext context) {
+              return Actions(
+                actions: <Type, Action<Intent>>{
+                  DeleteCharacterIntent: Action<DeleteCharacterIntent>.overridable(
+                    context: context,
+                    defaultAction: descendantAction,
+                  ),
+                },
+                child: Builder(
+                  builder: (BuildContext context) {
+                    leafContext = context;
+                    return const SizedBox(width: 50, height: 20);
+                  },
+                ),
+              );
+            },
+          ),
+        );
+        addTearDown(parentController.dispose);
+        final parentFocusNode = FocusNode();
+        addTearDown(parentFocusNode.dispose);
+
+        await tester.pumpWidget(
+          buildNestedEditableTexts(
+            parentController: parentController,
+            parentFocusNode: parentFocusNode,
+            parentReadOnly: true,
+          ),
+        );
+
+        const intent = DeleteCharacterIntent(forward: false);
+        final Action<DeleteCharacterIntent> found = Actions.find<DeleteCharacterIntent>(
+          leafContext,
+        );
+        expect(found.isActionEnabled, isTrue);
+        expect(found.consumesKey(intent), isFalse);
+        expect(
+          (found as ContextAction<DeleteCharacterIntent>).isEnabled(intent, leafContext),
+          isTrue,
+        );
+        expect(receivedIsEnabledContext, same(leafContext));
+
+        Actions.invoke(leafContext, intent);
+        expect(receivedInvokeContext, same(leafContext));
+        expect(parentController.text, 'parent');
+      },
+    );
+
+    testWidgets(
+      'editing actions still target parent when parent itself is focused',
+      (WidgetTester tester) async {
+        final childController = TextEditingController(text: 'child');
+        addTearDown(childController.dispose);
+        final childFocusNode = FocusNode();
+        addTearDown(childFocusNode.dispose);
+
+        final parentController = _WidgetSpanTextEditingController(
+          text: 'parent',
+          child: buildChildEditableText(controller: childController, focusNode: childFocusNode),
+        );
+        addTearDown(parentController.dispose);
+        final parentFocusNode = FocusNode();
+        addTearDown(parentFocusNode.dispose);
+
+        await tester.pumpWidget(
+          buildNestedEditableTexts(
+            parentController: parentController,
+            parentFocusNode: parentFocusNode,
+          ),
+        );
+
+        parentFocusNode.requestFocus();
+        await tester.pump();
+        parentController.selection = const TextSelection.collapsed(offset: 6);
+        await tester.pump();
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+        await tester.pump();
+        expect(parentController.text, 'paren');
+        expect(childController.text, 'child');
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pump();
+        expect(parentController.selection, const TextSelection.collapsed(offset: 4));
+        expect(childController.text, 'child');
+      },
+      skip: kIsWeb, // [intended] browser handles editing shortcuts on web.
+    );
+  });
+}
+
+class _WidgetSpanTextEditingController extends TextEditingController {
+  _WidgetSpanTextEditingController({required super.text, required this.child});
+
+  final Widget child;
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    return TextSpan(
+      style: style,
+      children: <InlineSpan>[
+        const TextSpan(text: 'before\n'),
+        WidgetSpan(child: child),
+        const TextSpan(text: '\nafter'),
+      ],
+    );
+  }
+}
+
+class _ForwardingDeleteAction extends Action<DeleteCharacterIntent> {
+  _ForwardingDeleteAction({required this.onInvokeCallback, required this.shouldForward});
+
+  final void Function(DeleteCharacterIntent intent) onInvokeCallback;
+  final bool Function() shouldForward;
+
+  @override
+  bool get isActionEnabled => callingAction?.isActionEnabled ?? false;
+
+  @override
+  Object? invoke(DeleteCharacterIntent intent) {
+    onInvokeCallback(intent);
+    if (shouldForward()) {
+      return callingAction?.invoke(intent);
+    }
+    return null;
+  }
+}
+
+class _RecordingOverridableContextAction extends ContextAction<DeleteCharacterIntent> {
+  _RecordingOverridableContextAction({
+    required this.enabled,
+    required this.consumes,
+    required this.onIsEnabled,
+    required this.onInvoke,
+  });
+
+  final bool enabled;
+  final bool consumes;
+  final void Function(BuildContext? context) onIsEnabled;
+  final void Function(BuildContext? context) onInvoke;
+
+  @override
+  bool get isActionEnabled => enabled;
+
+  @override
+  bool isEnabled(DeleteCharacterIntent intent, [BuildContext? context]) {
+    onIsEnabled(context);
+    return enabled;
+  }
+
+  @override
+  bool consumesKey(DeleteCharacterIntent intent) => consumes;
+
+  @override
+  Object? invoke(DeleteCharacterIntent intent, [BuildContext? context]) {
+    onInvoke(context);
+    return null;
+  }
 }
