@@ -1779,6 +1779,249 @@ void main() {
       selectionOverlay.dispose();
       await tester.pumpAndSettle();
     });
+
+    SelectionOverlay createOverlayForContext(BuildContext context, LayerLink toolbarLayerLink) {
+      final clipboardStatus = FakeClipboardStatusNotifier();
+      addTearDown(clipboardStatus.dispose);
+      return SelectionOverlay(
+        context: context,
+        startHandleType: TextSelectionHandleType.collapsed,
+        startHandleLayerLink: LayerLink(),
+        lineHeightAtStart: 0.0,
+        endHandleType: TextSelectionHandleType.collapsed,
+        endHandleLayerLink: LayerLink(),
+        lineHeightAtEnd: 0.0,
+        clipboardStatus: clipboardStatus,
+        selectionDelegate: FakeTextSelectionDelegate(),
+        selectionControls: null,
+        selectionEndpoints: const <TextSelectionPoint>[],
+        toolbarLayerLink: toolbarLayerLink,
+      );
+    }
+
+    testWidgets('showToolbar handles detached RenderBox during overlay rebuild', (
+      WidgetTester tester,
+    ) async {
+      // Regression test for https://github.com/flutter/flutter/issues/122375.
+      addTearDown(ContextMenuController.removeAny);
+      final targetKey = UniqueKey();
+      const menuKey = Key('context_menu');
+      final toolbarLayerLink = LayerLink();
+      var builderCalls = 0;
+
+      Widget buildApp({required bool showTarget}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: Overlay.wrap(
+              child: showTarget
+                  ? CompositedTransformTarget(
+                      key: targetKey,
+                      link: toolbarLayerLink,
+                      child: const SizedBox(width: 100, height: 50),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp(showTarget: true));
+      final BuildContext targetContext = tester.element(find.byKey(targetKey));
+      final SelectionOverlay selectionOverlay = createOverlayForContext(
+        targetContext,
+        toolbarLayerLink,
+      );
+
+      selectionOverlay.showToolbar(
+        context: targetContext,
+        contextMenuBuilder: (BuildContext context) {
+          builderCalls += 1;
+          return const SizedBox(key: menuKey, width: 100, height: 50);
+        },
+      );
+      await tester.pump();
+      expect(find.byKey(menuKey), findsOneWidget);
+      final callsBeforeRemoval = builderCalls;
+
+      // Removing the target during the same overlay rebuild detaches its
+      // RenderBox before the context menu overlay entry rebuilds.
+      await tester.pumpWidget(buildApp(showTarget: false));
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(menuKey), findsNothing);
+      expect(builderCalls, callsBeforeRemoval);
+
+      selectionOverlay.dispose();
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('showSpellCheckSuggestionsToolbar handles detached RenderBox on overlay rebuild', (
+      WidgetTester tester,
+    ) async {
+      // Regression test for https://github.com/flutter/flutter/issues/122375.
+      addTearDown(ContextMenuController.removeAny);
+      final targetKey = UniqueKey();
+      const menuKey = Key('spell_check_menu');
+      final toolbarLayerLink = LayerLink();
+      var builderCalls = 0;
+
+      Widget buildApp({required bool showTarget}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: Overlay.wrap(
+              child: showTarget
+                  ? CompositedTransformTarget(
+                      key: targetKey,
+                      link: toolbarLayerLink,
+                      child: const SizedBox(width: 100, height: 50),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp(showTarget: true));
+      final BuildContext targetContext = tester.element(find.byKey(targetKey));
+      final SelectionOverlay selectionOverlay = createOverlayForContext(
+        targetContext,
+        toolbarLayerLink,
+      );
+
+      selectionOverlay.showSpellCheckSuggestionsToolbar(
+        context: targetContext,
+        builder: (BuildContext context) {
+          builderCalls += 1;
+          return const SizedBox(key: menuKey, width: 100, height: 50);
+        },
+      );
+      await tester.pump();
+      expect(find.byKey(menuKey), findsOneWidget);
+      final callsBeforeRemoval = builderCalls;
+
+      await tester.pumpWidget(buildApp(showTarget: false));
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(menuKey), findsNothing);
+      expect(builderCalls, callsBeforeRemoval);
+
+      selectionOverlay.dispose();
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('EditableText removed during overlay rebuild with toolbar shown does not crash', (
+      WidgetTester tester,
+    ) async {
+      // Regression test for https://github.com/flutter/flutter/issues/122375.
+      final controller = TextEditingController(text: 'hello');
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      final editableKey = GlobalKey<EditableTextState>();
+      const menuKey = Key('editable_menu');
+      addTearDown(ContextMenuController.removeAny);
+      var builderCalls = 0;
+
+      Widget buildApp({required bool showEditable}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: Overlay.wrap(
+              child: showEditable
+                  ? EditableText(
+                      key: editableKey,
+                      controller: controller,
+                      focusNode: focusNode,
+                      style: const TextStyle(),
+                      cursorColor: _white,
+                      backgroundCursorColor: _white,
+                      contextMenuBuilder: (BuildContext context, EditableTextState state) {
+                        builderCalls += 1;
+                        // Accessing contextMenuAnchors also calls localToGlobal
+                        // and must not run once EditableText is detached.
+                        final TextSelectionToolbarAnchors anchors = state.contextMenuAnchors;
+                        expect(anchors.primaryAnchor.dx.isFinite, isTrue);
+                        return const SizedBox(key: menuKey, width: 100, height: 50);
+                      },
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp(showEditable: true));
+      await tester.tap(find.byKey(editableKey));
+      await tester.pump();
+      expect(editableKey.currentState!.showToolbar(), isTrue);
+      await tester.pump();
+      expect(find.byKey(menuKey), findsOneWidget);
+      final callsBeforeRemoval = builderCalls;
+
+      await tester.pumpWidget(buildApp(showEditable: false));
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(menuKey), findsNothing);
+      expect(builderCalls, callsBeforeRemoval);
+
+      // Flush the post-frame callback scheduled by OverlayEntry.remove during dispose.
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(menuKey), findsNothing);
+    }, skip: kIsWeb); // [intended] On web, we use native context menus for text fields.
+
+    testWidgets('showToolbar stays visible when target is reparented in the same overlay entry', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(ContextMenuController.removeAny);
+      final GlobalKey targetKey = GlobalKey();
+      const menuKey = Key('reparented_menu');
+      final toolbarLayerLink = LayerLink();
+
+      Widget buildApp({required bool wrapped}) {
+        final Widget target = CompositedTransformTarget(
+          key: targetKey,
+          link: toolbarLayerLink,
+          child: const SizedBox(width: 100, height: 50),
+        );
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: Overlay.wrap(
+              child: wrapped
+                  ? Padding(padding: const EdgeInsets.only(left: 20), child: target)
+                  : target,
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp(wrapped: false));
+      final BuildContext targetContext = tester.element(find.byKey(targetKey));
+      final SelectionOverlay selectionOverlay = createOverlayForContext(
+        targetContext,
+        toolbarLayerLink,
+      );
+
+      selectionOverlay.showToolbar(
+        context: targetContext,
+        contextMenuBuilder: (BuildContext context) {
+          return const SizedBox(key: menuKey, width: 100, height: 50);
+        },
+      );
+      await tester.pump();
+      expect(find.byKey(menuKey), findsOneWidget);
+
+      await tester.pumpWidget(buildApp(wrapped: true));
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(menuKey), findsOneWidget);
+
+      selectionOverlay.dispose();
+      await tester.pumpAndSettle();
+    });
   });
 
   group('ClipboardStatusNotifier', () {
