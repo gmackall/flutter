@@ -5573,6 +5573,10 @@ class SemanticsConfiguration {
   int get _effectiveActionsAsBits =>
       isBlockingUserActions ? _actionsAsBits & _kUnblockedUserActions : _actionsAsBits;
   int _actionsAsBits = 0;
+  // Actions absorbed from descendants with [isBlockingUserActions] enabled.
+  // Retained so [isCompatibleWith] still detects conflicts with them without
+  // exposing them as active actions.
+  int _blockedActionsAsBits = 0;
 
   /// Adds an `action` to the semantics tree.
   ///
@@ -7009,7 +7013,9 @@ class SemanticsConfiguration {
     if (!hasBeenAnnotated) {
       return true;
     }
-    if (_actionsAsBits & other._actionsAsBits != 0) {
+    if ((_actionsAsBits | _blockedActionsAsBits) &
+            (other._actionsAsBits | other._blockedActionsAsBits) !=
+        0) {
       return false;
     }
     if (_flags.hasConflictingFlags(other._flags)) {
@@ -7070,9 +7076,11 @@ class SemanticsConfiguration {
           _actions[key] = value;
         }
       });
+      _blockedActionsAsBits |= child._actionsAsBits & ~_kUnblockedUserActions;
     } else {
       _actions.addAll(child._actions);
     }
+    _blockedActionsAsBits |= child._blockedActionsAsBits;
     _actionsAsBits |= child._effectiveActionsAsBits;
     _customSemanticsActions.addAll(child._customSemanticsActions);
     _flags = _flags.merge(child._flags);
@@ -7192,6 +7200,7 @@ class SemanticsConfiguration {
       .._scrollExtentMax = _scrollExtentMax
       .._scrollExtentMin = _scrollExtentMin
       .._actionsAsBits = _actionsAsBits
+      .._blockedActionsAsBits = _blockedActionsAsBits
       .._indexInParent = indexInParent
       .._scrollIndex = _scrollIndex
       .._scrollChildCount = _scrollChildCount
