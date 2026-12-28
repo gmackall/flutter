@@ -3649,7 +3649,7 @@ class EditableTextState extends State<EditableText>
       letterSpacing: letterSpacingOverride ?? _style.letterSpacing,
       wordSpacing: wordSpacingOverride ?? _style.wordSpacing,
       // preferredLineHeight already includes lineHeightScaleFactor from
-      // _OverridingTextStyleTextSpanUtils.applyTextSpacingOverrides.
+      // _OverridingTextStyleTextSpanUtils.applyTextStyleOverrides.
       lineHeight: renderEditable.preferredLineHeight,
     );
   }
@@ -4739,12 +4739,14 @@ class EditableTextState extends State<EditableText>
       }
 
       spellCheckResults = SpellCheckResults(text, suggestions);
+      final FontWeight? fontWeight = MediaQuery.boldTextOf(context) ? FontWeight.bold : null;
       final double? lineHeightScaleFactor = MediaQuery.maybeLineHeightScaleFactorOverrideOf(
         context,
       );
       final double? letterSpacing = MediaQuery.maybeLetterSpacingOverrideOf(context);
       final double? wordSpacing = MediaQuery.maybeWordSpacingOverrideOf(context);
-      renderEditable.text = _OverridingTextStyleTextSpanUtils.applyTextSpacingOverrides(
+      renderEditable.text = _OverridingTextStyleTextSpanUtils.applyTextStyleOverrides(
+        fontWeight: fontWeight,
         lineHeightScaleFactor: lineHeightScaleFactor,
         letterSpacing: letterSpacing,
         wordSpacing: wordSpacing,
@@ -5897,6 +5899,7 @@ class EditableTextState extends State<EditableText>
       (null, final double textScaleFactor) => TextScaler.linear(textScaleFactor),
       (null, null) => MediaQuery.textScalerOf(context),
     };
+    final FontWeight? fontWeight = MediaQuery.boldTextOf(context) ? FontWeight.bold : null;
     final double? lineHeightScaleFactor = MediaQuery.maybeLineHeightScaleFactorOverrideOf(context);
     final double? letterSpacing = MediaQuery.maybeLetterSpacingOverrideOf(context);
     final double? wordSpacing = MediaQuery.maybeWordSpacingOverrideOf(context);
@@ -6025,7 +6028,8 @@ class EditableTextState extends State<EditableText>
                                     startHandleLayerLink: _startHandleLayerLink,
                                     endHandleLayerLink: _endHandleLayerLink,
                                     inlineSpan:
-                                        _OverridingTextStyleTextSpanUtils.applyTextSpacingOverrides(
+                                        _OverridingTextStyleTextSpanUtils.applyTextStyleOverrides(
+                                          fontWeight: fontWeight,
                                           lineHeightScaleFactor: lineHeightScaleFactor,
                                           letterSpacing: letterSpacing,
                                           wordSpacing: wordSpacing,
@@ -7003,17 +7007,23 @@ class _EditableTextTapUpOutsideAction extends ContextAction<EditableTextTapUpOut
 // TODO(Renzo-Olivares): Remove after investigating a solution for overriding all
 // styles for children in an [InlineSpan] tree, see: https://github.com/flutter/flutter/issues/177952.
 class _OverridingTextStyleTextSpanUtils {
-  static TextSpan applyTextSpacingOverrides({
+  static TextSpan applyTextStyleOverrides({
+    FontWeight? fontWeight,
     double? lineHeightScaleFactor,
     double? letterSpacing,
     double? wordSpacing,
     required TextSpan textSpan,
   }) {
-    if (lineHeightScaleFactor == null && letterSpacing == null && wordSpacing == null) {
+    if ((fontWeight == null &&
+            lineHeightScaleFactor == null &&
+            letterSpacing == null &&
+            wordSpacing == null) ||
+        textSpan.runtimeType != TextSpan) {
       return textSpan;
     }
     return _applyTextStyleOverrides(
       TextStyle(
+        fontWeight: fontWeight,
         height: lineHeightScaleFactor,
         letterSpacing: letterSpacing,
         wordSpacing: wordSpacing,
