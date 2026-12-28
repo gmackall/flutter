@@ -691,10 +691,12 @@ class FakeResidentCompiler extends Fake implements ResidentCompiler {
     File? dartPluginRegistrant,
     Uri? nativeAssetsYaml,
     bool recompileRestart = false,
+    void Function()? onCompilationStarted,
   }) async {
     recompileCalled = true;
     receivedNativeAssetsYaml = nativeAssetsYaml;
     didSuppressErrors = suppressErrors;
+    onCompilationStarted?.call();
     return nextOutput ?? const CompilerOutput('foo.dill', 0, <Uri>[]);
   }
 

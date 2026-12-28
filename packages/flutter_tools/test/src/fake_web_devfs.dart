@@ -152,7 +152,9 @@ class FakeResidentCompiler extends Fake implements ResidentCompiler {
     File? dartPluginRegistrant,
     Uri? nativeAssetsYaml,
     bool recompileRestart = false,
+    void Function()? onCompilationStarted,
   }) async {
+    onCompilationStarted?.call();
     return output;
   }
 }

@@ -827,6 +827,14 @@ void main() {
       shaderCompiler: const FakeShaderCompiler(),
     );
     expect(report1.success, true);
+    final int initialProcessingBundleIndex = logger.messages.indexOf('Processing bundle.');
+    final int initialBundleProcessingDoneIndex = logger.messages.indexOf('Bundle processing done.');
+    final int initialCompileLibMainIndex = logger.messages.indexOf('<- compile lib/main.dart');
+    expect(initialProcessingBundleIndex, greaterThanOrEqualTo(0));
+    expect(initialBundleProcessingDoneIndex, greaterThanOrEqualTo(0));
+    expect(initialCompileLibMainIndex, greaterThanOrEqualTo(0));
+    expect(initialProcessingBundleIndex, greaterThan(initialCompileLibMainIndex));
+    expect(initialBundleProcessingDoneIndex, greaterThan(initialCompileLibMainIndex));
     logger.messages.clear();
 
     final UpdateFSReport report2 = await devFS.update(
@@ -850,8 +858,309 @@ void main() {
     expect(processingBundleIndex, greaterThanOrEqualTo(0));
     expect(bundleProcessingDoneIndex, greaterThanOrEqualTo(0));
     expect(compileLibMainIndex, greaterThanOrEqualTo(0));
+    final String boundaryKey = logger.messages[compileLibMainIndex].split(' ').last;
+    final int boundaryKeyIndex = logger.messages.indexOf('<- $boundaryKey');
+    expect(boundaryKeyIndex, greaterThan(compileLibMainIndex));
+    expect(processingBundleIndex, greaterThan(boundaryKeyIndex));
     expect(bundleProcessingDoneIndex, greaterThan(compileLibMainIndex));
   });
+
+  test('DevFS waits for compilation to start across async gaps before processing bundle', () async {
+    final FileSystem fileSystem = MemoryFileSystem.test();
+    fileSystem.file('lib/foo.txt.dill').createSync(recursive: true);
+    final fakeVmServiceHost = FakeVmServiceHost(
+      requests: <VmServiceExpectation>[createDevFSRequest],
+      httpAddress: Uri.parse('http://localhost'),
+    );
+    final devFS = DevFS(
+      fakeVmServiceHost.vmService,
+      'test',
+      fileSystem.currentDirectory,
+      buildMode: BuildMode.debug,
+      context: _TestDevFSContext(
+        artifacts: Artifacts.test(),
+        config: Config.test(),
+        fs: fileSystem,
+        logger: BufferLogger.test(),
+        os: FakeOperatingSystemUtils(),
+        processManager: FakeProcessManager.empty(),
+      ),
+      httpClient: FakeHttpClient.any(),
+    );
+    await devFS.create();
+
+    final startCompleter = Completer<void>();
+    final outputCompleter = Completer<CompilerOutput>();
+    final residentCompiler = FakeResidentCompiler()
+      ..compilationStartDelay = startCompleter.future
+      ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) => outputCompleter.future;
+    final bundle = _RecordingBundle();
+
+    final Future<UpdateFSReport> updateFuture = devFS.update(
+      mainUri: Uri.parse('lib/main.dart'),
+      generator: residentCompiler,
+      dillOutputPath: 'lib/foo.dill',
+      pathToReload: 'lib/foo.txt.dill',
+      trackWidgetCreation: false,
+      invalidatedFiles: <Uri>[],
+      packageConfig: PackageConfig.empty,
+      bundle: bundle,
+      shaderCompiler: const FakeShaderCompiler(),
+    );
+
+    await pumpEventQueue();
+    expect(bundle.entriesAccessed, isFalse);
+
+    startCompleter.complete();
+    await pumpEventQueue();
+    expect(bundle.entriesAccessed, isTrue);
+
+    outputCompleter.complete(const CompilerOutput('lib/foo.txt.dill', 0, <Uri>[]));
+    final UpdateFSReport report = await updateFuture;
+    expect(report.success, isTrue);
+  });
+
+  test(
+    'DevFS waits for resident compiler startup and stdin flush before processing bundle',
+    () async {
+      final FileSystem fileSystem = MemoryFileSystem.test();
+      fileSystem.file('lib/foo.txt.dill').createSync(recursive: true);
+      final fakeVmServiceHost = FakeVmServiceHost(
+        requests: <VmServiceExpectation>[createDevFSRequest],
+        httpAddress: Uri.parse('http://localhost'),
+      );
+      final logger = LoggingLogger();
+      final devFS = DevFS(
+        fakeVmServiceHost.vmService,
+        'test',
+        fileSystem.currentDirectory,
+        buildMode: BuildMode.debug,
+        context: _TestDevFSContext(
+          artifacts: Artifacts.test(),
+          config: Config.test(),
+          fs: fileSystem,
+          logger: logger,
+          os: FakeOperatingSystemUtils(),
+          processManager: FakeProcessManager.empty(),
+        ),
+        httpClient: FakeHttpClient.any(),
+      );
+      await devFS.create();
+
+      final startCompleter = Completer<void>();
+      final flushCompleter = Completer<void>();
+      final stdoutController = StreamController<List<int>>();
+      final frontendServerStdIn = _FlushGatedMemoryIOSink(flushCompleter.future);
+      final fakeProcessManager = _GatedProcessManager(
+        stdoutController.stream,
+        const Stream<List<int>>.empty(),
+        frontendServerStdIn,
+        startCompleter.future,
+      );
+      final residentCompiler = DefaultResidentCompiler(
+        'sdkroot',
+        logger: logger,
+        processManager: fakeProcessManager,
+        artifacts: Artifacts.test(),
+        platform: FakePlatform(),
+        fileSystem: fileSystem,
+        shutdownHooks: FakeShutdownHooks(),
+        config: Config.test(),
+        buildInfo: BuildInfo.debug,
+      );
+      final bundle = _RecordingBundle();
+
+      final Future<UpdateFSReport> updateFuture = devFS.update(
+        mainUri: Uri.parse('lib/main.dart'),
+        generator: residentCompiler,
+        dillOutputPath: 'lib/foo.dill',
+        pathToReload: 'lib/foo.txt.dill',
+        trackWidgetCreation: false,
+        invalidatedFiles: <Uri>[],
+        packageConfig: PackageConfig.empty,
+        bundle: bundle,
+        shaderCompiler: const FakeShaderCompiler(),
+      );
+
+      await pumpEventQueue();
+      expect(bundle.entriesAccessed, isFalse);
+
+      startCompleter.complete();
+      await pumpEventQueue();
+      expect(frontendServerStdIn.writes.map(utf8.decode).join(), 'compile lib/main.dart\n');
+      expect(bundle.entriesAccessed, isFalse);
+
+      flushCompleter.complete();
+      await pumpEventQueue();
+      expect(bundle.entriesAccessed, isTrue);
+
+      stdoutController.add(utf8.encode('result abc1\nabc1\nabc1 lib/foo.txt.dill 0\n'));
+      final UpdateFSReport report = await updateFuture;
+      expect(report.success, isTrue);
+      await stdoutController.close();
+    },
+  );
+
+  test('DevFS waits for queued incremental recompile before processing bundle', () async {
+    final FileSystem fileSystem = MemoryFileSystem.test();
+    fileSystem.file('lib/foo.txt.dill').createSync(recursive: true);
+    final fakeVmServiceHost = FakeVmServiceHost(
+      requests: <VmServiceExpectation>[createDevFSRequest],
+      httpAddress: Uri.parse('http://localhost'),
+    );
+    final logger = LoggingLogger();
+    final devFS = DevFS(
+      fakeVmServiceHost.vmService,
+      'test',
+      fileSystem.currentDirectory,
+      buildMode: BuildMode.debug,
+      context: _TestDevFSContext(
+        artifacts: Artifacts.test(),
+        config: Config.test(),
+        fs: fileSystem,
+        logger: logger,
+        os: FakeOperatingSystemUtils(),
+        processManager: FakeProcessManager.empty(),
+      ),
+      httpClient: FakeHttpClient.any(),
+    );
+    await devFS.create();
+
+    final stdoutController = StreamController<List<int>>();
+    final frontendServerStdIn = MemoryIOSink();
+    final fakeProcessManager = AnsweringFakeProcessManager(
+      stdoutController.stream,
+      const Stream<List<int>>.empty(),
+      frontendServerStdIn,
+    );
+    final residentCompiler = DefaultResidentCompiler(
+      'sdkroot',
+      logger: logger,
+      processManager: fakeProcessManager,
+      artifacts: Artifacts.test(),
+      platform: FakePlatform(),
+      fileSystem: fileSystem,
+      shutdownHooks: FakeShutdownHooks(),
+      config: Config.test(),
+      buildInfo: BuildInfo.debug,
+    );
+
+    final Future<CompilerOutput?> initialCompile = residentCompiler.recompile(
+      Uri.parse('lib/main.dart'),
+      null,
+      outputPath: 'lib/foo.dill',
+      packageConfig: PackageConfig.empty,
+    );
+    await pumpEventQueue();
+    stdoutController.add(utf8.encode('result abc1\nabc1\nabc1 lib/foo.txt.dill 0\n'));
+    await initialCompile;
+    frontendServerStdIn.clear();
+
+    // Keep an earlier request in-flight so the subsequent recompile is queued.
+    final Future<CompilerOutput?> rejectFuture = residentCompiler.reject();
+    await pumpEventQueue();
+    expect(frontendServerStdIn.getAndClear(), 'reject\n');
+
+    final bundle = _RecordingBundle();
+    final Future<UpdateFSReport> updateFuture = devFS.update(
+      mainUri: Uri.parse('lib/main.dart'),
+      generator: residentCompiler,
+      dillOutputPath: 'lib/foo.dill',
+      pathToReload: 'lib/foo.txt.dill',
+      trackWidgetCreation: false,
+      invalidatedFiles: <Uri>[Uri.parse('lib/main.dart')],
+      packageConfig: PackageConfig.empty,
+      bundle: bundle,
+      shaderCompiler: const FakeShaderCompiler(),
+    );
+
+    await pumpEventQueue();
+    expect(frontendServerStdIn.writes, isEmpty);
+    expect(bundle.entriesAccessed, isFalse);
+
+    stdoutController.add(utf8.encode('result r1\nr1\n'));
+    await rejectFuture;
+    await pumpEventQueue();
+
+    final String recompilePayload = frontendServerStdIn.getAndClear();
+    expect(recompilePayload, startsWith('recompile lib/main.dart '));
+    final String boundaryKey = recompilePayload.split('\n').first.split(' ').last;
+    expect(recompilePayload.trimRight(), endsWith('\n$boundaryKey'));
+    expect(bundle.entriesAccessed, isTrue);
+
+    stdoutController.add(utf8.encode('result abc2\nabc2\nabc2 lib/foo.txt.dill 0\n'));
+    final UpdateFSReport report = await updateFuture;
+    expect(report.success, isTrue);
+    await stdoutController.close();
+  });
+
+  test(
+    'DevFS does not hang when compiler finishes without invoking onCompilationStarted',
+    () async {
+      final FileSystem fileSystem = MemoryFileSystem.test();
+      fileSystem.file('lib/foo.txt.dill').createSync(recursive: true);
+      final fakeVmServiceHost = FakeVmServiceHost(
+        requests: <VmServiceExpectation>[createDevFSRequest],
+        httpAddress: Uri.parse('http://localhost'),
+      );
+      final devFS = DevFS(
+        fakeVmServiceHost.vmService,
+        'test',
+        fileSystem.currentDirectory,
+        buildMode: BuildMode.debug,
+        context: _TestDevFSContext(
+          artifacts: Artifacts.test(),
+          config: Config.test(),
+          fs: fileSystem,
+          logger: BufferLogger.test(),
+          os: FakeOperatingSystemUtils(),
+          processManager: FakeProcessManager.empty(),
+        ),
+        httpClient: FakeHttpClient.any(),
+      );
+      await devFS.create();
+
+      final residentCompiler = FakeResidentCompiler()
+        ..notifyCompilationStarted = false
+        ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) async {
+          return const CompilerOutput('lib/foo.txt.dill', 0, <Uri>[]);
+        };
+      final bundle = _RecordingBundle();
+      final UpdateFSReport report = await devFS.update(
+        mainUri: Uri.parse('lib/main.dart'),
+        generator: residentCompiler,
+        dillOutputPath: 'lib/foo.dill',
+        pathToReload: 'lib/foo.txt.dill',
+        trackWidgetCreation: false,
+        invalidatedFiles: <Uri>[],
+        packageConfig: PackageConfig.empty,
+        bundle: bundle,
+        shaderCompiler: const FakeShaderCompiler(),
+      );
+      expect(report.success, isTrue);
+      expect(bundle.entriesAccessed, isTrue);
+
+      final failingCompiler = FakeResidentCompiler()
+        ..notifyCompilationStarted = false
+        ..onRecompile = (Uri mainUri, List<Uri>? invalidatedFiles) async {
+          throw StateError('compile failed');
+        };
+      await expectLater(
+        devFS.update(
+          mainUri: Uri.parse('lib/main.dart'),
+          generator: failingCompiler,
+          dillOutputPath: 'lib/foo.dill',
+          pathToReload: 'lib/foo.txt.dill',
+          trackWidgetCreation: false,
+          invalidatedFiles: <Uri>[],
+          packageConfig: PackageConfig.empty,
+          bundle: FakeBundle(),
+          shaderCompiler: const FakeShaderCompiler(),
+        ),
+        throwsStateError,
+      );
+    },
+  );
 
   group('Shader compilation', () {
     test('DevFS recompiles shaders', () async {
@@ -1295,6 +1604,8 @@ class DelayedFakeShaderCompiler implements DevelopmentShaderCompiler {
 
 class FakeResidentCompiler extends Fake implements ResidentCompiler {
   Future<CompilerOutput> Function(Uri mainUri, List<Uri>? invalidatedFiles)? onRecompile;
+  Future<void>? compilationStartDelay;
+  bool notifyCompilationStarted = true;
 
   @override
   Future<CompilerOutput> recompile(
@@ -1309,9 +1620,65 @@ class FakeResidentCompiler extends Fake implements ResidentCompiler {
     File? dartPluginRegistrant,
     Uri? nativeAssetsYaml,
     bool recompileRestart = false,
+    void Function()? onCompilationStarted,
   }) {
+    if (notifyCompilationStarted) {
+      if (compilationStartDelay case final Future<void> delay) {
+        unawaited(delay.then((_) => onCompilationStarted?.call()));
+      } else {
+        onCompilationStarted?.call();
+      }
+    }
     return onRecompile?.call(mainUri, invalidatedFiles) ??
         Future<CompilerOutput>.value(const CompilerOutput('', 1, <Uri>[]));
+  }
+}
+
+class _RecordingBundle extends FakeBundle {
+  bool entriesAccessed = false;
+
+  @override
+  Map<String, AssetBundleEntry> get entries {
+    entriesAccessed = true;
+    return super.entries;
+  }
+}
+
+class _FlushGatedMemoryIOSink extends MemoryIOSink {
+  _FlushGatedMemoryIOSink(this._flushGate);
+
+  final Future<void> _flushGate;
+
+  @override
+  Future<void> flush() async {
+    await _flushGate;
+    await super.flush();
+  }
+}
+
+class _GatedProcessManager extends AnsweringFakeProcessManager {
+  _GatedProcessManager(super.stdout, super.stderr, super.stdin, this._startGate);
+
+  final Future<void> _startGate;
+
+  @override
+  Future<Process> start(
+    List<Object> command, {
+    String? workingDirectory,
+    Map<String, String>? environment,
+    bool includeParentEnvironment = true,
+    bool runInShell = false,
+    ProcessStartMode mode = ProcessStartMode.normal,
+  }) async {
+    await _startGate;
+    return super.start(
+      command,
+      workingDirectory: workingDirectory,
+      environment: environment,
+      includeParentEnvironment: includeParentEnvironment,
+      runInShell: runInShell,
+      mode: mode,
+    );
   }
 }
 

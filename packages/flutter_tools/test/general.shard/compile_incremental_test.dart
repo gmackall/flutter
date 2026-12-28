@@ -438,6 +438,7 @@ void main() {
       // is created in this zone so that its write errors are reported here.
       final errors = <Object>[];
       final compileDone = Completer<void>();
+      var startedCount = 0;
       unawaited(
         runZonedGuarded(() async {
           fakeProcessManager.addCommand(
@@ -466,6 +467,7 @@ void main() {
               fs: MemoryFileSystem.test(),
               projectRootPath: '',
               nativeAssetsYaml: nativeAssetsYaml,
+              onCompilationStarted: () => startedCount++,
             );
           } finally {
             compileDone.complete();
@@ -494,9 +496,77 @@ void main() {
       );
       expect(testLogger.traceText, isNot(contains('<- native-assets')));
       expect(testLogger.traceText, isNot(contains('<- compile')));
+      expect(startedCount, 0);
       expect(fakeProcessManager, hasNoRemainingExpectations);
     });
   }
+
+  test('onCompilationStarted fires once each compile or recompile request is sent', () async {
+    final serverExit = Completer<void>();
+    fakeProcessManager.addCommand(
+      FakeCommand(
+        command: const <String>[
+          ...frontendServerCommand,
+          '--initialize-from-dill',
+          expectedCachePath,
+          '--verbosity=error',
+        ],
+        stdin: frontendServerStdIn,
+        stdout: 'result def\ndef\ndef /path/to/main.dart.dill 0\n',
+        completer: serverExit,
+        outputFollowsExit: true,
+      ),
+    );
+
+    final initialStarted = Completer<void>();
+    var initialStartedCount = 0;
+    final Future<CompilerOutput?> initialOutput = generator.recompile(
+      Uri.parse('/path/to/main.dart'),
+      null,
+      outputPath: '/build/',
+      packageConfig: PackageConfig.empty,
+      fs: MemoryFileSystem.test(),
+      projectRootPath: '',
+      onCompilationStarted: () {
+        initialStartedCount++;
+        initialStarted.complete();
+      },
+    );
+    await initialStarted.future;
+    expect(initialStartedCount, 1);
+    expect(frontendServerStdIn.getAndClear(), 'compile /path/to/main.dart\n');
+    expect(generatorStdoutHandler.compilerOutput!.isCompleted, isFalse);
+
+    LineSplitter.split('result abc\nabc\nabc /path/to/main.dart.dill 0')
+        .forEach(generatorStdoutHandler.handler);
+    expect((await initialOutput)?.outputFilename, '/path/to/main.dart.dill');
+
+    final recompileStarted = Completer<void>();
+    var recompileStartedCount = 0;
+    final Future<CompilerOutput?> recompileOutput = generator.recompile(
+      Uri.parse('/path/to/main.dart'),
+      <Uri>[Uri.parse('/path/to/main.dart')],
+      outputPath: '/build/',
+      packageConfig: PackageConfig.empty,
+      fs: MemoryFileSystem.test(),
+      projectRootPath: '',
+      onCompilationStarted: () {
+        recompileStartedCount++;
+        recompileStarted.complete();
+      },
+    );
+    await recompileStarted.future;
+    expect(recompileStartedCount, 1);
+    final String recompilePayload = frontendServerStdIn.getAndClear();
+    expect(recompilePayload, startsWith('recompile /path/to/main.dart '));
+    final String boundaryKey = recompilePayload.split('\n').first.split(' ').last;
+    expect(recompilePayload.trimRight(), endsWith('\n$boundaryKey'));
+    expect(generatorStdoutHandler.compilerOutput!.isCompleted, isFalse);
+
+    serverExit.complete();
+    expect((await recompileOutput)?.outputFilename, '/path/to/main.dart.dill');
+    expect(fakeProcessManager, hasNoRemainingExpectations);
+  });
 
   test('incremental compile and recompile', () async {
     final completer = Completer<void>();
