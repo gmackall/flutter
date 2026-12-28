@@ -6,9 +6,11 @@ import 'dart:collection';
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:leak_tracker/leak_tracker.dart';
 
 import 'button_tester.dart';
 import 'editable_text_tester.dart';
@@ -1168,6 +1170,297 @@ void main() {
       await tester.pumpAndSettle();
       expect(secondaryAnimationPageOne.parent, kAlwaysDismissedAnimation);
       expect(trainHopper2.currentTrain, isNull); // Has been disposed.
+    });
+
+    testWidgets(
+      'removed non-topmost page route is not retained by top route',
+      (WidgetTester tester) async {
+        // Regression test for https://github.com/flutter/flutter/issues/151808.
+        final navigator = GlobalKey<NavigatorState>();
+        final weakRoutes = <WeakReference<Route<void>>>[];
+        final weakPages = <WeakReference<Page<void>>>[];
+        final weakChildren = <WeakReference<Widget>>[];
+        var showMiddle = true;
+        var buildCount = 0;
+
+        late PageRoute<void> bottomRoute;
+        late PageRoute<void> topRoute;
+
+        Page<void> createMiddlePage(int index) {
+          final Widget child = Text('Middle $index');
+          final Page<void> page = _TestPage(
+            key: const ValueKey<String>('middle'),
+            child: child,
+            onCreateRoute: (Route<void> route) {
+              weakRoutes.add(WeakReference<Route<void>>(route));
+            },
+          );
+          weakChildren.add(WeakReference<Widget>(child));
+          weakPages.add(WeakReference<Page<void>>(page));
+          return page;
+        }
+
+        Widget buildApp() {
+          buildCount += 1;
+          return Directionality(
+            textDirection: TextDirection.ltr,
+            child: Navigator(
+              key: navigator,
+              pages: <Page<void>>[
+                _TestPage(
+                  key: const ValueKey<String>('bottom'),
+                  onCreateRoute: (Route<void> route) => bottomRoute = route as PageRoute<void>,
+                  child: const Text('Bottom'),
+                ),
+                if (showMiddle) createMiddlePage(buildCount),
+                _TestPage(
+                  key: const ValueKey<String>('top'),
+                  onCreateRoute: (Route<void> route) => topRoute = route as PageRoute<void>,
+                  child: const Text('Top'),
+                ),
+              ],
+              onDidRemovePage: (Page<Object?> page) {},
+            ),
+          );
+        }
+
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+
+        final secondaryAnimationBottom =
+            (bottomRoute.secondaryAnimation! as ProxyAnimation).parent! as ProxyAnimation;
+        final animationProxyTop = topRoute.animation! as ProxyAnimation;
+
+        // Remove the initial middle page, then repeatedly add and remove it
+        // while the top page remains active.
+        for (var i = 0; i < 5; i += 1) {
+          showMiddle = false;
+          await tester.pumpWidget(buildApp());
+          await tester.pumpAndSettle();
+
+          showMiddle = true;
+          await tester.pumpWidget(buildApp());
+          await tester.pumpAndSettle();
+        }
+        showMiddle = false;
+        await tester.pumpWidget(buildApp());
+        await tester.pumpAndSettle();
+
+        expect(weakRoutes, hasLength(6));
+        expect(secondaryAnimationBottom.parent, animationProxyTop.parent);
+
+        await tester.runAsync<void>(() => forceGC(fullGcCycles: 5));
+
+        expect(weakRoutes.where((WeakReference<Route<void>> ref) => ref.target != null), isEmpty);
+        expect(weakPages.where((WeakReference<Page<void>> ref) => ref.target != null), isEmpty);
+        expect(weakChildren.where((WeakReference<Widget> ref) => ref.target != null), isEmpty);
+
+        // Popping the top route still resets the bottom route's secondary animation.
+        navigator.currentState!.pop();
+        await tester.pumpAndSettle();
+        expect(secondaryAnimationBottom.parent, kAlwaysDismissedAnimation);
+      },
+      skip: kIsWeb || kReleaseMode, // [intended] forceGC does not work on web or in release mode.
+    );
+
+    testWidgets(
+      'removed non-topmost imperative route is not retained by top route',
+      (WidgetTester tester) async {
+        // Regression test for https://github.com/flutter/flutter/issues/151808.
+        final navigator = GlobalKey<NavigatorState>();
+        final weakRoutes = <WeakReference<Route<void>>>[];
+
+        await tester.pumpWidget(TestWidgetsApp(navigatorKey: navigator, home: const Text('home')));
+
+        final topRoute = PageRouteBuilder<void>(pageBuilder: (_, _, _) => const Text('Top'));
+        navigator.currentState!.push(topRoute);
+        await tester.pumpAndSettle();
+
+        void replaceBelowTop(int index) {
+          final route = PageRouteBuilder<void>(pageBuilder: (_, _, _) => Text('Middle $index'));
+          weakRoutes.add(WeakReference<Route<void>>(route));
+          navigator.currentState!.replaceRouteBelow(anchorRoute: topRoute, newRoute: route);
+        }
+
+        for (var i = 0; i < 3; i += 1) {
+          replaceBelowTop(i);
+          await tester.pumpAndSettle();
+        }
+        navigator.currentState!.replaceRouteBelow(
+          anchorRoute: topRoute,
+          newRoute: PageRouteBuilder<void>(pageBuilder: (_, _, _) => const Text('Final Below')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.runAsync<void>(() => forceGC(fullGcCycles: 5));
+
+        expect(weakRoutes.where((WeakReference<Route<void>> ref) => ref.target != null), isEmpty);
+      },
+      skip: kIsWeb || kReleaseMode, // [intended] forceGC does not work on web or in release mode.
+    );
+
+    testWidgets('disposing non-topmost route detaches secondary animation from top route', (
+      WidgetTester tester,
+    ) async {
+      // Regression test for https://github.com/flutter/flutter/issues/151808.
+      final navigator = GlobalKey<NavigatorState>();
+      var showMiddle = true;
+      late PageRoute<void> bottomRoute;
+      late PageRoute<void> middleRoute;
+      late PageRoute<void> topRoute;
+
+      Widget buildApp() {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Navigator(
+            key: navigator,
+            pages: <Page<void>>[
+              _TestPage(
+                key: const ValueKey<String>('bottom'),
+                onCreateRoute: (Route<void> route) => bottomRoute = route as PageRoute<void>,
+                child: const Text('Bottom'),
+              ),
+              if (showMiddle)
+                _TestPage(
+                  key: const ValueKey<String>('middle'),
+                  onCreateRoute: (Route<void> route) => middleRoute = route as PageRoute<void>,
+                  child: const Text('Middle'),
+                ),
+              _TestPage(
+                key: const ValueKey<String>('top'),
+                onCreateRoute: (Route<void> route) => topRoute = route as PageRoute<void>,
+                child: const Text('Top'),
+              ),
+            ],
+            onDidRemovePage: (Page<Object?> page) {},
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildApp());
+      await tester.pumpAndSettle();
+
+      final secondaryBottom =
+          (bottomRoute.secondaryAnimation! as ProxyAnimation).parent! as ProxyAnimation;
+      final secondaryMiddle =
+          (middleRoute.secondaryAnimation! as ProxyAnimation).parent! as ProxyAnimation;
+      final Animation<double>? topAnimation = (topRoute.animation! as ProxyAnimation).parent;
+      expect(secondaryMiddle.parent, topAnimation);
+
+      var middleNotifications = 0;
+      void onMiddleSecondaryChanged() {
+        middleNotifications += 1;
+      }
+
+      middleRoute.secondaryAnimation!.addListener(onMiddleSecondaryChanged);
+      addTearDown(() => middleRoute.secondaryAnimation!.removeListener(onMiddleSecondaryChanged));
+
+      // Remove the middle route while the top route remains mounted.
+      var middleCompleted = false;
+      middleRoute.completed.then((_) => middleCompleted = true);
+      showMiddle = false;
+      await tester.pumpWidget(buildApp());
+      await tester.pumpAndSettle();
+
+      expect(middleCompleted, isTrue);
+      expect(secondaryMiddle.parent, isNull);
+      expect(middleRoute.secondaryAnimation!.value, 1.0);
+      expect(secondaryBottom.parent, topAnimation);
+
+      // Popping and disposing the top route must not notify the disposed middle
+      // route's secondary animation, while still resetting the bottom route's.
+      middleNotifications = 0;
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+
+      expect(middleNotifications, 0);
+      expect(secondaryBottom.parent, kAlwaysDismissedAnimation);
+    });
+
+    testWidgets('unmounting navigator while train hopping disposes TrainHoppingAnimation', (
+      WidgetTester tester,
+    ) async {
+      final navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(TestWidgetsApp(navigatorKey: navigator, home: const Text('home')));
+
+      final bottomRoute = PageRouteBuilder<void>(pageBuilder: (_, _, _) => const Text('Bottom'));
+      final firstTopRoute = PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 500),
+        pageBuilder: (_, _, _) => const Text('First Top'),
+      );
+      final secondTopRoute = PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 200),
+        pageBuilder: (_, _, _) => const Text('Second Top'),
+      );
+
+      navigator.currentState!.push(bottomRoute);
+      await tester.pumpAndSettle();
+      navigator.currentState!.push(firstTopRoute);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      navigator.currentState!.pushReplacement(secondTopRoute);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+
+      final secondaryBottom =
+          (bottomRoute.secondaryAnimation! as ProxyAnimation).parent! as ProxyAnimation;
+      expect(secondaryBottom.parent, isA<TrainHoppingAnimation>());
+      final trainHopper = secondaryBottom.parent! as TrainHoppingAnimation;
+
+      // Unmount the navigator while all routes are stacked and train hopping.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+
+      expect(trainHopper.currentTrain, isNull);
+      expect(secondaryBottom.parent, isNull);
+    });
+
+    testWidgets('removing next route mid train hop cleans up train hopping remover', (
+      WidgetTester tester,
+    ) async {
+      final navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(TestWidgetsApp(navigatorKey: navigator, home: const Text('home')));
+
+      final bottomRoute = PageRouteBuilder<void>(pageBuilder: (_, _, _) => const Text('Bottom'));
+      final firstTopRoute = PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 500),
+        pageBuilder: (_, _, _) => const Text('First Top'),
+      );
+      final secondTopRoute = PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 200),
+        pageBuilder: (_, _, _) => const Text('Second Top'),
+      );
+
+      navigator.currentState!.push(bottomRoute);
+      await tester.pumpAndSettle();
+      navigator.currentState!.push(firstTopRoute);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      navigator.currentState!.pushReplacement(secondTopRoute);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+
+      final secondaryBottom =
+          (bottomRoute.secondaryAnimation! as ProxyAnimation).parent! as ProxyAnimation;
+      expect(secondaryBottom.parent, isA<TrainHoppingAnimation>());
+      final trainHopper = secondaryBottom.parent! as TrainHoppingAnimation;
+
+      // Directly remove the replacement route mid-transition, then push another
+      // route to verify the old train hopper is disposed cleanly without
+      // double-disposal.
+      navigator.currentState!.removeRoute(secondTopRoute);
+      await tester.pumpAndSettle();
+      expect(trainHopper.currentTrain, isNull);
+      expect(secondaryBottom.parent, kAlwaysDismissedAnimation);
+
+      final thirdTopRoute = PageRouteBuilder<void>(pageBuilder: (_, _, _) => const Text('Third'));
+      navigator.currentState!.push(thirdTopRoute);
+      await tester.pumpAndSettle();
+      expect(secondaryBottom.parent, (thirdTopRoute.animation! as ProxyAnimation).parent);
+
+      // Unmounting stacked routes while top animation is at 1.0 does not throw.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
     });
 
     testWidgets('secondary animation is triggered when pop initial route', (
@@ -3414,4 +3707,18 @@ class _TestRouteAwareWidgetState extends State<_TestRouteAwareWidget> with Route
   void didPopNext() => widget.onEvent('didPopNext');
   @override
   Widget build(BuildContext context) => const SizedBox();
+}
+
+class _TestPage extends Page<void> {
+  const _TestPage({super.key, required this.child, this.onCreateRoute});
+
+  final Widget child;
+  final ValueChanged<Route<void>>? onCreateRoute;
+
+  @override
+  Route<void> createRoute(BuildContext context) {
+    final route = PageRouteBuilder<void>(settings: this, pageBuilder: (_, _, _) => child);
+    onCreateRoute?.call(route);
+    return route;
+  }
 }
