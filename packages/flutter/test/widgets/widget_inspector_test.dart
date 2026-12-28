@@ -1609,6 +1609,110 @@ class _TestWidgetInspectorService extends TestWidgetInspectorService {
       skip: !WidgetInspectorService.instance.isWidgetCreationTracked(),
     );
 
+    testWidgets('test transformDebugCreator handles deferred error from deactivated widget', (
+      WidgetTester tester,
+    ) async {
+      // Regression test for https://github.com/flutter/flutter/issues/44485.
+      final FlutterExceptionHandler? oldOnError = FlutterError.onError;
+      final DebugPrintCallback oldDebugPrint = debugPrint;
+      final reportedErrors = <FlutterErrorDetails>[];
+      debugPrint = (String? message, {int? wrapWidth}) {};
+      FlutterError.onError = (FlutterErrorDetails details) {
+        reportedErrors.add(details);
+        if (reportedErrors.length == 2) {
+          FlutterError.dumpErrorToConsole(reportedErrors.first, forceReport: true);
+        }
+      };
+      try {
+        await tester.pumpWidget(const Text('tight'));
+        await tester.pumpWidget(const SizedBox(child: Text('loose')));
+      } finally {
+        FlutterError.onError = oldOnError;
+        debugPrint = oldDebugPrint;
+      }
+      expect(reportedErrors.length, 2);
+      expect(reportedErrors[0].exception, isFlutterError);
+      expect(reportedErrors[0].exception.toString(), contains('No Directionality widget found.'));
+      expect(reportedErrors[1].exception, isFlutterError);
+      expect(reportedErrors[1].exception.toString(), contains('No Directionality widget found.'));
+    });
+
+    testWidgets(
+      'test transformDebugCreator handles inactive, defunct, and unmounted elements',
+      (WidgetTester tester) async {
+        setupDefaultPubRootDirectory(service);
+
+        await tester.pumpWidget(
+          const Directionality(textDirection: TextDirection.ltr, child: Text('a')),
+        );
+        final Element textElement = find.text('a').evaluate().single;
+        final Element richTextElement = find.byType(RichText).evaluate().single;
+        expect(debugIsLocalCreationLocation(textElement), isTrue);
+        expect(debugIsLocalCreationLocation(richTextElement), isFalse);
+
+        List<DiagnosticsNode> transform(Element element) {
+          final builder = DiagnosticPropertiesBuilder();
+          builder.add(DiagnosticsDebugCreator(DebugCreator(element)));
+          return List<DiagnosticsNode>.of(debugTransformDebugCreator(builder.properties));
+        }
+
+        void expectRelevantTextWidget(List<DiagnosticsNode> nodes) {
+          expect(nodes, hasLength(2));
+          expect(nodes[0], isA<DiagnosticsBlock>());
+          expect(nodes[1], isA<ErrorSpacer>());
+          final List<DiagnosticsNode> children = nodes[0].getChildren();
+          expect(children, hasLength(1));
+          expect(children.single, isA<ErrorDescription>());
+          final String description = (children.single as ErrorDescription).valueToString();
+          expect(description, startsWith('Text '));
+          expect(description, contains('widget_inspector_test.dart'));
+        }
+
+        // Active non-local descendant resolves to its local ancestor.
+        expectRelevantTextWidget(transform(richTextElement));
+
+        // Inactive non-local descendant inside a deactivated subtree still
+        // resolves to its local ancestor without asserting it is active.
+        var checkedInactive = false;
+        late List<DiagnosticsNode> inactiveNodes;
+        await tester.pumpWidget(
+          Builder(
+            builder: (BuildContext context) {
+              if (!checkedInactive) {
+                checkedInactive = true;
+                expect(richTextElement.debugIsActive, isFalse);
+                expect(richTextElement.debugIsDefunct, isFalse);
+                inactiveNodes = transform(richTextElement);
+              }
+              return const SizedBox();
+            },
+          ),
+        );
+        expect(checkedInactive, isTrue);
+        expectRelevantTextWidget(inactiveNodes);
+
+        // Defunct elements return no nodes without throwing, even when the
+        // widget was originally created in the local project.
+        expect(textElement.debugIsDefunct, isTrue);
+        expect(richTextElement.debugIsDefunct, isTrue);
+        expect(transform(textElement), isEmpty);
+        expect(transform(richTextElement), isEmpty);
+
+        // Unmounted (initial) non-local element returns no nodes without throwing.
+        service.resetPubRootDirectories();
+        final Element initialElement = const SizedBox().createElement();
+        expect(initialElement.debugIsActive, isFalse);
+        expect(initialElement.debugIsDefunct, isFalse);
+        expect(debugIsLocalCreationLocation(initialElement), isFalse);
+        expect(transform(initialElement), isEmpty);
+
+        // Flush any microtask that _parseDiagnosticsNode would schedule on error.
+        await tester.pump();
+      },
+      // [intended] Test requires --track-widget-creation flag.
+      skip: !WidgetInspectorService.instance.isWidgetCreationTracked(),
+    );
+
     // TODO(CoderDake): Clean up pubRootDirectory tests https://github.com/flutter/flutter/issues/107186
     group('pubRootDirectory', () {
       const directoryA = '/a/b/c';
