@@ -68,6 +68,164 @@ void main() {
     );
   });
 
+  testWidgets('Text.rich respects MediaQueryData.boldText on TextSpan with custom fontWeight', (
+    WidgetTester tester,
+  ) async {
+    final recognizer = TapGestureRecognizer();
+    addTearDown(recognizer.dispose);
+    const locale = Locale('en');
+
+    Widget buildWidget({required bool boldText}) {
+      return MediaQuery(
+        data: MediaQueryData(boldText: boldText),
+        child: Center(
+          child: Text.rich(
+            TextSpan(
+              text: 'Hello ',
+              style: const TextStyle(fontWeight: FontWeight.normal, color: kRed),
+              recognizer: recognizer,
+              semanticsLabel: 'hello',
+              semanticsIdentifier: 'hello-id',
+              locale: locale,
+              spellOut: true,
+              children: const <InlineSpan>[
+                TextSpan(
+                  text: 'world',
+                  style: TextStyle(inherit: false, fontWeight: FontWeight.w200),
+                ),
+                TextSpan(text: '!'),
+              ],
+            ),
+            textDirection: TextDirection.ltr,
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildWidget(boldText: true));
+
+    RichText richText = tester.firstWidget(find.byType(RichText));
+    var rootSpan = richText.text as TextSpan;
+    var outerSpan = rootSpan.children!.single as TextSpan;
+    var nestedSpan = outerSpan.children![0] as TextSpan;
+    var unstyledSpan = outerSpan.children![1] as TextSpan;
+
+    expect(rootSpan.style?.fontWeight, FontWeight.bold);
+    expect(outerSpan.style?.fontWeight, FontWeight.bold);
+    expect(outerSpan.style?.color, kRed);
+    expect(outerSpan.recognizer, recognizer);
+    expect(outerSpan.mouseCursor, SystemMouseCursors.click);
+    expect(outerSpan.semanticsLabel, 'hello');
+    expect(outerSpan.semanticsIdentifier, 'hello-id');
+    expect(outerSpan.locale, locale);
+    expect(outerSpan.spellOut, isTrue);
+    expect(nestedSpan.style?.fontWeight, FontWeight.bold);
+    expect(nestedSpan.style?.inherit, isFalse);
+    expect(unstyledSpan.style?.fontWeight, FontWeight.bold);
+
+    await tester.pumpWidget(buildWidget(boldText: false));
+
+    richText = tester.firstWidget(find.byType(RichText));
+    rootSpan = richText.text as TextSpan;
+    outerSpan = rootSpan.children!.single as TextSpan;
+    nestedSpan = outerSpan.children![0] as TextSpan;
+    unstyledSpan = outerSpan.children![1] as TextSpan;
+
+    expect(rootSpan.style?.fontWeight, isNull);
+    expect(outerSpan.style?.fontWeight, FontWeight.normal);
+    expect(nestedSpan.style?.fontWeight, FontWeight.w200);
+    expect(nestedSpan.style?.inherit, isFalse);
+    expect(unstyledSpan.style, isNull);
+  });
+
+  testWidgets(
+    'Text.rich combines MediaQueryData.boldText with text spacing overrides and preserves non-TextSpan spans',
+    (WidgetTester tester) async {
+      const customSpan = _CustomTextSpan(
+        text: 'custom',
+        style: TextStyle(fontWeight: FontWeight.w300),
+      );
+      await tester.pumpWidget(
+        const MediaQuery(
+          data: MediaQueryData(
+            boldText: true,
+            lineHeightScaleFactorOverride: 2.0,
+            letterSpacingOverride: 1.5,
+            wordSpacingOverride: 3.0,
+          ),
+          child: Center(
+            child: Text.rich(
+              TextSpan(
+                text: 'Hello ',
+                style: TextStyle(
+                  fontWeight: FontWeight.normal,
+                  height: 1.0,
+                  letterSpacing: 0.5,
+                  wordSpacing: 0.5,
+                ),
+                children: <InlineSpan>[
+                  WidgetSpan(
+                    child: Text(
+                      'inline',
+                      style: TextStyle(fontWeight: FontWeight.w300),
+                      textDirection: TextDirection.ltr,
+                    ),
+                  ),
+                  customSpan,
+                ],
+              ),
+              textDirection: TextDirection.ltr,
+            ),
+          ),
+        ),
+      );
+
+      final RichText outerRichText = tester.firstWidget(find.byType(RichText));
+      final rootSpan = outerRichText.text as TextSpan;
+      final outerSpan = rootSpan.children!.single as TextSpan;
+      expect(outerSpan.style?.fontWeight, FontWeight.bold);
+      expect(outerSpan.style?.height, 2.0);
+      expect(outerSpan.style?.letterSpacing, 1.5);
+      expect(outerSpan.style?.wordSpacing, 3.0);
+      expect(outerSpan.children![0], isA<WidgetSpan>());
+      expect(outerSpan.children![1], same(customSpan));
+
+      final RichText inlineRichText = tester.widget<RichText>(find.byType(RichText).last);
+      expect(inlineRichText.text.style?.fontWeight, FontWeight.bold);
+    },
+  );
+
+  testWidgets('Text respects MediaQueryData.boldText with inherit: false and RichText ignores it', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(boldText: true),
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: Column(
+            children: <Widget>[
+              const Text('Plain', style: TextStyle(inherit: false, fontWeight: FontWeight.w300)),
+              RichText(
+                text: const TextSpan(
+                  text: 'Raw',
+                  style: TextStyle(fontWeight: FontWeight.normal),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    final RichText plainRichText = tester.widget<RichText>(find.byType(RichText).first);
+    expect(plainRichText.text.style?.fontWeight, FontWeight.bold);
+    expect(plainRichText.text.style?.inherit, isFalse);
+
+    final RichText rawRichText = tester.widget<RichText>(find.byType(RichText).last);
+    expect(rawRichText.text.style?.fontWeight, FontWeight.normal);
+  });
+
   testWidgets(
     'Text respects MediaQueryData.lineHeightScaleFactorOverride, MediaQueryData.letterSpacingOverride, and MediaQueryData.wordSpacingOverride',
     (WidgetTester tester) async {
@@ -1969,6 +2127,10 @@ void main() {
     final RenderObject child = tester.renderObject(find.byKey(childKey));
     expect(renderObject.describeApproximatePaintClip(child), isNull);
   });
+}
+
+class _CustomTextSpan extends TextSpan {
+  const _CustomTextSpan({super.text, super.style});
 }
 
 Future<void> _pumpTextWidget({

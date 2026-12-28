@@ -17730,6 +17730,140 @@ void main() {
     expect(state.buildTextSpan().style!.fontWeight, FontWeight.bold);
   });
 
+  testWidgets('EditableText respects MediaQuery.boldText on nested TextSpans', (
+    WidgetTester tester,
+  ) async {
+    final customController = _StyledSpanTextEditingController(
+      text: 'foo',
+      spanBuilder: (TextStyle? style, String text) {
+        return TextSpan(
+          style: style,
+          children: <InlineSpan>[
+            TextSpan(
+              text: text,
+              style: const TextStyle(fontWeight: FontWeight.normal, color: Colors.red),
+            ),
+          ],
+        );
+      },
+    );
+    addTearDown(customController.dispose);
+
+    Widget buildWidget({required bool boldText}) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: MediaQueryData(boldText: boldText),
+          child: EditableText(
+            controller: customController,
+            focusNode: focusNode,
+            style: const TextStyle(fontWeight: FontWeight.normal),
+            cursorColor: Colors.red,
+            backgroundCursorColor: Colors.green,
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildWidget(boldText: true));
+
+    RenderEditable renderEditable = findRenderEditable(tester);
+    var rootSpan = renderEditable.text! as TextSpan;
+    var childSpan = rootSpan.children!.single as TextSpan;
+    expect(rootSpan.style?.fontWeight, FontWeight.bold);
+    expect(childSpan.style?.fontWeight, FontWeight.bold);
+    expect(childSpan.style?.color, Colors.red);
+
+    await tester.pumpWidget(buildWidget(boldText: false));
+
+    renderEditable = findRenderEditable(tester);
+    rootSpan = renderEditable.text! as TextSpan;
+    childSpan = rootSpan.children!.single as TextSpan;
+    expect(rootSpan.style?.fontWeight, FontWeight.normal);
+    expect(childSpan.style?.fontWeight, FontWeight.normal);
+  });
+
+  testWidgets('EditableText preserves custom TextSpan subclass when MediaQuery.boldText is true', (
+    WidgetTester tester,
+  ) async {
+    final customController = _StyledSpanTextEditingController(
+      text: 'foo',
+      spanBuilder: (TextStyle? style, String text) => _CustomTextSpan(text: text, style: style),
+    );
+    addTearDown(customController.dispose);
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: const MediaQueryData(boldText: true),
+          child: EditableText(
+            controller: customController,
+            focusNode: focusNode,
+            style: const TextStyle(fontWeight: FontWeight.normal),
+            cursorColor: Colors.red,
+            backgroundCursorColor: Colors.green,
+          ),
+        ),
+      ),
+    );
+
+    final RenderEditable renderEditable = findRenderEditable(tester);
+    expect(renderEditable.text, isA<_CustomTextSpan>());
+    expect(renderEditable.text!.style?.fontWeight, FontWeight.bold);
+  });
+
+  testWidgets('EditableText preserves MediaQuery.boldText after spell check updates span', (
+    WidgetTester tester,
+  ) async {
+    tester.binding.platformDispatcher.nativeSpellCheckServiceDefinedTestValue = true;
+    addTearDown(tester.binding.platformDispatcher.clearNativeSpellCheckServiceDefined);
+
+    final fakeSpellCheckService = FakeSpellCheckService(
+      suggestionSpansByText: const <String, List<SuggestionSpan>>{
+        'helo ': <SuggestionSpan>[
+          SuggestionSpan(TextRange(start: 0, end: 4), <String>['hello']),
+        ],
+      },
+    );
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(boldText: true),
+        child: TestWidgetsApp(
+          home: EditableText(
+            controller: controller,
+            focusNode: focusNode,
+            style: const TextStyle(fontWeight: FontWeight.normal),
+            cursorColor: Colors.red,
+            backgroundCursorColor: Colors.green,
+            spellCheckConfiguration: SpellCheckConfiguration(
+              spellCheckService: fakeSpellCheckService,
+              misspelledTextStyle: const TextStyle(
+                fontWeight: FontWeight.w200,
+                decoration: TextDecoration.underline,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byType(EditableText));
+    await tester.pump();
+    tester.testTextInput.enterText('helo ');
+    await tester.pumpAndSettle();
+
+    expect(fakeSpellCheckService.fetchSpellCheckSuggestionsCallCount, greaterThan(0));
+    final RenderEditable renderEditable = findRenderEditable(tester);
+    final rootSpan = renderEditable.text! as TextSpan;
+    expect(rootSpan.children, isNotEmpty);
+    final misspelledSpan = rootSpan.children!.first as TextSpan;
+    expect(misspelledSpan.text, 'helo');
+    expect(misspelledSpan.style?.decoration, TextDecoration.underline);
+    expect(misspelledSpan.style?.fontWeight, FontWeight.bold);
+  }, variant: TargetPlatformVariant.mobile());
+
   testWidgets(
     'EditableText respects MediaQueryData.lineHeightScaleFactorOverride, MediaQueryData.letterSpacingOverride, and MediaQueryData.wordSpacingOverride',
     (WidgetTester tester) async {
@@ -19676,6 +19810,25 @@ class FakeFlutterView extends TestFlutterView {
 
   @override
   final int viewId;
+}
+
+class _CustomTextSpan extends TextSpan {
+  const _CustomTextSpan({super.text, super.style});
+}
+
+class _StyledSpanTextEditingController extends TextEditingController {
+  _StyledSpanTextEditingController({super.text, required this.spanBuilder});
+
+  final TextSpan Function(TextStyle? style, String text) spanBuilder;
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    return spanBuilder(style, text);
+  }
 }
 
 // A stateful context menu.
