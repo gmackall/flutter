@@ -1149,6 +1149,7 @@ class Image extends StatefulWidget {
 
 class _ImageState extends State<Image> with WidgetsBindingObserver {
   ImageStream? _imageStream;
+  ImageConfiguration? _imageConfiguration;
   ImageInfo? _imageInfo;
   ImageChunkEvent? _loadingProgress;
   bool _isListeningToStream = false;
@@ -1210,13 +1211,18 @@ class _ImageState extends State<Image> with WidgetsBindingObserver {
     _stopListeningToStream();
     _scrollAwareContext.dispose();
     _replaceImage(info: null);
+    _imageConfiguration = null;
     super.dispose();
   }
 
   @override
   void didChangeDependencies() {
     _updateInvertColors();
-    _resolveImage();
+    // Always create the configuration so inherited dependencies stay registered.
+    final ImageConfiguration newConfiguration = _createImageConfiguration();
+    if (_imageStream == null || newConfiguration != _imageConfiguration) {
+      _resolveImage(configuration: newConfiguration);
+    }
     _disableAnimations = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     // _ImageState always has inherited dependencies (MediaQuery and
     // createLocalImageConfiguration), so Element.activate calls
@@ -1285,19 +1291,23 @@ class _ImageState extends State<Image> with WidgetsBindingObserver {
         SemanticsBinding.instance.accessibilityFeatures.invertColors;
   }
 
-  void _resolveImage() {
+  ImageConfiguration _createImageConfiguration() {
+    return createLocalImageConfiguration(
+      context,
+      size: widget.width != null && widget.height != null
+          ? Size(widget.width!, widget.height!)
+          : null,
+    );
+  }
+
+  void _resolveImage({ImageConfiguration? configuration}) {
+    final ImageConfiguration imageConfiguration = configuration ?? _createImageConfiguration();
     final provider = ScrollAwareImageProvider<Object>(
       context: _scrollAwareContext,
       imageProvider: widget.image,
     );
-    final ImageStream newStream = provider.resolve(
-      createLocalImageConfiguration(
-        context,
-        size: widget.width != null && widget.height != null
-            ? Size(widget.width!, widget.height!)
-            : null,
-      ),
-    );
+    final ImageStream newStream = provider.resolve(imageConfiguration);
+    _imageConfiguration = imageConfiguration;
     _updateSourceStream(newStream);
   }
 
