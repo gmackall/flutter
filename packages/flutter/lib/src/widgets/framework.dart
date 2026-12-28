@@ -4721,7 +4721,13 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
     }
     element._lifecycleState = _ElementLifecycle.failed;
     try {
-      element.visitChildren(_deactivateFailedSubtreeRecursively);
+      element.visitChildren((Element child) {
+        // Skip children already deactivated or reparented (for example, before
+        // a replacement failed to mount or a later sibling threw during update).
+        if (child._parent == element) {
+          _deactivateFailedSubtreeRecursively(child);
+        }
+      });
     } catch (_) {}
   }
 
@@ -5900,10 +5906,11 @@ abstract class ComponentElement extends Element {
           ],
         ),
       );
-      // _Make sure the old child subtree are deactivated and disposed.
-      try {
-        _child?.deactivate();
-      } catch (_) {}
+      // Make sure the old child subtree is detached from the render tree and
+      // deactivated if updateChild threw before deactivating it.
+      if (_child case final Element child? when child._parent == this) {
+        _deactivateFailedChildSilently(child);
+      }
       _child = updateChild(null, built, slot);
     }
   }
