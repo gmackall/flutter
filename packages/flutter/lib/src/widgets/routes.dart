@@ -121,6 +121,42 @@ abstract class TransitionRoute<T> extends OverlayRoute<T> implements PredictiveB
   Future<T?> get completed => _transitionCompleter.future;
   final Completer<T?> _transitionCompleter = Completer<T?>();
 
+  Set<VoidCallback>? _disposeListeners;
+
+  void _addDisposeListener(VoidCallback listener) {
+    final Set<VoidCallback>? listeners = _disposeListeners;
+    if (listeners == null) {
+      _disposeListeners = <VoidCallback>{listener};
+      if (_transitionCompleter.isCompleted) {
+        scheduleMicrotask(_notifyDisposeListeners);
+      }
+    } else {
+      listeners.add(listener);
+    }
+  }
+
+  void _removeDisposeListener(VoidCallback listener) {
+    final Set<VoidCallback>? listeners = _disposeListeners;
+    if (listeners == null) {
+      return;
+    }
+    listeners.remove(listener);
+    if (listeners.isEmpty) {
+      _disposeListeners = null;
+    }
+  }
+
+  void _notifyDisposeListeners() {
+    final Set<VoidCallback>? listeners = _disposeListeners;
+    if (listeners == null) {
+      return;
+    }
+    _disposeListeners = null;
+    for (final VoidCallback listener in listeners) {
+      listener();
+    }
+  }
+
   /// Handle to the performance mode request.
   ///
   /// When the route is animating, the performance mode is requested. It is then
@@ -436,7 +472,7 @@ abstract class TransitionRoute<T> extends OverlayRoute<T> implements PredictiveB
             : current)!;
         final Animation<double> nextTrain = nextRoute._animation!;
         if (currentTrain.value == nextTrain.value || !nextTrain.isAnimating) {
-          _setSecondaryAnimation(nextTrain, nextRoute.completed);
+          _setSecondaryAnimation(nextTrain, nextRoute);
         } else {
           // Two trains animate at different values. We have to do train hopping.
           // There are three possibilities of train hopping:
@@ -454,7 +490,7 @@ abstract class TransitionRoute<T> extends OverlayRoute<T> implements PredictiveB
               // The nextTrain has stopped animating without train hopping.
               // Directly sets the secondary animation and disposes the
               // TrainHoppingAnimation.
-              _setSecondaryAnimation(nextTrain, nextRoute.completed);
+              _setSecondaryAnimation(nextTrain, nextRoute);
               if (_trainHoppingListenerRemover != null) {
                 _trainHoppingListenerRemover!();
                 _trainHoppingListenerRemover = null;
@@ -475,17 +511,17 @@ abstract class TransitionRoute<T> extends OverlayRoute<T> implements PredictiveB
               assert(newAnimation!.currentTrain == nextRoute._animation);
               // We can hop on the nextTrain, so we don't need to listen to
               // whether the nextTrain has stopped.
-              _setSecondaryAnimation(newAnimation!.currentTrain, nextRoute.completed);
+              _setSecondaryAnimation(newAnimation!.currentTrain, nextRoute);
               if (_trainHoppingListenerRemover != null) {
                 _trainHoppingListenerRemover!();
                 _trainHoppingListenerRemover = null;
               }
             },
           );
-          _setSecondaryAnimation(newAnimation, nextRoute.completed);
+          _setSecondaryAnimation(newAnimation, nextRoute);
         }
       } else {
-        _setSecondaryAnimation(nextRoute._animation, nextRoute.completed);
+        _setSecondaryAnimation(nextRoute._animation, nextRoute);
       }
     } else {
       _setSecondaryAnimation(kAlwaysDismissedAnimation);
@@ -495,18 +531,39 @@ abstract class TransitionRoute<T> extends OverlayRoute<T> implements PredictiveB
     previousTrainHoppingListenerRemover?.call();
   }
 
-  void _setSecondaryAnimation(Animation<double>? animation, [Future<dynamic>? disposed]) {
-    _secondaryAnimation.parent = animation;
+  VoidCallback? _nextRouteDisposeListenerRemover;
+
+  void _setSecondaryAnimation(Animation<double>? animation, [TransitionRoute<dynamic>? nextRoute]) {
+    _nextRouteDisposeListenerRemover?.call();
+    _nextRouteDisposeListenerRemover = null;
     // Releases the reference to the next route's animation when that route
-    // is disposed.
-    disposed?.then((dynamic _) {
-      if (_secondaryAnimation.parent == animation) {
-        _secondaryAnimation.parent = kAlwaysDismissedAnimation;
-        if (animation is TrainHoppingAnimation) {
-          animation.dispose();
+    // is disposed, and unregisters if this route updates or is disposed first.
+    if (nextRoute != null) {
+      late final VoidCallback removeListener;
+      void onNextRouteDisposed() {
+        if (_nextRouteDisposeListenerRemover != removeListener) {
+          return;
+        }
+        _nextRouteDisposeListenerRemover = null;
+        if (!_transitionCompleter.isCompleted && _secondaryAnimation.parent == animation) {
+          final VoidCallback? trainHoppingRemover = animation is TrainHoppingAnimation
+              ? _trainHoppingListenerRemover
+              : null;
+          if (trainHoppingRemover != null) {
+            _trainHoppingListenerRemover = null;
+          }
+          _secondaryAnimation.parent = kAlwaysDismissedAnimation;
+          trainHoppingRemover?.call();
         }
       }
-    });
+
+      removeListener = () {
+        nextRoute._removeDisposeListener(onNextRouteDisposed);
+      };
+      nextRoute._addDisposeListener(onNextRouteDisposed);
+      _nextRouteDisposeListenerRemover = removeListener;
+    }
+    _secondaryAnimation.parent = animation;
   }
 
   /// Returns true if this route supports a transition animation that runs
@@ -629,12 +686,20 @@ abstract class TransitionRoute<T> extends OverlayRoute<T> implements PredictiveB
     assert(!_transitionCompleter.isCompleted, 'Cannot dispose a $runtimeType twice.');
     assert(!debugTransitionCompleted(), 'Cannot dispose a $runtimeType twice.');
     _animation?.removeStatusListener(_handleStatusChanged);
+    _secondaryAnimation.parent = null;
+    _nextRouteDisposeListenerRemover?.call();
+    _nextRouteDisposeListenerRemover = null;
+    _trainHoppingListenerRemover?.call();
+    _trainHoppingListenerRemover = null;
     _performanceModeRequestHandle?.dispose();
     _performanceModeRequestHandle = null;
     if (willDisposeAnimationController) {
       _controller?.dispose();
     }
     _transitionCompleter.complete(_result);
+    if (_disposeListeners != null) {
+      scheduleMicrotask(_notifyDisposeListeners);
+    }
     super.dispose();
   }
 
