@@ -4143,9 +4143,8 @@ void main() {
     final customTextEditingController = TextEditingController();
     addTearDown(customTextEditingController.dispose);
 
-    // RawAutocomplete requires focusNode and textEditingController to be both
-    // null or both non-null (see the dartdoc on those parameters), so they are
-    // swapped together.
+    // RawAutocomplete allows swapping focusNode and textEditingController
+    // together between internal and caller-provided instances.
     Future<void> pumpRawAutocomplete({
       FocusNode? focusNode,
       TextEditingController? textEditingController,
@@ -4284,9 +4283,370 @@ void main() {
     await tester.pump();
     expect(find.byKey(optionsKey), findsNothing);
   });
+
+  testWidgets('works when only textEditingController is provided', (WidgetTester tester) async {
+    final GlobalKey fieldKey = GlobalKey();
+    final GlobalKey optionsKey = GlobalKey();
+    final scopeNode = FocusScopeNode();
+    addTearDown(scopeNode.dispose);
+    final textEditingController = _SpyTextEditingController();
+    addTearDown(textEditingController.dispose);
+    final nextFocusNode = FocusNode();
+    addTearDown(nextFocusNode.dispose);
+    final nextController = TextEditingController();
+    addTearDown(nextController.dispose);
+    late TextEditingController builderController;
+    String? selected;
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: FocusScope(
+          node: scopeNode,
+          child: Column(
+            children: <Widget>[
+              RawAutocomplete<String>(
+                textEditingController: textEditingController,
+                optionsBuilder: (TextEditingValue textEditingValue) {
+                  return kOptions.where((String option) {
+                    return option.contains(textEditingValue.text.toLowerCase());
+                  });
+                },
+                onSelected: (String option) {
+                  selected = option;
+                },
+                fieldViewBuilder:
+                    (
+                      BuildContext context,
+                      TextEditingController fieldTextEditingController,
+                      FocusNode fieldFocusNode,
+                      VoidCallback onFieldSubmitted,
+                    ) {
+                      builderController = fieldTextEditingController;
+                      return TestTextField(
+                        key: fieldKey,
+                        focusNode: fieldFocusNode,
+                        controller: fieldTextEditingController,
+                      );
+                    },
+                optionsViewBuilder:
+                    (
+                      BuildContext context,
+                      AutocompleteOnSelected<String> onSelected,
+                      Iterable<String> options,
+                    ) {
+                      return SizedBox(
+                        key: optionsKey,
+                        height: 200.0,
+                        child: ListView(
+                          children: options
+                              .map(
+                                (String option) => _OptionTile(
+                                  onTap: () => onSelected(option),
+                                  child: Text(option),
+                                ),
+                              )
+                              .toList(),
+                        ),
+                      );
+                    },
+              ),
+              TestTextField(focusNode: nextFocusNode, controller: nextController),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    expect(builderController, same(textEditingController));
+    expect(textEditingController.hasListeners, isTrue);
+
+    await tester.tap(find.byKey(fieldKey));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsOneWidget);
+
+    await tester.enterText(find.byKey(fieldKey), 'cham');
+    await tester.pump();
+    expect(find.text('chameleon'), findsOneWidget);
+
+    await tester.tap(find.text('chameleon'));
+    await tester.pump();
+    expect(selected, 'chameleon');
+    expect(textEditingController.text, 'chameleon');
+    expect(find.byKey(optionsKey), findsNothing);
+
+    // The internally created FocusNode participates in the surrounding
+    // FocusScope traversal.
+    textEditingController.clear();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsOneWidget);
+    expect(scopeNode.nextFocus(), isTrue);
+    await tester.pump();
+    await tester.pump();
+    expect(nextFocusNode.hasFocus, isTrue);
+    expect(find.byKey(optionsKey), findsNothing);
+
+    // Unmounting removes listeners without disposing the caller's controller.
+    await tester.pumpWidget(const TestWidgetsApp(home: SizedBox.shrink()));
+    expect(textEditingController.hasListeners, isFalse);
+    expect(textEditingController.text, isEmpty);
+  });
+
+  testWidgets('works when only focusNode is provided', (WidgetTester tester) async {
+    final GlobalKey fieldKey = GlobalKey();
+    final GlobalKey optionsKey = GlobalKey();
+    final focusNode = _SpyFocusNode();
+    addTearDown(focusNode.dispose);
+    late TextEditingController builderController;
+    late FocusNode builderFocusNode;
+    String? selected;
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: RawAutocomplete<String>(
+          focusNode: focusNode,
+          initialValue: const TextEditingValue(text: 'aa'),
+          optionsBuilder: (TextEditingValue textEditingValue) {
+            return kOptions.where((String option) {
+              return option.contains(textEditingValue.text.toLowerCase());
+            });
+          },
+          onSelected: (String option) {
+            selected = option;
+          },
+          fieldViewBuilder:
+              (
+                BuildContext context,
+                TextEditingController fieldTextEditingController,
+                FocusNode fieldFocusNode,
+                VoidCallback onFieldSubmitted,
+              ) {
+                builderController = fieldTextEditingController;
+                builderFocusNode = fieldFocusNode;
+                return TestTextField(
+                  key: fieldKey,
+                  focusNode: fieldFocusNode,
+                  controller: fieldTextEditingController,
+                );
+              },
+          optionsViewBuilder:
+              (
+                BuildContext context,
+                AutocompleteOnSelected<String> onSelected,
+                Iterable<String> options,
+              ) {
+                return SizedBox(
+                  key: optionsKey,
+                  height: 200.0,
+                  child: ListView(
+                    children: options
+                        .map(
+                          (String option) =>
+                              _OptionTile(onTap: () => onSelected(option), child: Text(option)),
+                        )
+                        .toList(),
+                  ),
+                );
+              },
+        ),
+      ),
+    );
+
+    expect(builderFocusNode, same(focusNode));
+    expect(builderController.text, 'aa');
+    expect(focusNode.hasListeners, isTrue);
+
+    focusNode.requestFocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsOneWidget);
+    expect(find.text('aardvark'), findsOneWidget);
+    expect(find.text('bobcat'), findsNothing);
+
+    await tester.tap(find.text('aardvark'));
+    await tester.pump();
+    expect(selected, 'aardvark');
+    expect(builderController.text, 'aardvark');
+    expect(find.byKey(optionsKey), findsNothing);
+
+    // Unmounting removes listeners without disposing the caller's focusNode.
+    await tester.pumpWidget(const TestWidgetsApp(home: SizedBox.shrink()));
+    expect(focusNode.hasListeners, isFalse);
+    expect(focusNode.hasFocus, isFalse);
+  });
+
+  testWidgets('can swap focusNode and textEditingController independently', (
+    WidgetTester tester,
+  ) async {
+    final GlobalKey fieldKey = GlobalKey();
+    final GlobalKey optionsKey = GlobalKey();
+    final customFocusNode = _SpyFocusNode();
+    addTearDown(customFocusNode.dispose);
+    final customController = _SpyTextEditingController();
+    addTearDown(customController.dispose);
+    late FocusNode currentFocusNode;
+    late TextEditingController currentController;
+
+    Future<void> pumpRawAutocomplete({
+      FocusNode? focusNode,
+      TextEditingController? textEditingController,
+    }) {
+      return tester.pumpWidget(
+        TestWidgetsApp(
+          home: RawAutocomplete<String>(
+            focusNode: focusNode,
+            textEditingController: textEditingController,
+            optionsBuilder: (TextEditingValue textEditingValue) {
+              return kOptions.where((String option) {
+                return option.contains(textEditingValue.text.toLowerCase());
+              });
+            },
+            fieldViewBuilder:
+                (
+                  BuildContext context,
+                  TextEditingController fieldTextEditingController,
+                  FocusNode fieldFocusNode,
+                  VoidCallback onFieldSubmitted,
+                ) {
+                  currentController = fieldTextEditingController;
+                  currentFocusNode = fieldFocusNode;
+                  return TestTextField(
+                    key: fieldKey,
+                    focusNode: fieldFocusNode,
+                    controller: fieldTextEditingController,
+                  );
+                },
+            optionsViewBuilder:
+                (
+                  BuildContext context,
+                  AutocompleteOnSelected<String> onSelected,
+                  Iterable<String> options,
+                ) {
+                  return Container(key: optionsKey);
+                },
+          ),
+        ),
+      );
+    }
+
+    // Start with both internal.
+    await pumpRawAutocomplete();
+    final initialInternalFocusNode = currentFocusNode;
+
+    // Attach only a caller-provided textEditingController; internal focusNode
+    // remains active and unchanged.
+    await pumpRawAutocomplete(textEditingController: customController);
+    expect(currentController, same(customController));
+    expect(currentFocusNode, same(initialInternalFocusNode));
+    expect(customController.hasListeners, isTrue);
+
+    currentFocusNode.requestFocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsOneWidget);
+    currentFocusNode.unfocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsNothing);
+
+    // Swap to only a caller-provided focusNode; the old controller's listener
+    // is removed and an internal controller is created.
+    await pumpRawAutocomplete(focusNode: customFocusNode);
+    expect(customController.hasListeners, isFalse);
+    expect(currentController, isNot(same(customController)));
+    expect(currentFocusNode, same(customFocusNode));
+    expect(customFocusNode.hasListeners, isTrue);
+
+    customFocusNode.requestFocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsOneWidget);
+    customFocusNode.unfocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsNothing);
+
+    // Swap back to both internal.
+    await pumpRawAutocomplete();
+    expect(customFocusNode.hasListeners, isFalse);
+    expect(currentFocusNode, isNot(same(customFocusNode)));
+    currentFocusNode.requestFocus();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(optionsKey), findsOneWidget);
+  });
+
+  testWidgets('still asserts when split mode omits focusNode or textEditingController', (
+    WidgetTester tester,
+  ) async {
+    final GlobalKey key = GlobalKey();
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+    final textEditingController = TextEditingController();
+    addTearDown(textEditingController.dispose);
+
+    Iterable<String> optionsBuilder(TextEditingValue value) => kOptions;
+    Widget optionsViewBuilder(
+      BuildContext context,
+      AutocompleteOnSelected<String> onSelected,
+      Iterable<String> options,
+    ) => const SizedBox.shrink();
+
+    final Matcher throwsSplitModeAssertion = throwsA(
+      isA<AssertionError>().having(
+        (AssertionError error) => error.message,
+        'message',
+        contains('Pass in a fieldViewBuilder'),
+      ),
+    );
+
+    expect(
+      () => RawAutocomplete<String>(
+        key: key,
+        textEditingController: textEditingController,
+        optionsBuilder: optionsBuilder,
+        optionsViewBuilder: optionsViewBuilder,
+      ),
+      throwsSplitModeAssertion,
+    );
+
+    expect(
+      () => RawAutocomplete<String>(
+        key: key,
+        focusNode: focusNode,
+        optionsBuilder: optionsBuilder,
+        optionsViewBuilder: optionsViewBuilder,
+      ),
+      throwsSplitModeAssertion,
+    );
+
+    expect(
+      () => RawAutocomplete<String>(
+        textEditingController: textEditingController,
+        initialValue: const TextEditingValue(text: 'a'),
+        fieldViewBuilder: (BuildContext c, TextEditingController t, FocusNode f, VoidCallback s) {
+          return const SizedBox.shrink();
+        },
+        optionsBuilder: optionsBuilder,
+        optionsViewBuilder: optionsViewBuilder,
+      ),
+      throwsA(
+        isA<AssertionError>().having(
+          (AssertionError error) => error.message,
+          'message',
+          contains('textEditingController and initialValue'),
+        ),
+      ),
+    );
+  });
 }
 
 class _SpyFocusNode extends FocusNode {
+  @override
+  bool get hasListeners => super.hasListeners;
+}
+
+class _SpyTextEditingController extends TextEditingController {
   @override
   bool get hasListeners => super.hasListeners;
 }
