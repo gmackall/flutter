@@ -2237,6 +2237,540 @@ void main() {
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets('SliverReorderableList preserves child state when reordering by drag', (
+    WidgetTester tester,
+  ) async {
+    // Regression test for https://github.com/flutter/flutter/issues/161137.
+    final items = <int>[0, 1, 2, 3, 4];
+    final initCounts = <int, int>{};
+    final disposeCounts = <int, int>{};
+    final deactivateCounts = <int, int>{};
+    var useKeepAlive = true;
+
+    Widget buildList({bool callSetStateOnReorder = false}) {
+      return TestWidgetsApp(
+        home: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setState) {
+            return CustomScrollView(
+              slivers: <Widget>[
+                SliverReorderableList(
+                  itemCount: items.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    final int id = items[index];
+                    return Padding(
+                      key: ValueKey<int>(id),
+                      padding: EdgeInsets.zero,
+                      child: useKeepAlive
+                          ? _StatefulReorderableItem(
+                              id: id,
+                              index: index,
+                              onInit: () => initCounts[id] = (initCounts[id] ?? 0) + 1,
+                              onDeactivate: () =>
+                                  deactivateCounts[id] = (deactivateCounts[id] ?? 0) + 1,
+                              onDispose: () => disposeCounts[id] = (disposeCounts[id] ?? 0) + 1,
+                            )
+                          : _PlainStatefulReorderableItem(id: id, index: index),
+                    );
+                  },
+                  onReorderItem: (int oldIndex, int newIndex) {
+                    void reorder() {
+                      items.insert(newIndex, items.removeAt(oldIndex));
+                    }
+
+                    if (callSetStateOnReorder) {
+                      setState(reorder);
+                    } else {
+                      reorder();
+                    }
+                  },
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    }
+
+    // With AutomaticKeepAliveClientMixin and no setState in onReorderItem.
+    await tester.pumpWidget(buildList());
+    await tester.tap(find.text('item 0: false'));
+    await tester.tap(find.text('item 1: false'));
+    await tester.tap(find.text('item 2: false'));
+    await tester.pump();
+    expect(find.text('item 0: true'), findsOneWidget);
+    expect(find.text('item 1: true'), findsOneWidget);
+    expect(find.text('item 2: true'), findsOneWidget);
+
+    // Drag item 1 below item 2.
+    final TestGesture drag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey<String>('drag-1'))),
+    );
+    await tester.pump(kPressTimeout);
+    await drag.moveBy(const Offset(0, 60));
+    await tester.pumpAndSettle();
+
+    // Dragged item retains state while in the overlay.
+    expect(find.text('item 1: true'), findsOneWidget);
+
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    expect(items, orderedEquals(<int>[0, 2, 1, 3, 4]));
+    expect(find.text('item 0: true'), findsOneWidget);
+    expect(find.text('item 1: true'), findsOneWidget);
+    expect(find.text('item 2: true'), findsOneWidget);
+    for (final id in <int>[0, 1, 2, 3, 4]) {
+      expect(initCounts[id], 1, reason: 'item $id should not be recreated');
+      expect(disposeCounts[id] ?? 0, 0, reason: 'item $id should not be disposed');
+    }
+    // Untouched item 0 should not even be deactivated.
+    expect(deactivateCounts[0] ?? 0, 0);
+
+    // Dragging the displaced item (item 2, now at index 1) again still works.
+    final TestGesture secondDrag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey<String>('drag-2'))),
+    );
+    await tester.pump(kPressTimeout);
+    await secondDrag.moveBy(const Offset(0, 60));
+    await tester.pumpAndSettle();
+    await secondDrag.up();
+    await tester.pumpAndSettle();
+
+    expect(items, orderedEquals(<int>[0, 1, 2, 3, 4]));
+    expect(find.text('item 1: true'), findsOneWidget);
+    expect(find.text('item 2: true'), findsOneWidget);
+
+    // Without AutomaticKeepAliveClientMixin and with setState in onReorderItem.
+    useKeepAlive = false;
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(buildList(callSetStateOnReorder: true));
+    await tester.tap(find.text('item 1: false'));
+    await tester.tap(find.text('item 2: false'));
+    await tester.pump();
+
+    final TestGesture plainDrag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey<String>('drag-1'))),
+    );
+    await tester.pump(kPressTimeout);
+    await plainDrag.moveBy(const Offset(0, 60));
+    await tester.pumpAndSettle();
+    expect(find.text('item 1: true'), findsOneWidget);
+    await plainDrag.up();
+    await tester.pumpAndSettle();
+
+    expect(items, orderedEquals(<int>[0, 2, 1, 3, 4]));
+    expect(find.text('item 1: true'), findsOneWidget);
+    expect(find.text('item 2: true'), findsOneWidget);
+  });
+
+  testWidgets('SliverReorderableList preserves child state when parent reorders items', (
+    WidgetTester tester,
+  ) async {
+    final items = <int>[0, 1, 2];
+    final disposeCounts = <int, int>{};
+    late StateSetter setState;
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setter) {
+            setState = setter;
+            return CustomScrollView(
+              slivers: <Widget>[
+                SliverReorderableList(
+                  itemCount: items.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    final int id = items[index];
+                    return _StatefulReorderableItem(
+                      key: ValueKey<int>(id),
+                      id: id,
+                      index: index,
+                      onDispose: () => disposeCounts[id] = (disposeCounts[id] ?? 0) + 1,
+                    );
+                  },
+                  onReorderItem: (_, _) {},
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('item 0: false'));
+    await tester.pump();
+    expect(find.text('item 0: true'), findsOneWidget);
+
+    setState(() {
+      items
+        ..clear()
+        ..addAll(<int>[1, 2, 0]);
+    });
+    await tester.pump();
+
+    expect(find.text('item 0: true'), findsOneWidget);
+    expect(find.text('item 1: false'), findsOneWidget);
+    expect(find.text('item 2: false'), findsOneWidget);
+    expect(disposeCounts, isEmpty);
+
+    // Replacing an item's key disposes the old state and creates fresh state.
+    setState(() {
+      items[2] = 99;
+    });
+    await tester.pump();
+
+    expect(find.text('item 0: true'), findsNothing);
+    expect(find.text('item 99: false'), findsOneWidget);
+    expect(disposeCounts[0], 1);
+  });
+
+  testWidgets(
+    'SliverReorderableList preserves dragged child state when dropped in place or canceled',
+    (WidgetTester tester) async {
+      final listKey = GlobalKey<SliverReorderableListState>();
+      final items = <int>[0, 1, 2];
+      late StateSetter setState;
+
+      await tester.pumpWidget(
+        TestWidgetsApp(
+          home: StatefulBuilder(
+            builder: (BuildContext context, StateSetter setter) {
+              setState = setter;
+              return CustomScrollView(
+                slivers: <Widget>[
+                  SliverReorderableList(
+                    key: listKey,
+                    itemCount: items.length,
+                    itemBuilder: (BuildContext context, int index) {
+                      final int id = items[index];
+                      return _StatefulReorderableItem(key: ValueKey<int>(id), id: id, index: index);
+                    },
+                    onReorderItem: (_, _) {},
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('item 0: false'));
+      await tester.pump();
+
+      // Drop back in original position.
+      TestGesture drag = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey<String>('drag-0'))),
+      );
+      await tester.pump(kPressTimeout);
+      await drag.moveBy(const Offset(0, 10));
+      await tester.pump();
+      expect(find.text('item 0: true'), findsOneWidget);
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(find.text('item 0: true'), findsOneWidget);
+
+      // Cancel mid-drag.
+      drag = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey<String>('drag-0'))),
+      );
+      await tester.pump(kPressTimeout);
+      await drag.moveBy(const Offset(0, 60));
+      await tester.pump();
+      listKey.currentState!.cancelReorder();
+      await tester.pumpAndSettle();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(find.text('item 0: true'), findsOneWidget);
+
+      // Append an item mid-drag (triggers cancelReorder in didUpdateWidget).
+      drag = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey<String>('drag-0'))),
+      );
+      await tester.pump(kPressTimeout);
+      await drag.moveBy(const Offset(0, 60));
+      await tester.pump();
+      setState(() => items.add(3));
+      await tester.pumpAndSettle();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(find.text('item 0: true'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Prepend an item mid-drag (shifts the dragged item's index).
+      drag = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey<String>('drag-0'))),
+      );
+      await tester.pump(kPressTimeout);
+      await drag.moveBy(const Offset(0, 60));
+      await tester.pump();
+      setState(() => items.insert(0, 99));
+      await tester.pumpAndSettle();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(find.text('item 0: true'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Remove the dragged item itself mid-drag.
+      drag = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey<String>('drag-0'))),
+      );
+      await tester.pump(kPressTimeout);
+      await drag.moveBy(const Offset(0, 60));
+      await tester.pump();
+      setState(() => items.remove(0));
+      await tester.pumpAndSettle();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(find.text('item 0: true'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('SliverReorderableList scopes child keys per list and supports GlobalKey children', (
+    WidgetTester tester,
+  ) async {
+    final listA = <int>[0, 1];
+    final listB = <int>[0, 1];
+    final globalKeys = <int, GlobalKey>{0: GlobalKey(), 1: GlobalKey()};
+    Key? observedProxyChildKey = const ValueKey<String>('sentinel');
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setState) {
+            return CustomScrollView(
+              slivers: <Widget>[
+                SliverReorderableList(
+                  itemCount: listA.length,
+                  proxyDecorator: (Widget child, int index, Animation<double> animation) {
+                    observedProxyChildKey = child.key;
+                    return child;
+                  },
+                  itemBuilder: (BuildContext context, int index) {
+                    final int id = listA[index];
+                    return _StatefulReorderableItem(
+                      key: ValueKey<int>(id),
+                      id: id,
+                      index: index,
+                      prefix: 'A',
+                    );
+                  },
+                  onReorderItem: (int oldIndex, int newIndex) {
+                    setState(() => listA.insert(newIndex, listA.removeAt(oldIndex)));
+                  },
+                ),
+                SliverReorderableList(
+                  itemCount: listB.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    final int id = listB[index];
+                    return _StatefulReorderableItem(
+                      key: ValueKey<int>(id),
+                      id: id,
+                      index: index,
+                      prefix: 'B',
+                    );
+                  },
+                  onReorderItem: (int oldIndex, int newIndex) {
+                    setState(() => listB.insert(newIndex, listB.removeAt(oldIndex)));
+                  },
+                ),
+                SliverReorderableList(
+                  itemCount: 2,
+                  itemBuilder: (BuildContext context, int index) {
+                    final int id = listA[index];
+                    return _StatefulReorderableItem(
+                      key: globalKeys[id],
+                      id: id,
+                      index: index,
+                      prefix: 'G',
+                    );
+                  },
+                  onReorderItem: (_, _) {},
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('A 1: false'));
+    await tester.tap(find.text('B 1: false'));
+    await tester.tap(find.text('G 1: false'));
+    await tester.pump();
+
+    // Drag A 0 below A 1 (also swaps G's order via listA).
+    final TestGesture drag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey<String>('drag-A-0'))),
+    );
+    await tester.pump(kPressTimeout);
+    await drag.moveBy(const Offset(0, 60));
+    await tester.pumpAndSettle();
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    expect(observedProxyChildKey, isNull);
+    expect(listA, orderedEquals(<int>[1, 0]));
+    expect(find.text('A 1: true'), findsOneWidget);
+    expect(find.text('B 1: true'), findsOneWidget);
+    expect(find.text('G 1: true'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SliverReorderableList preserves keep-alive state after reorder and scrolling', (
+    WidgetTester tester,
+  ) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final items = List<int>.generate(20, (int index) => index);
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setState) {
+            return CustomScrollView(
+              controller: controller,
+              scrollCacheExtent: const ScrollCacheExtent.pixels(0),
+              slivers: <Widget>[
+                SliverReorderableList(
+                  itemCount: items.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    final int id = items[index];
+                    return _StatefulReorderableItem(key: ValueKey<int>(id), id: id, index: index);
+                  },
+                  onReorderItem: (int oldIndex, int newIndex) {
+                    setState(() => items.insert(newIndex, items.removeAt(oldIndex)));
+                  },
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('item 1: false'));
+    await tester.tap(find.text('item 2: false'));
+    await tester.pump();
+
+    // Drag item 1 below item 2.
+    final TestGesture drag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey<String>('drag-1'))),
+    );
+    await tester.pump(kPressTimeout);
+    await drag.moveBy(const Offset(0, 60));
+    await tester.pumpAndSettle();
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(items.take(3), orderedEquals(<int>[0, 2, 1]));
+
+    // Scroll far down so both reordered items leave the viewport, then scroll back.
+    controller.jumpTo(1200);
+    await tester.pumpAndSettle();
+    expect(find.text('item 1: true'), findsNothing);
+    expect(find.text('item 2: true'), findsNothing);
+
+    controller.jumpTo(0);
+    await tester.pumpAndSettle();
+    expect(find.text('item 1: true'), findsOneWidget);
+    expect(find.text('item 2: true'), findsOneWidget);
+  });
+
+  testWidgets('ReorderableList preserves child state when reordered', (WidgetTester tester) async {
+    final items = <int>[0, 1, 2];
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setState) {
+            return ReorderableList(
+              itemCount: items.length,
+              itemBuilder: (BuildContext context, int index) {
+                final int id = items[index];
+                return _PlainStatefulReorderableItem(key: ValueKey<int>(id), id: id, index: index);
+              },
+              onReorderItem: (int oldIndex, int newIndex) {
+                setState(() => items.insert(newIndex, items.removeAt(oldIndex)));
+              },
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('item 0: false'));
+    await tester.tap(find.text('item 1: false'));
+    await tester.pump();
+
+    final TestGesture drag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey<String>('drag-0'))),
+    );
+    await tester.pump(kPressTimeout);
+    await drag.moveBy(const Offset(0, 60));
+    await tester.pumpAndSettle();
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    expect(items, orderedEquals(<int>[1, 0, 2]));
+    expect(find.text('item 0: true'), findsOneWidget);
+    expect(find.text('item 1: true'), findsOneWidget);
+  });
+
+  testWidgets('SliverReorderableList preserves dragged item state when scrolled off-screen', (
+    WidgetTester tester,
+  ) async {
+    final items = List<int>.generate(30, (int index) => index);
+
+    await tester.pumpWidget(
+      TestWidgetsApp(
+        home: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setState) {
+            return CustomScrollView(
+              scrollCacheExtent: const ScrollCacheExtent.pixels(0),
+              slivers: <Widget>[
+                SliverReorderableList(
+                  itemCount: items.length,
+                  itemBuilder: (BuildContext context, int index) {
+                    final int id = items[index];
+                    return _StatefulReorderableItem(key: ValueKey<int>(id), id: id, index: index);
+                  },
+                  onReorderItem: (int oldIndex, int newIndex) {
+                    setState(() => items.insert(newIndex, items.removeAt(oldIndex)));
+                  },
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('item 0: false'));
+    await tester.pump();
+    expect(find.text('item 0: true'), findsOneWidget);
+
+    // Drag item 0 near the bottom edge to auto-scroll its original slot off-screen.
+    final TestGesture drag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey<String>('drag-0'))),
+    );
+    await tester.pump(kPressTimeout);
+    await drag.moveBy(const Offset(0, 700));
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pumpAndSettle();
+    expect(find.text('item 0: true'), findsOneWidget);
+
+    // Drag back to the top so slot 0 is remounted, then drop in place.
+    await drag.moveBy(const Offset(0, -1400));
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pumpAndSettle();
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    expect(items.first, 0);
+    expect(find.text('item 0: true'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class TestList extends StatelessWidget {
@@ -2307,6 +2841,122 @@ class TestList extends StatelessWidget {
             },
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _StatefulReorderableItem extends StatefulWidget {
+  const _StatefulReorderableItem({
+    super.key,
+    required this.id,
+    required this.index,
+    this.prefix = 'item',
+    this.onInit,
+    this.onDeactivate,
+    this.onDispose,
+  });
+
+  final int id;
+  final int index;
+  final String prefix;
+  final VoidCallback? onInit;
+  final VoidCallback? onDeactivate;
+  final VoidCallback? onDispose;
+
+  @override
+  State<_StatefulReorderableItem> createState() => _StatefulReorderableItemState();
+}
+
+class _StatefulReorderableItemState extends State<_StatefulReorderableItem>
+    with AutomaticKeepAliveClientMixin {
+  bool _selected = false;
+
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit?.call();
+  }
+
+  @override
+  void deactivate() {
+    widget.onDeactivate?.call();
+    super.deactivate();
+  }
+
+  @override
+  void dispose() {
+    widget.onDispose?.call();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final dragKey = widget.prefix == 'item'
+        ? 'drag-${widget.id}'
+        : 'drag-${widget.prefix}-${widget.id}';
+    return SizedBox(
+      height: 100,
+      child: Row(
+        children: <Widget>[
+          GestureDetector(
+            onTap: () => setState(() => _selected = !_selected),
+            child: Text('${widget.prefix} ${widget.id}: $_selected'),
+          ),
+          const Spacer(),
+          ReorderableDragStartListener(
+            index: widget.index,
+            child: SizedBox(
+              key: ValueKey<String>(dragKey),
+              width: 50,
+              height: 100,
+              child: const ColoredBox(color: _kRedColor),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PlainStatefulReorderableItem extends StatefulWidget {
+  const _PlainStatefulReorderableItem({super.key, required this.id, required this.index});
+
+  final int id;
+  final int index;
+
+  @override
+  State<_PlainStatefulReorderableItem> createState() => _PlainStatefulReorderableItemState();
+}
+
+class _PlainStatefulReorderableItemState extends State<_PlainStatefulReorderableItem> {
+  bool _selected = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 100,
+      child: Row(
+        children: <Widget>[
+          GestureDetector(
+            onTap: () => setState(() => _selected = !_selected),
+            child: Text('item ${widget.id}: $_selected'),
+          ),
+          const Spacer(),
+          ReorderableDragStartListener(
+            index: widget.index,
+            child: SizedBox(
+              key: ValueKey<String>('drag-${widget.id}'),
+              width: 50,
+              height: 100,
+              child: const ColoredBox(color: _kGreenColor),
+            ),
+          ),
+        ],
       ),
     );
   }
