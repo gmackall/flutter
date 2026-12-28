@@ -567,6 +567,128 @@ void main() {
     final context = PaintingContext(ContainerLayer(), Rect.zero);
     expect(context.recorder.isRecording, isTrue);
   });
+
+  test('Leaving repaint boundary while skipped by RenderOffstage updates compositing bits', () {
+    final opacity = RenderOpacity(
+      opacity: 0.5,
+      child: RenderConstrainedBox(
+        additionalConstraints: BoxConstraints.tight(const Size.square(50)),
+      ),
+    );
+    final transform = RenderTransform(
+      transform: Matrix4.diagonal3Values(0.5, 0.5, 1.0),
+      child: opacity,
+    );
+    final offstage = RenderOffstage(offstage: false, child: transform);
+
+    layout(offstage, phase: EnginePhase.composite);
+    expect(transform.needsCompositing, isTrue);
+    final firstLayer = opacity.debugLayer! as OpacityLayer;
+    expect(firstLayer.parent, same(transform.debugLayer));
+    expect(firstLayer.debugHandleCount, 2);
+
+    offstage.offstage = true;
+    opacity.opacity = 0.0;
+    pumpFrame(phase: EnginePhase.composite);
+    expect(transform.needsCompositing, isFalse);
+    expect(opacity.debugLayer, isNull);
+    // RenderOpacity released its own handle; only transform's skipped
+    // TransformLayer still retains firstLayer until transform repaints.
+    expect(firstLayer.debugHandleCount, 1);
+
+    offstage.offstage = false;
+    opacity.opacity = 0.5;
+    pumpFrame(phase: EnginePhase.composite);
+    expect(firstLayer.debugDisposed, isTrue);
+    expect(transform.needsCompositing, isTrue);
+    expect(transform.debugLayer, isA<TransformLayer>());
+    expect(opacity.debugLayer!.parent, same(transform.debugLayer));
+  });
+
+  test('Leaving repaint boundary while already skipped disposes detached layer', () {
+    final opacity = RenderOpacity(
+      opacity: 0.5,
+      child: RenderConstrainedBox(
+        additionalConstraints: BoxConstraints.tight(const Size.square(50)),
+      ),
+    );
+    final transform = RenderTransform(
+      transform: Matrix4.diagonal3Values(0.5, 0.5, 1.0),
+      child: opacity,
+    );
+
+    layout(transform, phase: EnginePhase.composite);
+    final firstLayer = opacity.debugLayer! as OpacityLayer;
+    expect(firstLayer.attached, isTrue);
+
+    // Detach the layer without changing isRepaintBoundary.
+    transform.transform = Matrix4.diagonal3Values(0.0, 0.0, 1.0);
+    pumpFrame(phase: EnginePhase.composite);
+    expect(firstLayer.attached, isFalse);
+    expect(opacity.debugLayer, same(firstLayer));
+
+    // Stop being a repaint boundary while still skipped; the detached layer is
+    // disposed immediately in _updateCompositingBits.
+    opacity.opacity = 0.0;
+    pumpFrame(phase: EnginePhase.composite);
+    expect(transform.needsCompositing, isFalse);
+    expect(opacity.debugLayer, isNull);
+    expect(firstLayer.debugDisposed, isTrue);
+
+    // Become a repaint boundary again while still skipped, then resume painting.
+    opacity.opacity = 0.5;
+    pumpFrame(phase: EnginePhase.composite);
+    expect(transform.needsCompositing, isTrue);
+
+    transform.transform = Matrix4.diagonal3Values(0.5, 0.5, 1.0);
+    pumpFrame(phase: EnginePhase.composite);
+    expect(transform.debugLayer, isA<TransformLayer>());
+    expect(opacity.debugLayer!.parent, same(transform.debugLayer));
+  });
+
+  test('Toggling repaint boundary off and on within the same frame keeps its layer', () {
+    final opacity = RenderOpacity(
+      opacity: 0.5,
+      child: RenderConstrainedBox(
+        additionalConstraints: BoxConstraints.tight(const Size.square(50)),
+      ),
+    );
+    final transform = RenderTransform(
+      transform: Matrix4.diagonal3Values(0.5, 0.5, 1.0),
+      child: opacity,
+    );
+
+    layout(transform, phase: EnginePhase.composite);
+    final firstLayer = opacity.debugLayer! as OpacityLayer;
+
+    opacity.opacity = 0.0;
+    opacity.opacity = 0.5;
+    pumpFrame(phase: EnginePhase.composite);
+    expect(transform.needsCompositing, isTrue);
+    expect(opacity.debugLayer, same(firstLayer));
+    expect(firstLayer.debugDisposed, isFalse);
+  });
+
+  test('Leaving repaint boundary before first paint does not assert', () {
+    final box = _ToggleableRepaintBoundaryBox(isRepaintBoundary: true);
+
+    layout(box, phase: EnginePhase.compositingBits);
+    expect(box.needsCompositing, isTrue);
+    expect(box.debugLayer, isNull);
+
+    box.isRepaintBoundary = false;
+    box.markNeedsCompositingBitsUpdate();
+    pumpFrame(phase: EnginePhase.composite);
+    expect(box.needsCompositing, isFalse);
+    expect(box.debugLayer, isNull);
+  });
+}
+
+class _ToggleableRepaintBoundaryBox extends RenderProxyBox {
+  _ToggleableRepaintBoundaryBox({required this.isRepaintBoundary});
+
+  @override
+  bool isRepaintBoundary;
 }
 
 class TestObservingRenderObject extends RenderBox {

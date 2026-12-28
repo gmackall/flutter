@@ -1099,6 +1099,76 @@ void main() {
       );
       expect(tester.getSize(find.byType(ScaleTransition)), Size.zero);
     });
+
+    testWidgets('scales FadeTransition child after animating to zero and back', (
+      WidgetTester tester,
+    ) async {
+      // Regression test for https://github.com/flutter/flutter/issues/143965.
+      final controller = AnimationController(
+        vsync: const TestVSync(),
+        duration: const Duration(milliseconds: 300),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: ScaleTransition(
+              scale: controller,
+              child: FadeTransition(
+                opacity: controller,
+                child: const SizedBox.square(dimension: 100.0),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final RenderTransform renderTransform = tester.renderObject(find.byType(Transform));
+      final RenderAnimatedOpacity renderOpacity = tester.renderObject(find.byType(FadeTransition));
+
+      expect(renderTransform.needsCompositing, isFalse);
+      expect(renderOpacity.debugLayer, isNull);
+
+      // First forward pass: Transform pushes a TransformLayer wrapping the OpacityLayer.
+      controller.value = 0.5;
+      await tester.pump();
+      expect(renderTransform.needsCompositing, isTrue);
+      final firstTransformLayer = renderTransform.debugLayer! as TransformLayer;
+      final firstOpacityLayer = renderOpacity.debugLayer! as OpacityLayer;
+      expect(firstOpacityLayer.parent, same(firstTransformLayer));
+      expect(firstOpacityLayer.alpha, 128);
+      expect(firstTransformLayer.transform!.entry(0, 0), 0.5);
+      expect(firstTransformLayer.transform!.entry(1, 1), 0.5);
+
+      // Complete the first forward pass.
+      controller.value = 1.0;
+      await tester.pump();
+      expect(renderTransform.debugLayer, isNull);
+      expect(renderTransform.needsCompositing, isTrue);
+
+      // Reverse to 0.0 on a single frame so both scale (singular matrix) and
+      // opacity (alpha == 0) reach zero together.
+      controller.value = 0.0;
+      await tester.pump();
+      expect(renderTransform.needsCompositing, isFalse);
+      expect(renderTransform.debugLayer, isNull);
+      expect(renderOpacity.debugLayer, isNull);
+      expect(firstOpacityLayer.debugDisposed, isTrue);
+
+      // Second forward pass: Transform must re-enable compositing and wrap the
+      // new OpacityLayer inside a TransformLayer again.
+      controller.value = 0.5;
+      await tester.pump();
+      expect(renderTransform.needsCompositing, isTrue);
+      final secondTransformLayer = renderTransform.debugLayer! as TransformLayer;
+      final secondOpacityLayer = renderOpacity.debugLayer! as OpacityLayer;
+      expect(secondOpacityLayer.parent, same(secondTransformLayer));
+      expect(secondOpacityLayer.alpha, 128);
+      expect(secondTransformLayer.transform!.entry(0, 0), 0.5);
+      expect(secondTransformLayer.transform!.entry(1, 1), 0.5);
+    });
   });
 
   group('RotationTransition', () {
