@@ -9794,4 +9794,269 @@ void main() {
       reason: 'Indicator should repaint when switching tabs',
     );
   });
+
+  testWidgets('TabBarView stays in sync after rapid non-adjacent tab taps', (
+    WidgetTester tester,
+  ) async {
+    // Regression test for https://github.com/flutter/flutter/issues/168304.
+    final TabController controller = createTabController(
+      length: 3,
+      vsync: const TestVSync(),
+      initialIndex: 2,
+    );
+
+    await tester.pumpWidget(
+      boilerplate(
+        child: Column(
+          children: <Widget>[
+            TabBar(
+              controller: controller,
+              isScrollable: true,
+              tabs: const <Widget>[Text('Tab 1'), Text('Tab 2'), Text('Tab 3')],
+            ),
+            SizedBox.square(
+              dimension: 400.0,
+              child: TabBarView(
+                controller: controller,
+                children: const <Widget>[Text('1'), Text('2'), Text('3')],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final PageController pageController = tester
+        .widget<PageView>(find.byType(PageView))
+        .controller!;
+    expect(controller.index, 2);
+    expect(pageController.page, 2.0);
+    expect(find.text('3'), findsOneWidget);
+
+    // Tap Tab 1 and pump one frame so TabController's animation ticks at
+    // elapsed == 0 (value is still 2.0) and TabBarView starts warping to 0.
+    await tester.tap(find.text('Tab 1'));
+    await tester.pump();
+    expect(controller.index, 0);
+    expect(controller.animation!.value, 2.0);
+
+    // Tap Tab 3 before the animation value moves off 2.0.
+    await tester.tap(find.text('Tab 3'));
+    await tester.pumpAndSettle();
+
+    expect(controller.index, 2);
+    expect(controller.indexIsChanging, isFalse);
+    expect(controller.animation!.value, 2.0);
+    expect(pageController.page, 2.0);
+    expect(find.text('1'), findsNothing);
+    expect(find.text('2'), findsNothing);
+    expect(find.text('3'), findsOneWidget);
+
+    // Repeat in the opposite direction (0 -> 2 -> 0) and across a 16ms frame.
+    controller.index = 0;
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tab 3'));
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.tap(find.text('Tab 1'));
+    await tester.pumpAndSettle();
+
+    expect(controller.index, 0);
+    expect(controller.indexIsChanging, isFalse);
+    expect(controller.animation!.value, 0.0);
+    expect(pageController.page, 0.0);
+    expect(find.text('1'), findsOneWidget);
+    expect(find.text('2'), findsNothing);
+    expect(find.text('3'), findsNothing);
+  });
+
+  testWidgets('TabBarView cancels in-flight adjacent warp on rapid tap back', (
+    WidgetTester tester,
+  ) async {
+    // Regression test for https://github.com/flutter/flutter/issues/168304.
+    final TabController controller = createTabController(length: 3, vsync: const TestVSync());
+
+    await tester.pumpWidget(
+      boilerplate(
+        child: Column(
+          children: <Widget>[
+            TabBar(
+              controller: controller,
+              tabs: const <Widget>[Text('Tab 1'), Text('Tab 2'), Text('Tab 3')],
+            ),
+            SizedBox.square(
+              dimension: 400.0,
+              child: TabBarView(
+                controller: controller,
+                children: const <Widget>[Text('1'), Text('2'), Text('3')],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final PageController pageController = tester
+        .widget<PageView>(find.byType(PageView))
+        .controller!;
+    expect(pageController.page, 0.0);
+
+    // After the first frame tick, animation.value is still 0.0 and
+    // pageController.page is still 0.0 while animateToPage(1) is underway.
+    await tester.tap(find.text('Tab 2'));
+    await tester.pump();
+    expect(pageController.page, 0.0);
+
+    await tester.tap(find.text('Tab 1'));
+    await tester.pumpAndSettle();
+
+    expect(controller.index, 0);
+    expect(controller.indexIsChanging, isFalse);
+    expect(pageController.page, 0.0);
+    expect(find.text('1'), findsOneWidget);
+    expect(find.text('2'), findsNothing);
+  });
+
+  testWidgets('TabBarView cancels warp when targeting the current intermediate page', (
+    WidgetTester tester,
+  ) async {
+    // Regression test for https://github.com/flutter/flutter/issues/168304.
+    final TabController controller = createTabController(length: 3, vsync: const TestVSync());
+
+    await tester.pumpWidget(
+      boilerplate(
+        child: Column(
+          children: <Widget>[
+            TabBar(
+              controller: controller,
+              tabs: const <Widget>[Text('Tab 1'), Text('Tab 2'), Text('Tab 3')],
+            ),
+            SizedBox.square(
+              dimension: 400.0,
+              child: TabBarView(
+                controller: controller,
+                children: const <Widget>[Text('1'), Text('2'), Text('3')],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final PageController pageController = tester
+        .widget<PageView>(find.byType(PageView))
+        .controller!;
+
+    // Start a non-adjacent warp 0 -> 2; TabBarView jumps to page 1 (swapping
+    // children[0] and children[1]) before animating toward page 2.
+    await tester.tap(find.text('Tab 3'));
+    await tester.pump();
+    expect(pageController.page, 1.0);
+
+    // Switch directly to index 1 while pageController is still at 1.0.
+    controller.index = 1;
+    await tester.pumpAndSettle();
+
+    expect(controller.index, 1);
+    expect(pageController.page, 1.0);
+    expect(find.text('1'), findsNothing);
+    expect(find.text('2'), findsOneWidget);
+    expect(find.text('3'), findsNothing);
+  });
+
+  testWidgets('TabBarView stays in sync when animateTo matches mid-animation value', (
+    WidgetTester tester,
+  ) async {
+    // Regression test for https://github.com/flutter/flutter/issues/168304.
+    final TabController controller = createTabController(length: 3, vsync: const TestVSync());
+
+    await tester.pumpWidget(
+      boilerplate(
+        child: Column(
+          children: <Widget>[
+            TabBar(
+              controller: controller,
+              tabs: const <Widget>[Text('Tab 1'), Text('Tab 2'), Text('Tab 3')],
+            ),
+            SizedBox.square(
+              dimension: 400.0,
+              child: TabBarView(
+                controller: controller,
+                children: const <Widget>[Text('1'), Text('2'), Text('3')],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final PageController pageController = tester
+        .widget<PageView>(find.byType(PageView))
+        .controller!;
+
+    // Animate linearly 0 -> 2 and stop exactly at animation value 1.0.
+    controller.animateTo(2, duration: const Duration(milliseconds: 200), curve: Curves.linear);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(controller.animation!.value, 1.0);
+
+    controller.animateTo(1, duration: const Duration(milliseconds: 200), curve: Curves.linear);
+    await tester.pumpAndSettle();
+
+    expect(controller.index, 1);
+    expect(controller.indexIsChanging, isFalse);
+    expect(pageController.page, 1.0);
+    expect(find.text('2'), findsOneWidget);
+  });
+
+  testWidgets('TabBarView handles same-frame round-trip taps without desync', (
+    WidgetTester tester,
+  ) async {
+    final TabController controller = createTabController(length: 3, vsync: const TestVSync());
+
+    await tester.pumpWidget(
+      boilerplate(
+        child: Column(
+          children: <Widget>[
+            TabBar(
+              controller: controller,
+              tabs: const <Widget>[Text('Tab 1'), Text('Tab 2'), Text('Tab 3')],
+            ),
+            SizedBox.square(
+              dimension: 400.0,
+              child: TabBarView(
+                controller: controller,
+                children: const <Widget>[Text('1'), Text('2'), Text('3')],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final PageController pageController = tester
+        .widget<PageView>(find.byType(PageView))
+        .controller!;
+
+    // Both taps occur before the first animation frame ticks.
+    await tester.tap(find.text('Tab 3'));
+    await tester.tap(find.text('Tab 1'));
+    await tester.pumpAndSettle();
+
+    expect(controller.index, 0);
+    expect(controller.indexIsChanging, isFalse);
+    expect(pageController.page, 0.0);
+    expect(find.text('1'), findsOneWidget);
+
+    // Three taps across a single frame ending back on the starting tab.
+    await tester.tap(find.text('Tab 2'));
+    await tester.pump();
+    await tester.tap(find.text('Tab 3'));
+    await tester.tap(find.text('Tab 1'));
+    await tester.pumpAndSettle();
+
+    expect(controller.index, 0);
+    expect(controller.indexIsChanging, isFalse);
+    expect(pageController.page, 0.0);
+    expect(find.text('1'), findsOneWidget);
+  });
 }
