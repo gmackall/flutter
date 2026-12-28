@@ -4289,8 +4289,12 @@ Iterable<DiagnosticsNode> _describeRelevantUserCode(Element element, ErrorSummar
     return true;
   }
 
-  if (processElement(element)) {
-    element.visitAncestorElements(processElement);
+  // Use debugGetDiagnosticChain instead of visitAncestorElements because the
+  // error-causing element may already have been deactivated or marked failed.
+  for (final Element target in element.debugGetDiagnosticChain()) {
+    if (!processElement(target)) {
+      break;
+    }
   }
   return nodes;
 }

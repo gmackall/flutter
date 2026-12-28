@@ -2195,6 +2195,9 @@ class RootElement extends Element with RootElementMixin {
     try {
       _child = updateChild(_child, (widget as RootWidget).child, /* slot */ null);
     } catch (exception, stack) {
+      if (kDebugMode) {
+        BuildOwner.debugClearFailedElement(owner);
+      }
       final details = FlutterErrorDetails(
         exception: exception,
         stack: stack,

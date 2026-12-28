@@ -150,6 +150,9 @@ class RenderObjectToWidgetElement<T extends RenderObject> extends RenderTreeRoot
         _rootChildSlot,
       );
     } catch (exception, stack) {
+      if (kDebugMode) {
+        BuildOwner.debugClearFailedElement(owner);
+      }
       final details = FlutterErrorDetails(
         exception: exception,
         stack: stack,

@@ -243,17 +243,23 @@ class _LayoutBuilderElement<LayoutInfoType> extends RenderObjectElement {
           ),
         );
       }
+      if (kDebugMode) {
+        BuildOwner.debugClearFailedElement(owner);
+      }
       try {
         _child = updateChild(_child, built, null);
         assert(_child != null);
       } catch (e, stack) {
+        final Element debugErrorElement = kDebugMode
+            ? BuildOwner.debugTakeFailedElement(owner, this)
+            : this;
         built = ErrorWidget.builder(
           _reportException(
             ErrorDescription('building $widget'),
             e,
             stack,
             informationCollector: () => <DiagnosticsNode>[
-              if (kDebugMode) DiagnosticsDebugCreator(DebugCreator(this)),
+              if (kDebugMode) DiagnosticsDebugCreator(DebugCreator(debugErrorElement)),
             ],
           ),
         );

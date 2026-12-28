@@ -2173,6 +2173,9 @@ class _InactiveElements {
     try {
       element.deactivate();
     } catch (_) {
+      if (kDebugMode) {
+        element.owner?._debugRecordFailedElement(element);
+      }
       Element._deactivateFailedSubtreeRecursively(element);
       rethrow;
     }
@@ -2795,15 +2798,21 @@ final class BuildScope {
       }());
       FlutterTimeline.startSync('${element.widget.runtimeType}', arguments: debugTimelineArguments);
     }
+    if (kDebugMode) {
+      element.owner?._debugClearFailedElement();
+    }
     try {
       element.rebuild();
     } catch (e, stack) {
+      final Element debugErrorElement = kDebugMode
+          ? BuildOwner.debugTakeFailedElement(element.owner, element)
+          : element;
       _reportException(
         ErrorDescription('while rebuilding dirty elements'),
         e,
         stack,
         informationCollector: () => <DiagnosticsNode>[
-          if (kDebugMode) DiagnosticsDebugCreator(DebugCreator(element)),
+          if (kDebugMode) DiagnosticsDebugCreator(DebugCreator(debugErrorElement)),
           element.describeElement('The element being rebuilt at the time was'),
         ],
       );
@@ -3053,6 +3062,80 @@ class BuildOwner {
   bool get debugBuilding => _debugBuilding;
   bool _debugBuilding = false;
   Element? _debugCurrentBuildTarget;
+  Element? _debugFailedElement;
+  Element? _debugFailedLocalElement;
+
+  void _debugClearFailedElement() {
+    _debugFailedElement = null;
+    _debugFailedLocalElement = null;
+  }
+
+  static Element? _debugFindLocalElement(Element element) {
+    if (!WidgetInspectorService.instance.isWidgetCreationTracked()) {
+      return null;
+    }
+    Element? current = element;
+    while (current != null) {
+      if (debugIsLocalCreationLocation(current)) {
+        return current;
+      }
+      current = current._parent;
+    }
+    return null;
+  }
+
+  void _debugRecordFailedElement(Element element) {
+    if (_debugFailedElement == null) {
+      _debugFailedElement = element;
+      // Resolve the nearest local ancestor before cleanup detaches `element`
+      // from its parent (e.g. via _deactivateFailedChildSilently).
+      _debugFailedLocalElement = _debugFindLocalElement(element);
+    }
+  }
+
+  void _debugRecordFailedParent(Element parent) {
+    if (_debugFailedElement != null && _debugFailedLocalElement == null) {
+      _debugFailedLocalElement = _debugFindLocalElement(parent);
+    }
+  }
+
+  Element _debugTakeFailedElement(Element fallback) {
+    final Element? failedElement = _debugFailedElement;
+    final Element? failedLocalElement = _debugFailedLocalElement;
+    _debugClearFailedElement();
+    if (failedElement == null) {
+      return fallback;
+    }
+    if (failedLocalElement != null) {
+      return failedLocalElement;
+    }
+    // If `failedElement` was already detached (for example by
+    // deactivateChild), its parent chain no longer reaches `fallback`, so
+    // check `fallback` for a local creation location before returning the
+    // non-local failing element.
+    return _debugFindLocalElement(fallback) ?? failedElement;
+  }
+
+  /// Clears any element recorded as having thrown during an element lifecycle
+  /// callback on `owner`.
+  ///
+  /// Only intended to be called in debug mode immediately before invoking
+  /// [Element.updateChild] or [Element.rebuild] at an error-reporting boundary.
+  @internal
+  static void debugClearFailedElement(BuildOwner? owner) {
+    owner?._debugClearFailedElement();
+  }
+
+  /// Returns the element associated with the innermost lifecycle exception
+  /// recorded on `owner`, falling back to `fallback`, and clears the record.
+  ///
+  /// Only intended to be called in debug mode when reporting exceptions caught
+  /// at an error-reporting boundary around [Element.updateChild] or
+  /// [Element.rebuild].
+  @internal
+  static Element debugTakeFailedElement(BuildOwner? owner, Element fallback) {
+    return owner?._debugTakeFailedElement(fallback) ?? fallback;
+  }
 
   /// Establishes a scope in which calls to [State.setState] are forbidden, and
   /// calls the given `callback`.
@@ -3161,6 +3244,9 @@ class BuildOwner {
     } finally {
       buildScope._building = false;
       _scheduledFlushDirtyElements = false;
+      if (kDebugMode) {
+        _debugClearFailedElement();
+      }
       if (!kReleaseMode) {
         FlutterTimeline.finishSync();
       }
@@ -4083,7 +4169,22 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
           }());
           FlutterTimeline.startSync('${newWidget.runtimeType}', arguments: debugTimelineArguments);
         }
-        child.update(newWidget);
+        if (kDebugMode) {
+          // Use try/finally instead of try/catch so debuggers keep treating
+          // exceptions caught by an enclosing @pragma('vm:notify-debugger-on-exception')
+          // handler as unhandled.
+          var completed = false;
+          try {
+            child.update(newWidget);
+            completed = true;
+          } finally {
+            if (!completed) {
+              child.owner?._debugRecordFailedElement(child);
+            }
+          }
+        } else {
+          child.update(newWidget);
+        }
         if (isTimelineTracked) {
           FlutterTimeline.finishSync();
         }
@@ -4638,6 +4739,12 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
           return newChild;
         }
       } catch (_) {
+        if (kDebugMode) {
+          owner?._debugRecordFailedElement(newChild);
+          // Preserve the parent chain if `newChild.mount` threw before
+          // `super.mount` assigned `newChild._parent`.
+          owner?._debugRecordFailedParent(this);
+        }
         // Attempt to do some clean-up if activation or mount fails
         // to leave tree in a reasonable state.
         _deactivateFailedChildSilently(newChild);
@@ -4682,7 +4789,23 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
     assert(child._parent == this);
     child._parent = null;
     child.detachRenderObject();
-    owner!._inactiveElements.add(child); // this eventually calls child.deactivate()
+    if (kDebugMode) {
+      // Use try/finally instead of try/catch so debuggers keep treating
+      // exceptions caught by an enclosing @pragma('vm:notify-debugger-on-exception')
+      // handler as unhandled, and preserve `this` because `child._parent` was
+      // already cleared above.
+      var completed = false;
+      try {
+        owner!._inactiveElements.add(child);
+        completed = true;
+      } finally {
+        if (!completed) {
+          owner?._debugRecordFailedParent(this);
+        }
+      }
+    } else {
+      owner!._inactiveElements.add(child); // this eventually calls child.deactivate()
+    }
     assert(() {
       if (debugPrintGlobalKeyedWidgetLifecycle) {
         if (child.widget.key is GlobalKey) {
@@ -4782,7 +4905,19 @@ abstract class Element extends DiagnosticableTree implements BuildContext {
 
   static void _activateRecursively(Element element) {
     assert(element._lifecycleState == _ElementLifecycle.inactive);
-    element.activate();
+    if (kDebugMode) {
+      var completed = false;
+      try {
+        element.activate();
+        completed = true;
+      } finally {
+        if (!completed) {
+          element.owner?._debugRecordFailedElement(element);
+        }
+      }
+    } else {
+      element.activate();
+    }
     assert(element._lifecycleState == _ElementLifecycle.active);
     element.visitChildren(_activateRecursively);
   }
@@ -5886,17 +6021,23 @@ abstract class ComponentElement extends Element {
       // that attempts to markNeedsBuild() during build() will be ignored.
       super.performRebuild(); // clears the "dirty" flag
     }
+    if (kDebugMode) {
+      owner?._debugClearFailedElement();
+    }
     try {
       _child = updateChild(_child, built, slot);
       assert(_child != null);
     } catch (e, stack) {
+      final Element debugErrorElement = kDebugMode
+          ? BuildOwner.debugTakeFailedElement(owner, this)
+          : this;
       built = ErrorWidget.builder(
         _reportException(
           ErrorDescription('building $this'),
           e,
           stack,
           informationCollector: () => <DiagnosticsNode>[
-            if (kDebugMode) DiagnosticsDebugCreator(DebugCreator(this)),
+            if (kDebugMode) DiagnosticsDebugCreator(DebugCreator(debugErrorElement)),
           ],
         ),
       );

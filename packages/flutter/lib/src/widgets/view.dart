@@ -520,10 +520,16 @@ class _RawViewElement extends RenderTreeRootElement {
   Element? _child;
 
   void _updateChild() {
+    if (kDebugMode) {
+      BuildOwner.debugClearFailedElement(owner);
+    }
     try {
       final Widget child = (widget as _RawViewInternal).builder(this, _effectivePipelineOwner);
       _child = updateChild(_child, child, null);
     } catch (e, stack) {
+      final Element debugErrorElement = kDebugMode
+          ? BuildOwner.debugTakeFailedElement(owner, this)
+          : this;
       final details = FlutterErrorDetails(
         exception: e,
         stack: stack,
@@ -531,7 +537,7 @@ class _RawViewElement extends RenderTreeRootElement {
         context: ErrorDescription('building $this'),
         informationCollector: !kDebugMode
             ? null
-            : () => <DiagnosticsNode>[DiagnosticsDebugCreator(DebugCreator(this))],
+            : () => <DiagnosticsNode>[DiagnosticsDebugCreator(DebugCreator(debugErrorElement))],
       );
       FlutterError.reportError(details);
       final Widget error = ErrorWidget.builder(details);
