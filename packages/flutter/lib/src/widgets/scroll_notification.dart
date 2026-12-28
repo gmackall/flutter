@@ -232,8 +232,11 @@ class OverscrollNotification extends ScrollNotification {
     this.dragDetails,
     required this.overscroll,
     this.velocity = 0.0,
-  }) : assert(overscroll.isFinite),
-       assert(overscroll != 0.0);
+  }) : assert(
+         overscroll.isFinite,
+         'OverscrollNotification.overscroll must be finite, got $overscroll.',
+       ),
+       assert(overscroll != 0.0, 'OverscrollNotification.overscroll must not be zero.');
 
   /// If the [Scrollable] overscrolled because of a drag, the details about that
   /// drag update.
