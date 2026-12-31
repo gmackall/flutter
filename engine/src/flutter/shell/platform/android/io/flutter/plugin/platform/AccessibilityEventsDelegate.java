@@ -51,11 +51,42 @@ class AccessibilityEventsDelegate {
     return accessibilityBridge.onAccessibilityHoverEvent(event, ignorePlatformViews);
   }
 
+  /**
+   * Notifies the attached {@link AccessibilityBridge} that the Flutter-owned wrapper view for
+   * {@code platformViewId} has been attached to the view hierarchy.
+   */
+  public void onPlatformViewAttached(int platformViewId) {
+    if (accessibilityBridge == null) {
+      return;
+    }
+    accessibilityBridge.onPlatformViewAttached(platformViewId);
+  }
+
+  /**
+   * Notifies the attached {@link AccessibilityBridge} that the Flutter-owned {@code wrapperView}
+   * for {@code platformViewId} is being disposed so any tracked wrapper reference and accessibility
+   * delegate can be released immediately without relying on controller lookups after {@code
+   * platformViews} removal.
+   */
+  public void onPlatformViewDetached(int platformViewId, @NonNull View wrapperView) {
+    if (accessibilityBridge == null) {
+      return;
+    }
+    accessibilityBridge.onPlatformViewDetached(platformViewId, wrapperView);
+  }
+
   /*
    * This setter should only be used directly in PlatformViewsController when attached/detached to an accessibility
    * bridge.
    */
   void setAccessibilityBridge(@Nullable AccessibilityBridge accessibilityBridge) {
     this.accessibilityBridge = accessibilityBridge;
+  }
+
+  /** Clears the attached {@link AccessibilityBridge} only if it matches {@code bridge}. */
+  void detachAccessibilityBridge(@NonNull AccessibilityBridge bridge) {
+    if (this.accessibilityBridge == bridge) {
+      this.accessibilityBridge = null;
+    }
   }
 }

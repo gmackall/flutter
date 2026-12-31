@@ -55,6 +55,19 @@ public class PlatformViewsControllerDelegator
         : platformViewsController.getPlatformViewById(viewId);
   }
 
+  @Nullable
+  @Override
+  public View getPlatformViewWrapperById(int viewId) {
+    // Check pvc2's wrapper map directly before falling back to pvc1 so mid-dispose lookups (after
+    // platformViews.remove(viewId)) still resolve to pvc2, while uninitialized pvc2 views return
+    // null instead of leaking to pvc1.
+    final View wrapper = platformViewsController2.getPlatformViewWrapperById(viewId);
+    if (wrapper != null || platformViewsController2.getPlatformViewById(viewId) != null) {
+      return wrapper;
+    }
+    return platformViewsController.getPlatformViewWrapperById(viewId);
+  }
+
   @Override
   public boolean usesVirtualDisplay(int id) {
     return platformViewsController2.getPlatformViewById(id) != null
@@ -72,6 +85,12 @@ public class PlatformViewsControllerDelegator
   public void detachAccessibilityBridge() {
     platformViewsController.detachAccessibilityBridge();
     platformViewsController2.detachAccessibilityBridge();
+  }
+
+  @Override
+  public void detachAccessibilityBridge(@NonNull AccessibilityBridge accessibilityBridge) {
+    platformViewsController.detachAccessibilityBridge(accessibilityBridge);
+    platformViewsController2.detachAccessibilityBridge(accessibilityBridge);
   }
 
   @Override

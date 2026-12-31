@@ -41,10 +41,12 @@ import io.flutter.view.AccessibilityStringBuilder.LocaleStringAttribute;
 import io.flutter.view.AccessibilityStringBuilder.SpellOutStringAttribute;
 import io.flutter.view.AccessibilityStringBuilder.StringAttribute;
 import io.flutter.view.AccessibilityStringBuilder.StringAttributeType;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -176,6 +178,49 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
   @NonNull @VisibleForTesting
   final Map<Integer, SemanticsNode> flutterSemanticsTree = new HashMap<>();
 
+  // Monotonic identifier assigned to each AccessibilityBridge instance so an older bridge can
+  // never reclaim a platform view wrapper after a newer bridge has claimed (or released) it.
+  private static final AtomicLong nextBridgeId = new AtomicLong();
+  private final long bridgeId = nextBridgeId.incrementAndGet();
+
+  // Tracks which AccessibilityBridge currently owns the AccessibilityDelegate and accessibility
+  // importance of each Flutter-owned platform view wrapper. Wrappers are owned by the engine and
+  // can outlive a FlutterView; tracking ownership prevents a delayed release() on an older bridge
+  // from clearing a newer bridge's delegate or importance, or a stale bridge from linking a
+  // wrapper already claimed by a newer bridge. Stored externally because
+  // View#getAccessibilityDelegate() is API 29+ while Flutter supports API 24+. Only accessed on
+  // the UI thread.
+  @NonNull
+  private static final Map<View, WeakReference<AccessibilityBridge>> activeWrapperOwners =
+      new WeakHashMap<>();
+
+  // Highest bridgeId that has ever claimed each wrapper view, preventing an older bridge from
+  // taking over (or mutating) a wrapper once a newer bridge has owned it—even across distinct
+  // delegates or after the newer bridge releases. Only accessed on the UI thread.
+  @NonNull private static final Map<View, Long> lastWrapperBridgeIds = new WeakHashMap<>();
+
+  // Tracks the latest live AccessibilityBridge registered on each shared delegate and channel so
+  // superseded bridges reject late wrapper mutations/takeovers and do not disconnect a newer
+  // bridge on release(). Only accessed on the UI thread.
+  @NonNull
+  private static final Map<PlatformViewsAccessibilityDelegate, WeakReference<AccessibilityBridge>>
+      activeBridgesByDelegate = new WeakHashMap<>();
+
+  @NonNull
+  private static final Map<AccessibilityChannel, WeakReference<AccessibilityBridge>>
+      activeBridgesByChannel = new WeakHashMap<>();
+
+  // Maps platformViewId -> live visible non-virtual-display SemanticsNode from the latest
+  // updateSemantics() pass. Used for O(1) lookup in onPlatformViewAttached() and dynamic
+  // parent/traversal resolution in PlatformViewWrapperAccessibilityDelegate.
+  @NonNull private final Map<Integer, SemanticsNode> visiblePlatformViewNodes = new HashMap<>();
+
+  // Tracks Flutter-owned platform view wrappers (e.g., PlatformViewWrapper / FlutterMutatorView)
+  // currently attached by this AccessibilityBridge, keyed by platformViewId.
+  @NonNull
+  private final Map<Integer, AttachedPlatformViewWrapper> attachedPlatformViewWrappers =
+      new HashMap<>();
+
   // The set of all custom Flutter accessibility actions that are present in the running
   // Flutter app, stored as a Map from each action's ID to the definition of the custom
   // accessibility
@@ -304,6 +349,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
 
   // Set to true after {@code release} has been invoked.
   private boolean isReleased = false;
+  private boolean isSuperseded = false;
 
   // Handler for all messages received from Flutter via the {@code accessibilityChannel}
   final AccessibilityChannel.AccessibilityMessageHandler accessibilityMessageHandler =
@@ -396,7 +442,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
           new AccessibilityManager.AccessibilityStateChangeListener() {
             @Override
             public void onAccessibilityStateChanged(boolean accessibilityEnabled) {
-              if (isReleased) {
+              if (isReleased || isSuperseded) {
                 return;
               }
               if (accessibilityEnabled) {
@@ -537,6 +583,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     this.contentResolver = contentResolver;
     this.accessibilityViewEmbedder = accessibilityViewEmbedder;
     this.platformViewsAccessibilityDelegate = platformViewsAccessibilityDelegate;
+    registerActiveBridge(activeBridgesByChannel, accessibilityChannel, this);
     accessibilityChannel.setAccessibilityMessageHandler(accessibilityMessageHandler);
     // Tell Flutter whether accessibility is initially active or not. Then register a listener
     // to be notified of changes in the future.
@@ -549,7 +596,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
         new AccessibilityManager.TouchExplorationStateChangeListener() {
           @Override
           public void onTouchExplorationStateChanged(boolean isTouchExplorationEnabled) {
-            if (isReleased) {
+            if (isReleased || isSuperseded) {
               return;
             }
             if (!isTouchExplorationEnabled) {
@@ -610,6 +657,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
       highContrastObserver = null;
     }
 
+    registerActiveBridge(activeBridgesByDelegate, platformViewsAccessibilityDelegate, this);
     platformViewsAccessibilityDelegate.attachAccessibilityBridge(this);
   }
 
@@ -638,7 +686,10 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
    */
   public void release() {
     isReleased = true;
-    platformViewsAccessibilityDelegate.detachAccessibilityBridge();
+    detachAllPlatformViewWrappers();
+    if (unregisterActiveBridge(activeBridgesByDelegate, platformViewsAccessibilityDelegate, this)) {
+      platformViewsAccessibilityDelegate.detachAccessibilityBridge(this);
+    }
     setOnAccessibilityChangeListener(null);
     accessibilityManager.removeAccessibilityStateChangeListener(accessibilityStateChangeListener);
     accessibilityManager.removeTouchExplorationStateChangeListener(
@@ -649,7 +700,9 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
       Api34Impl.unregisterHighContrastObserver(
           rootAccessibilityView.getContext(), highContrastObserver);
     }
-    accessibilityChannel.setAccessibilityMessageHandler(null);
+    if (unregisterActiveBridge(activeBridgesByChannel, accessibilityChannel, this)) {
+      accessibilityChannel.setAccessibilityMessageHandler(null);
+    }
   }
 
   /** Returns true if the Android OS currently has accessibility enabled, false otherwise. */
@@ -842,11 +895,15 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     AccessibilityNodeConfigurator roleConfigurator = RoleConfiguratorFactory.getConfigurator(role);
     roleConfigurator.configure(result, semanticsNode);
 
-    if (semanticsNode.parent != null) {
+    SemanticsNode accessibilityParent =
+        semanticsNode.traversalParentNode != null
+            ? semanticsNode.traversalParentNode
+            : semanticsNode.parent;
+    if (accessibilityParent != null) {
       if (BuildConfig.DEBUG && semanticsNode.id <= ROOT_NODE_ID) {
         Log.e(TAG, "Semantics node id is not > ROOT_NODE_ID.");
       }
-      result.setParent(rootAccessibilityView, semanticsNode.parent.id);
+      result.setParent(rootAccessibilityView, accessibilityParent.id);
     } else {
       if (BuildConfig.DEBUG && semanticsNode.id != ROOT_NODE_ID) {
         Log.e(TAG, "Semantics node id does not equal ROOT_NODE_ID.");
@@ -854,14 +911,11 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
       result.setParent(rootAccessibilityView);
     }
 
-    if (semanticsNode.previousNodeId != -1) {
-      // Requires at least android api 22.
-      result.setTraversalAfter(rootAccessibilityView, semanticsNode.previousNodeId);
-    }
+    applyTraversalAfter(result, semanticsNode.previousNodeId);
 
     Rect bounds = semanticsNode.getGlobalRect();
-    if (semanticsNode.parent != null) {
-      Rect parentBounds = semanticsNode.parent.getGlobalRect();
+    if (accessibilityParent != null) {
+      Rect parentBounds = accessibilityParent.getGlobalRect();
       Rect boundsInParent = new Rect(bounds);
       boundsInParent.offset(-parentBounds.left, -parentBounds.top);
       result.setBoundsInParent(boundsInParent);
@@ -874,29 +928,32 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     result.setEnabled(
         !semanticsNode.hasFlag(Flag.HAS_ENABLED_STATE) || semanticsNode.hasFlag(Flag.IS_ENABLED));
 
+    boolean nodeIsHiddenOrAncestorHidden = isHiddenOrAncestorHidden(semanticsNode);
     for (SemanticsNode child : semanticsNode.childrenInTraversalOrder) {
       if (child.hasFlag(Flag.IS_HIDDEN)) {
         continue;
       }
-      if (child.platformViewId != -1) {
-        View embeddedView =
-            platformViewsAccessibilityDelegate.getPlatformViewById(child.platformViewId);
-
-        // Add the embedded view as a child of the current accessibility node if it's not
-        // using a virtual display.
+      if (!isReleased
+          && !isSuperseded
+          && !nodeIsHiddenOrAncestorHidden
+          && child.platformViewId != -1
+          && !platformViewsAccessibilityDelegate.usesVirtualDisplay(child.platformViewId)) {
+        // Add the Flutter-owned platform view wrapper (PlatformViewWrapper / FlutterMutatorView)
+        // as a child of the current virtual node instead of linking directly to the plugin's
+        // embedded view.
         //
-        // In this case, the view is in the Activity's view hierarchy, so it doesn't need to be
-        // mirrored.
-        //
-        // See the case above for how virtual displays are handled.
-        if (!platformViewsAccessibilityDelegate.usesVirtualDisplay(child.platformViewId)) {
-          if (embeddedView != null) {
-            // The embedded view is initially marked as not important at creation in the platform
-            // view controller, so we must explicitly mark it as important here.
-            embeddedView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-            result.addChild(embeddedView);
-            continue;
-          }
+        // Android's AccessibilityNodeIdManager#findView returns null for any target View that is
+        // not important for accessibility under compressed traversal (TalkBack). Marking the
+        // Flutter-owned wrapper as IMPORTANT_FOR_ACCESSIBILITY_YES guarantees that the virtual-to-
+        // View link resolves, while leaving the plugin's embedded view completely unmodified so
+        // standard Android ViewGroup#addChildrenForAccessibility handles AUTO containers,
+        // TextViews, and plugin-specified NO / NO_HIDE_DESCENDANTS natively. Wrapper attachment
+        // and importance are managed solely by updateSemantics() and onPlatformViewAttached() so
+        // createAccessibilityNodeInfo() remains read-only.
+        View wrapperView = getOwnedAttachedWrapper(child.platformViewId);
+        if (wrapperView != null) {
+          result.addChild(wrapperView);
+          continue;
         }
       }
       result.addChild(rootAccessibilityView, child.id);
@@ -1535,10 +1592,22 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
       @NonNull String[] strings,
       @NonNull ByteBuffer[] stringAttributeArgs) {
     ArrayList<SemanticsNode> updated = new ArrayList<>();
+    Set<Integer> stalePlatformViewIds = null;
     while (buffer.hasRemaining()) {
       int id = buffer.getInt();
       SemanticsNode semanticsNode = getOrCreateSemanticsNode(id);
+      int previousPlatformViewId = semanticsNode.platformViewId;
+      boolean hadPreviousConfig = semanticsNode.hadPreviousConfig;
       semanticsNode.updateWith(buffer, strings, stringAttributeArgs);
+      if (hadPreviousConfig
+          && previousPlatformViewId != -1
+          && previousPlatformViewId != semanticsNode.platformViewId
+          && !platformViewsAccessibilityDelegate.usesVirtualDisplay(previousPlatformViewId)) {
+        if (stalePlatformViewIds == null) {
+          stalePlatformViewIds = new HashSet<>();
+        }
+        stalePlatformViewIds.add(previousPlatformViewId);
+      }
       if (semanticsNode.hasFlag(Flag.IS_HIDDEN)) {
         continue;
       }
@@ -1547,14 +1616,6 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
       }
       if (semanticsNode.hadPreviousConfig) {
         updated.add(semanticsNode);
-      }
-      if (semanticsNode.platformViewId != -1
-          && !platformViewsAccessibilityDelegate.usesVirtualDisplay(semanticsNode.platformViewId)) {
-        View embeddedView =
-            platformViewsAccessibilityDelegate.getPlatformViewById(semanticsNode.platformViewId);
-        if (embeddedView != null) {
-          embeddedView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        }
       }
     }
 
@@ -1606,10 +1667,22 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
       Map.Entry<Integer, SemanticsNode> entry = it.next();
       SemanticsNode object = entry.getValue();
       if (!visitedObjects.contains(object)) {
+        if (object.platformViewId != -1
+            && !platformViewsAccessibilityDelegate.usesVirtualDisplay(object.platformViewId)) {
+          if (stalePlatformViewIds == null) {
+            stalePlatformViewIds = new HashSet<>();
+          }
+          stalePlatformViewIds.add(object.platformViewId);
+        }
         willRemoveSemanticsNode(object);
         it.remove();
       }
     }
+
+    // Reconcile platform view wrappers after both updateRecursively and stale-node removal so
+    // replacing a SemanticsNode id or moving a platformViewId between nodes in a single update
+    // never transiently detaches the live wrapper (which would clear accessibility focus).
+    reconcilePlatformViewWrappers(visitedObjects, stalePlatformViewIds);
 
     // TODO(goderbauer): Send this event only once (!) for changed subtrees,
     //     see https://github.com/flutter/flutter/issues/14534
@@ -1928,6 +2001,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     // inputFocusedSemanticsNode,
     //                    and hoveredObject.  Is this a hook method or a command?
     semanticsNodeToBeRemoved.parent = null;
+    semanticsNodeToBeRemoved.traversalParentNode = null;
 
     if (semanticsNodeToBeRemoved.platformViewId != -1
         && embeddedAccessibilityFocusedNodeId != null
@@ -1940,16 +2014,6 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
           embeddedAccessibilityFocusedNodeId,
           AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
       embeddedAccessibilityFocusedNodeId = null;
-    }
-
-    if (semanticsNodeToBeRemoved.platformViewId != -1) {
-      View embeddedView =
-          platformViewsAccessibilityDelegate.getPlatformViewById(
-              semanticsNodeToBeRemoved.platformViewId);
-      if (embeddedView != null) {
-        embeddedView.setImportantForAccessibility(
-            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-      }
     }
 
     if (accessibilityFocusedSemanticsNode == semanticsNodeToBeRemoved) {
@@ -1969,6 +2033,434 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
   }
 
   /**
+   * Called by the platform views controller when a Flutter-owned wrapper view is attached to the
+   * view hierarchy. If the semantics tree already contains a visible node for {@code
+   * platformViewId}, enables accessibility on the wrapper and notifies Android to refresh the
+   * parent's subtree.
+   *
+   * <p>This member is not intended for public use.
+   */
+  public void onPlatformViewAttached(int platformViewId) {
+    if (isReleased
+        || isSuperseded
+        || platformViewsAccessibilityDelegate.usesVirtualDisplay(platformViewId)) {
+      return;
+    }
+    SemanticsNode semanticsNode = visiblePlatformViewNodes.get(platformViewId);
+    if (semanticsNode == null || isHiddenOrAncestorHidden(semanticsNode)) {
+      return;
+    }
+    View wrapperView =
+        platformViewsAccessibilityDelegate.getPlatformViewWrapperById(platformViewId);
+    if (wrapperView == null) {
+      return;
+    }
+    if (attachPlatformViewWrapper(platformViewId, wrapperView)
+        && rootAccessibilityView.getParent() != null) {
+      int parentId =
+          semanticsNode.traversalParentNode != null
+              ? semanticsNode.traversalParentNode.id
+              : ROOT_NODE_ID;
+      sendWindowContentChangeEvent(parentId, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+    }
+  }
+
+  /**
+   * Called by the platform views controller when a Flutter-owned {@code wrapperView} is disposed so
+   * any tracked wrapper reference and accessibility delegate are released immediately.
+   *
+   * <p>This member is not intended for public use.
+   */
+  public void onPlatformViewDetached(int platformViewId, @NonNull View wrapperView) {
+    if (isReleased || isSuperseded) {
+      return;
+    }
+    AttachedPlatformViewWrapper attached = attachedPlatformViewWrappers.get(platformViewId);
+    if (attached != null && attached.wrapperView == wrapperView) {
+      attachedPlatformViewWrappers.remove(platformViewId);
+      visiblePlatformViewNodes.remove(platformViewId);
+      clearAttachedWrapper(attached);
+      return;
+    }
+    if (attached == null
+        && platformViewsAccessibilityDelegate.getPlatformViewWrapperById(platformViewId)
+            == wrapperView) {
+      visiblePlatformViewNodes.remove(platformViewId);
+    }
+    if (isOwnerOrUnowned(wrapperView) && !isWrapperAttachedToAnyPlatformView(wrapperView)) {
+      setImportantForAccessibilityIfChanged(
+          wrapperView, View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    }
+  }
+
+  private void collectTraversalHierarchy(
+      @NonNull SemanticsNode node,
+      @Nullable SemanticsNode parent,
+      boolean ancestorHidden,
+      @NonNull Set<SemanticsNode> visitedTraversalNodes,
+      @NonNull Set<Integer> hiddenPlatformViewIds) {
+    if (!visitedTraversalNodes.add(node)) {
+      return;
+    }
+    node.traversalParentNode = parent;
+    boolean isHidden = ancestorHidden || node.hasFlag(Flag.IS_HIDDEN);
+    if (node.platformViewId != -1
+        && !platformViewsAccessibilityDelegate.usesVirtualDisplay(node.platformViewId)) {
+      if (isHidden) {
+        hiddenPlatformViewIds.add(node.platformViewId);
+      } else {
+        visiblePlatformViewNodes.put(node.platformViewId, node);
+      }
+    }
+    for (SemanticsNode child : node.childrenInTraversalOrder) {
+      collectTraversalHierarchy(
+          child, node, isHidden, visitedTraversalNodes, hiddenPlatformViewIds);
+    }
+  }
+
+  private void reconcilePlatformViewWrappers(
+      @NonNull Set<SemanticsNode> visitedObjects, @Nullable Set<Integer> stalePlatformViewIds) {
+    visiblePlatformViewNodes.clear();
+    if (isReleased || isSuperseded) {
+      return;
+    }
+    // Derive accessibility parentage and hidden-ancestor state strictly from traversal edges so
+    // OverlayPortal hit-test parents (which also write SemanticsNode#parent in updateWith) cannot
+    // hide or reparent a wrapper along a visible traversal path regardless of delta order.
+    Set<SemanticsNode> visitedTraversalNodes = new HashSet<>();
+    Set<Integer> hiddenPlatformViewIds = new HashSet<>();
+    SemanticsNode rootObject = getRootSemanticsNode();
+    if (rootObject != null) {
+      collectTraversalHierarchy(
+          rootObject, null, false, visitedTraversalNodes, hiddenPlatformViewIds);
+    }
+    for (SemanticsNode semanticsNode : visitedObjects) {
+      if (!visitedTraversalNodes.contains(semanticsNode)) {
+        semanticsNode.traversalParentNode = null;
+        semanticsNode.previousNodeId = -1;
+        if (semanticsNode.platformViewId != -1
+            && !platformViewsAccessibilityDelegate.usesVirtualDisplay(
+                semanticsNode.platformViewId)) {
+          hiddenPlatformViewIds.add(semanticsNode.platformViewId);
+        }
+      }
+    }
+
+    // Detach non-visible/removed platform views before attaching visible ones: live IDs are
+    // excluded from idsToDetach (no transient churn on reparenting/ID replacement), and any View
+    // reused by a custom delegate from a removed ID to a newly added ID is cleaned up before
+    // being attached to its new ID.
+    Set<Integer> idsToDetach = null;
+    idsToDetach = addNonVisiblePlatformViewIds(idsToDetach, attachedPlatformViewWrappers.keySet());
+    idsToDetach = addNonVisiblePlatformViewIds(idsToDetach, hiddenPlatformViewIds);
+    idsToDetach = addNonVisiblePlatformViewIds(idsToDetach, stalePlatformViewIds);
+    if (idsToDetach != null) {
+      for (int id : idsToDetach) {
+        detachPlatformViewWrapper(id);
+      }
+    }
+
+    for (Map.Entry<Integer, SemanticsNode> entry : visiblePlatformViewNodes.entrySet()) {
+      int platformViewId = entry.getKey();
+      View wrapperView =
+          platformViewsAccessibilityDelegate.getPlatformViewWrapperById(platformViewId);
+      if (wrapperView != null) {
+        attachPlatformViewWrapper(platformViewId, wrapperView);
+      } else {
+        AttachedPlatformViewWrapper attached = attachedPlatformViewWrappers.remove(platformViewId);
+        if (attached != null) {
+          clearAttachedWrapper(attached);
+        }
+      }
+    }
+  }
+
+  @Nullable
+  private Set<Integer> addNonVisiblePlatformViewIds(
+      @Nullable Set<Integer> target, @Nullable Set<Integer> candidates) {
+    if (candidates == null) {
+      return target;
+    }
+    for (Integer id : candidates) {
+      if (!visiblePlatformViewNodes.containsKey(id)) {
+        if (target == null) {
+          target = new HashSet<>();
+        }
+        target.add(id);
+      }
+    }
+    return target;
+  }
+
+  private boolean isHiddenOrAncestorHidden(@NonNull SemanticsNode node) {
+    SemanticsNode current = node;
+    while (current != null) {
+      if (current.hasFlag(Flag.IS_HIDDEN)) {
+        return true;
+      }
+      current = current.traversalParentNode;
+    }
+    return false;
+  }
+
+  @Nullable
+  private View getOwnedAttachedWrapper(int platformViewId) {
+    if (isReleased || isSuperseded || platformViewId == -1) {
+      return null;
+    }
+    AttachedPlatformViewWrapper attached = attachedPlatformViewWrappers.get(platformViewId);
+    if (attached == null || !isCurrentOwner(attached.wrapperView)) {
+      return null;
+    }
+    View wrapperView =
+        platformViewsAccessibilityDelegate.getPlatformViewWrapperById(platformViewId);
+    return wrapperView != null && attached.wrapperView == wrapperView ? wrapperView : null;
+  }
+
+  @Nullable
+  private View resolveTraversalAfterWrapper(int previousNodeId) {
+    if (isReleased || isSuperseded || previousNodeId == -1) {
+      return null;
+    }
+    SemanticsNode previousNode = flutterSemanticsTree.get(previousNodeId);
+    if (previousNode == null
+        || previousNode.platformViewId == -1
+        || platformViewsAccessibilityDelegate.usesVirtualDisplay(previousNode.platformViewId)
+        || isHiddenOrAncestorHidden(previousNode)) {
+      return null;
+    }
+    return getOwnedAttachedWrapper(previousNode.platformViewId);
+  }
+
+  private void applyTraversalAfter(@NonNull AccessibilityNodeInfo info, int previousNodeId) {
+    if (previousNodeId == -1) {
+      return;
+    }
+    View previousWrapper = resolveTraversalAfterWrapper(previousNodeId);
+    if (previousWrapper != null) {
+      info.setTraversalAfter(previousWrapper);
+    } else {
+      // Requires at least android api 22.
+      info.setTraversalAfter(rootAccessibilityView, previousNodeId);
+    }
+  }
+
+  private void populatePlatformViewWrapperNodeInfo(
+      int platformViewId, @NonNull View host, @NonNull AccessibilityNodeInfo info) {
+    if (isReleased || isSuperseded) {
+      return;
+    }
+    AttachedPlatformViewWrapper attached = attachedPlatformViewWrappers.get(platformViewId);
+    if (attached == null || attached.wrapperView != host || !isCurrentOwner(host)) {
+      return;
+    }
+    SemanticsNode semanticsNode = visiblePlatformViewNodes.get(platformViewId);
+    if (semanticsNode == null) {
+      return;
+    }
+    if (semanticsNode.traversalParentNode != null) {
+      info.setParent(rootAccessibilityView, semanticsNode.traversalParentNode.id);
+    } else {
+      info.setParent(rootAccessibilityView);
+    }
+    applyTraversalAfter(info, semanticsNode.previousNodeId);
+    // Intentionally leave info.isVisibleToUser() untouched so the real wrapper View reports its
+    // true on-screen visibility: Voice Access and UIAutomator prune entire subtrees under
+    // !isVisibleToUser nodes, and in TalkBack non-actionable native descendants under focusable
+    // Flutter scrollables (which set Action.SCROLL_TO_OFFSET) or FlutterView rely on the visible
+    // wrapper to remain reachable.
+  }
+
+  private static boolean setImportantForAccessibilityIfChanged(@NonNull View view, int mode) {
+    if (view.getImportantForAccessibility() == mode) {
+      return false;
+    }
+    view.setImportantForAccessibility(mode);
+    return true;
+  }
+
+  private static <K> void registerActiveBridge(
+      @NonNull Map<K, WeakReference<AccessibilityBridge>> registry,
+      @NonNull K key,
+      @NonNull AccessibilityBridge bridge) {
+    WeakReference<AccessibilityBridge> previousRef = registry.put(key, new WeakReference<>(bridge));
+    if (previousRef != null) {
+      AccessibilityBridge previous = previousRef.get();
+      if (previous != null && previous != bridge && !previous.isSuperseded) {
+        previous.isSuperseded = true;
+        // Retire the superseded bridge's wrapper attachments immediately so wrappers and their
+        // strongly-referenced delegates do not stay exposed until previous.release() runs (e.g.,
+        // if the replacement bridge initially hides or omits the platform view).
+        previous.detachAllPlatformViewWrappers();
+      }
+    }
+  }
+
+  private static <K> boolean unregisterActiveBridge(
+      @NonNull Map<K, WeakReference<AccessibilityBridge>> registry,
+      @NonNull K key,
+      @NonNull AccessibilityBridge bridge) {
+    WeakReference<AccessibilityBridge> currentRef = registry.get(key);
+    if (currentRef != null && currentRef.get() == bridge) {
+      registry.remove(key);
+      return true;
+    }
+    return false;
+  }
+
+  private boolean hasNewerWrapperOwner(@NonNull View wrapperView) {
+    Long lastId = lastWrapperBridgeIds.get(wrapperView);
+    return lastId != null && lastId > bridgeId;
+  }
+
+  private boolean isWrapperAttachedToAnyPlatformView(@NonNull View wrapperView) {
+    for (AttachedPlatformViewWrapper entry : attachedPlatformViewWrappers.values()) {
+      if (entry.wrapperView == wrapperView) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private boolean isCurrentOwner(@NonNull View wrapperView) {
+    WeakReference<AccessibilityBridge> ownerRef = activeWrapperOwners.get(wrapperView);
+    return ownerRef != null && ownerRef.get() == this;
+  }
+
+  private boolean isOwnerOrUnowned(@NonNull View wrapperView) {
+    if (hasNewerWrapperOwner(wrapperView)) {
+      return false;
+    }
+    WeakReference<AccessibilityBridge> ownerRef = activeWrapperOwners.get(wrapperView);
+    if (ownerRef == null) {
+      return true;
+    }
+    AccessibilityBridge owner = ownerRef.get();
+    return owner == null || owner == this;
+  }
+
+  private boolean canClaimWrapper(@NonNull View wrapperView) {
+    if (isReleased || isSuperseded || hasNewerWrapperOwner(wrapperView)) {
+      return false;
+    }
+    WeakReference<AccessibilityBridge> ownerRef = activeWrapperOwners.get(wrapperView);
+    if (ownerRef == null) {
+      return true;
+    }
+    AccessibilityBridge owner = ownerRef.get();
+    return owner == null
+        || owner == this
+        || owner.isReleased
+        || owner.isSuperseded
+        || bridgeId > owner.bridgeId;
+  }
+
+  private void clearAttachedWrapper(@NonNull AttachedPlatformViewWrapper attached) {
+    if (!isCurrentOwner(attached.wrapperView)) {
+      return;
+    }
+    activeWrapperOwners.remove(attached.wrapperView);
+    if (attached.ownsAccessibilityDelegate) {
+      attached.wrapperView.setAccessibilityDelegate(null);
+    }
+    setImportantForAccessibilityIfChanged(
+        attached.wrapperView, View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+  }
+
+  private boolean attachPlatformViewWrapper(int platformViewId, @NonNull View wrapperView) {
+    if (!canClaimWrapper(wrapperView)) {
+      AttachedPlatformViewWrapper stale = attachedPlatformViewWrappers.get(platformViewId);
+      if (stale != null && stale.wrapperView == wrapperView && !isCurrentOwner(wrapperView)) {
+        attachedPlatformViewWrappers.remove(platformViewId);
+      }
+      return false;
+    }
+    boolean changed = false;
+    AttachedPlatformViewWrapper attached = attachedPlatformViewWrappers.get(platformViewId);
+    if (attached != null && (attached.wrapperView != wrapperView || !isCurrentOwner(wrapperView))) {
+      clearAttachedWrapper(attached);
+      attached = null;
+    }
+    if (attached == null) {
+      // Only install an AccessibilityDelegate on a separate Flutter-owned wrapper view. If a
+      // custom PlatformViewsAccessibilityDelegate falls back to returning the plugin's embedded
+      // view directly, preserve any plugin-installed AccessibilityDelegate.
+      boolean isSeparateWrapper =
+          wrapperView != platformViewsAccessibilityDelegate.getPlatformViewById(platformViewId);
+      if (isSeparateWrapper) {
+        wrapperView.setAccessibilityDelegate(
+            new PlatformViewWrapperAccessibilityDelegate(this, platformViewId));
+      }
+      attached = new AttachedPlatformViewWrapper(wrapperView, isSeparateWrapper);
+      attachedPlatformViewWrappers.put(platformViewId, attached);
+      activeWrapperOwners.put(wrapperView, new WeakReference<>(this));
+      lastWrapperBridgeIds.put(wrapperView, bridgeId);
+      changed = true;
+    }
+    changed |=
+        setImportantForAccessibilityIfChanged(wrapperView, View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+    return changed;
+  }
+
+  private void detachPlatformViewWrapper(int platformViewId) {
+    AttachedPlatformViewWrapper attached = attachedPlatformViewWrappers.remove(platformViewId);
+    if (attached != null) {
+      clearAttachedWrapper(attached);
+    }
+    View wrapperView =
+        platformViewsAccessibilityDelegate.getPlatformViewWrapperById(platformViewId);
+    if (wrapperView != null
+        && (attached == null || attached.wrapperView != wrapperView)
+        && isOwnerOrUnowned(wrapperView)
+        && !isWrapperAttachedToAnyPlatformView(wrapperView)) {
+      setImportantForAccessibilityIfChanged(
+          wrapperView, View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    }
+  }
+
+  private void detachAllPlatformViewWrappers() {
+    for (AttachedPlatformViewWrapper attached : attachedPlatformViewWrappers.values()) {
+      clearAttachedWrapper(attached);
+    }
+    attachedPlatformViewWrappers.clear();
+    visiblePlatformViewNodes.clear();
+  }
+
+  private static final class AttachedPlatformViewWrapper {
+    @NonNull final View wrapperView;
+    final boolean ownsAccessibilityDelegate;
+
+    AttachedPlatformViewWrapper(@NonNull View wrapperView, boolean ownsAccessibilityDelegate) {
+      this.wrapperView = wrapperView;
+      this.ownsAccessibilityDelegate = ownsAccessibilityDelegate;
+    }
+  }
+
+  /**
+   * Installed on Flutter-owned platform view wrappers ({@code PlatformViewWrapper} / {@code
+   * FlutterMutatorView}) so their accessibility parent and traversal order dynamically link back
+   * into Flutter's virtual semantics tree without modifying the plugin's embedded view.
+   */
+  private static final class PlatformViewWrapperAccessibilityDelegate
+      extends View.AccessibilityDelegate {
+    @NonNull private final AccessibilityBridge accessibilityBridge;
+    private final int platformViewId;
+
+    PlatformViewWrapperAccessibilityDelegate(
+        @NonNull AccessibilityBridge accessibilityBridge, int platformViewId) {
+      this.accessibilityBridge = accessibilityBridge;
+      this.platformViewId = platformViewId;
+    }
+
+    @Override
+    public void onInitializeAccessibilityNodeInfo(
+        @NonNull View host, @NonNull AccessibilityNodeInfo info) {
+      super.onInitializeAccessibilityNodeInfo(host, info);
+      accessibilityBridge.populatePlatformViewWrapperNodeInfo(platformViewId, host, info);
+    }
+  }
+
+  /**
    * Resets the {@code AccessibilityBridge}:
    *
    * <ul>
@@ -1979,6 +2471,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
    * </ul>
    */
   public void reset() {
+    detachAllPlatformViewWrappers();
     flutterSemanticsTree.clear();
     if (accessibilityFocusedSemanticsNode != null) {
       sendAccessibilityEvent(
@@ -2242,7 +2735,7 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     int currentValueLength;
     int textSelectionBase;
     int textSelectionExtent;
-    private int platformViewId;
+    private int platformViewId = -1;
     int scrollChildren;
     private int scrollIndex;
     private int traversalParent;
@@ -2317,6 +2810,9 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
     private float[] hitTestTransform;
 
     SemanticsNode parent;
+    // Parent derived strictly from childrenInTraversalOrder during reconcilePlatformViewWrappers(),
+    // isolated from hit-test parent writes (e.g., OverlayPortal).
+    @Nullable SemanticsNode traversalParentNode;
     List<SemanticsNode> childrenInTraversalOrder = new ArrayList<>();
     private List<SemanticsNode> childrenInHitTestOrder = new ArrayList<>();
     List<CustomAccessibilityAction> customAccessibilityActions;
@@ -2825,8 +3321,12 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
 
       int previousNodeId = -1;
       for (SemanticsNode child : childrenInTraversalOrder) {
-        child.previousNodeId = previousNodeId;
-        previousNodeId = child.id;
+        if (child.hasFlag(Flag.IS_HIDDEN)) {
+          child.previousNodeId = -1;
+        } else {
+          child.previousNodeId = previousNodeId;
+          previousNodeId = child.id;
+        }
         child.updateRecursively(globalTransform, visitedObjects, forceUpdate, false);
       }
 
