@@ -9,6 +9,7 @@ import com.android.build.api.dsl.ApplicationBuildType
 import com.android.build.api.dsl.ApplicationExtension
 import com.android.build.api.dsl.DynamicFeatureBuildType
 import com.android.build.api.dsl.LibraryBuildType
+import com.android.build.api.dsl.LibraryExtension
 import com.android.build.api.variant.AndroidComponentsExtension
 import com.android.build.api.variant.LifecycleTasks
 import com.android.build.api.variant.Variant
@@ -876,6 +877,96 @@ class FlutterPluginUtilsTest {
                 any()
             )
         }
+    }
+
+    @Test
+    fun `detectLowCompileSdkVersionOrNdkVersion populates pluginNdkVersions for Android and non-Android plugins`(
+        @TempDir tempDir: Path
+    ) {
+        val realProject =
+            org.gradle.testfixtures.ProjectBuilder
+                .builder()
+                .withProjectDir(tempDir.toFile())
+                .build()
+        val validateTask =
+            realProject.tasks
+                .register("validateCompileSdkVersion", com.flutter.gradle.tasks.ValidateCompileSdkVersionTask::class.java)
+                .get()
+
+        val project = mockk<Project>()
+        val rootProject = mockk<Project>()
+        val taskContainer = mockk<org.gradle.api.tasks.TaskContainer>()
+        val taskProvider = mockk<org.gradle.api.tasks.TaskProvider<com.flutter.gradle.tasks.ValidateCompileSdkVersionTask>>()
+        val androidComponents = mockk<AndroidComponentsExtension<Any, VariantBuilder, Variant>>()
+        val projectExtensions = mockk<org.gradle.api.plugins.ExtensionContainer>()
+        val appExtension = mockk<ApplicationExtension>()
+
+        val androidPluginProject = mockk<Project>()
+        val androidPluginExtensions = mockk<org.gradle.api.plugins.ExtensionContainer>()
+        val pluginLibraryExtension = mockk<LibraryExtension>()
+
+        val nonAndroidPluginProject = mockk<Project>()
+        val nonAndroidPluginExtensions = mockk<org.gradle.api.plugins.ExtensionContainer>()
+
+        every { appExtension.compileSdk } returns 35
+        every { appExtension.ndkVersion } returns "28.2.13676358"
+        every { pluginLibraryExtension.compileSdk } returns 36
+        every { pluginLibraryExtension.ndkVersion } returns "29.0.14206865"
+
+        every { project.rootProject } returns rootProject
+        every { project.tasks } returns taskContainer
+        every { project.extensions } returns projectExtensions
+        every { projectExtensions.findByName("android") } returns appExtension
+        every {
+            projectExtensions.getByType(AndroidComponentsExtension::class.java)
+        } returns androidComponents
+
+        every { rootProject.findProject(":androidPlugin") } returns androidPluginProject
+        every { androidPluginProject.extensions } returns androidPluginExtensions
+        every { androidPluginExtensions.findByName("android") } returns pluginLibraryExtension
+
+        every { rootProject.findProject(":nonAndroidPlugin") } returns nonAndroidPluginProject
+        every { nonAndroidPluginProject.extensions } returns nonAndroidPluginExtensions
+        every { nonAndroidPluginExtensions.findByName("android") } returns null
+
+        every {
+            taskContainer.register(
+                "validateCompileSdkVersion",
+                com.flutter.gradle.tasks.ValidateCompileSdkVersionTask::class.java,
+                any<Action<com.flutter.gradle.tasks.ValidateCompileSdkVersionTask>>()
+            )
+        } returns taskProvider
+
+        every {
+            taskProvider.configure(any<Action<in com.flutter.gradle.tasks.ValidateCompileSdkVersionTask>>())
+        } answers {
+            firstArg<Action<com.flutter.gradle.tasks.ValidateCompileSdkVersionTask>>()
+                .execute(validateTask)
+        }
+
+        val finalizeDslSlot = slot<(Any) -> Unit>()
+        every { androidComponents.finalizeDsl(capture(finalizeDslSlot)) } returns Unit
+        every { androidComponents.selector() } returns mockk { every { all() } returns mockk() }
+        every { androidComponents.onVariants(any(), any<(Variant) -> Unit>()) } returns Unit
+
+        val pluginList: List<Map<String?, Any?>> =
+            listOf(
+                mapOf("name" to "androidPlugin"),
+                mapOf("name" to "nonAndroidPlugin")
+            )
+        FlutterPluginUtils.detectLowCompileSdkVersionOrNdkVersion(project, pluginList)
+        finalizeDslSlot.captured.invoke(appExtension)
+
+        assertEquals(35, validateTask.projectCompileSdk.get())
+        assertEquals("28.2.13676358", validateTask.projectNdkVersion.get())
+        assertEquals(
+            mapOf("androidPlugin" to 36, "nonAndroidPlugin" to Int.MAX_VALUE),
+            validateTask.pluginCompileSdks.get()
+        )
+        assertEquals(
+            mapOf("androidPlugin" to "29.0.14206865", "nonAndroidPlugin" to "28.2.13676358"),
+            validateTask.pluginNdkVersions.get()
+        )
     }
 
     private fun writeBuildFile(

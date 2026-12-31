@@ -10,18 +10,20 @@ import io.mockk.mockk
 import io.mockk.verify
 import org.gradle.api.Action
 import org.gradle.api.GradleException
-import org.gradle.api.Project
-import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.logging.LoggingManager
-import org.gradle.kotlin.dsl.support.serviceOf
 import org.gradle.process.ExecOperations
 import org.gradle.process.ExecSpec
 import org.gradle.process.ProcessForkOptions
+import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.assertDoesNotThrow
+import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class BaseFlutterTaskHelperTest {
     object BaseFlutterTaskPropertiesTest {
@@ -349,46 +351,82 @@ class BaseFlutterTaskHelperTest {
         val baseFlutterTask = mockk<BaseFlutterTask>()
         val mockLoggingManager = mockk<LoggingManager>()
         val mockFile = mockk<File>()
-        // Mocking the serviceOf() extension below requires us to specify this internal type
-        // unfortunately.
-        val mockProject = mockk<org.gradle.api.internal.project.ProjectInternal>()
+        val mockExecOperations = mockk<ExecOperations>()
 
-        // When baseFlutterTask.sourceDir is null, an exception is thrown. We mock its return value
-        // before creating a BaseFlutterTaskHelper object.
         every { baseFlutterTask.sourceDir } returns mockFile
         every { mockFile.isDirectory } returns true
         every { baseFlutterTask.intermediateDir } returns BaseFlutterTaskPropertiesTest.intermediateDirFileTest
         every { baseFlutterTask.logging } returns mockLoggingManager
         every { mockLoggingManager.captureStandardError(any()) } returns mockLoggingManager
-        every { baseFlutterTask.project } returns mockProject
-        val mockExecOperations = mockk<ExecOperations>()
-        every {
-            mockProject.serviceOf<ExecOperations>()
-        } returns mockExecOperations
+        every { baseFlutterTask.execOperations } returns mockExecOperations
         every { mockExecOperations.exec(any<Action<ExecSpec>>()) } returns mockk()
 
         BaseFlutterTaskHelper.buildBundle(baseFlutterTask)
+
+        verify(exactly = 1) { mockExecOperations.exec(any<Action<ExecSpec>>()) }
+        verify(exactly = 0) { baseFlutterTask.project }
     }
 
     @Test
-    fun `getDependencyFiles returns a FileCollection of dependency file(s)`() {
+    fun `getDependencyFiles returns a FileCollection of dependency file(s)`(
+        @TempDir tempDir: Path
+    ) {
+        val project = ProjectBuilder.builder().withProjectDir(tempDir.toFile()).build()
+        val intermediateDir = tempDir.resolve("intermediate").toFile()
         val baseFlutterTask = mockk<BaseFlutterTask>()
-        val project = mockk<Project>()
-        val configFileCollection = mockk<ConfigurableFileCollection>()
-        every { baseFlutterTask.sourceDir } returns BaseFlutterTaskPropertiesTest.sourceDirTest
+        every { baseFlutterTask.objectFactory } returns project.objects
+        every { baseFlutterTask.intermediateDir } returns intermediateDir
 
-        every { baseFlutterTask.project } returns project
-        every { baseFlutterTask.intermediateDir } returns BaseFlutterTaskPropertiesTest.intermediateDirFileTest
+        val dependenciesFiles = BaseFlutterTaskHelper.getDependenciesFiles(baseFlutterTask)
 
-        val projectIntermediary = baseFlutterTask.project
-        val interDirFile = baseFlutterTask.intermediateDir
+        assertEquals(
+            setOf(File(intermediateDir, "flutter_build.d")),
+            dependenciesFiles.files
+        )
+        verify(exactly = 0) { baseFlutterTask.project }
+    }
 
-        every { projectIntermediary.files() } returns configFileCollection
-        every { projectIntermediary.files("$interDirFile/flutter_build.d") } returns configFileCollection
-        every { configFileCollection.plus(configFileCollection) } returns configFileCollection
+    @Test
+    fun `getDependenciesFiles returns empty FileCollection when intermediateDir is null`(
+        @TempDir tempDir: Path
+    ) {
+        val project = ProjectBuilder.builder().withProjectDir(tempDir.toFile()).build()
+        val baseFlutterTask = mockk<BaseFlutterTask>()
+        every { baseFlutterTask.objectFactory } returns project.objects
+        every { baseFlutterTask.intermediateDir } returns null
 
-        BaseFlutterTaskHelper.getDependenciesFiles(baseFlutterTask)
-        verify { projectIntermediary.files() }
-        verify { projectIntermediary.files("${BaseFlutterTaskPropertiesTest.intermediateDirFileTest}/flutter_build.d") }
+        val dependenciesFiles = BaseFlutterTaskHelper.getDependenciesFiles(baseFlutterTask)
+
+        assertTrue(dependenciesFiles.files.isEmpty())
+        verify(exactly = 0) { baseFlutterTask.project }
+    }
+
+    @Test
+    fun `registered BaseFlutterTask and FlutterTask wire injected Gradle services`(
+        @TempDir tempDir: Path
+    ) {
+        val project = ProjectBuilder.builder().withProjectDir(tempDir.toFile()).build()
+        val intermediateDir = tempDir.resolve("intermediate").toFile()
+        val baseTask = project.tasks.register("baseFlutterTask", BaseFlutterTask::class.java).get()
+        baseTask.intermediateDir = intermediateDir
+        assertNotNull(baseTask.execOperations)
+        assertNotNull(baseTask.objectFactory)
+        assertNotNull(baseTask.providers)
+        assertNotNull(baseTask.projectLayout)
+        assertEquals(
+            setOf(File(intermediateDir, "flutter_build.d")),
+            baseTask.getDependenciesFiles().files
+        )
+
+        val flutterTask = project.tasks.register("compileFlutterBuildDebug", FlutterTask::class.java).get()
+        flutterTask.intermediateDir = intermediateDir
+        assertNotNull(flutterTask.execOperations)
+        assertNotNull(flutterTask.objectFactory)
+        assertNotNull(flutterTask.providers)
+        assertNotNull(flutterTask.projectLayout)
+        assertEquals(
+            setOf(File(intermediateDir, "flutter_build.d")),
+            flutterTask.getDependenciesFiles().files
+        )
     }
 }

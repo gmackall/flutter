@@ -6,8 +6,10 @@ package com.flutter.gradle
 
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DeeplinkTest {
@@ -58,5 +60,20 @@ class DeeplinkTest {
         assertTrue(linkJson.containsKey("path"))
         assertTrue(linkJson.containsKey("intentFilterCheck"))
         assertContains(linkJson.toString(), intentFilterCheck.toJson().toString())
+    }
+
+    @Test
+    fun `exposes properties via getters`() {
+        val intentFilterCheck = IntentFilterCheck(hasAutoVerify = true)
+        val deeplink = Deeplink("https", "example.com", "/path", intentFilterCheck)
+        assertEquals("https", deeplink.scheme)
+        assertEquals("example.com", deeplink.host)
+        assertEquals("/path", deeplink.path)
+        assertEquals(intentFilterCheck, deeplink.intentFilterCheck)
+
+        val nullableDeeplink = Deeplink(null, null, null, intentFilterCheck)
+        assertNull(nullableDeeplink.scheme)
+        assertNull(nullableDeeplink.host)
+        assertNull(nullableDeeplink.path)
     }
 }
