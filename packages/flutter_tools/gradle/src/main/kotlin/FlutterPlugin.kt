@@ -16,14 +16,13 @@ import com.flutter.gradle.tasks.CopyFlutterApksTask
 import com.flutter.gradle.tasks.CopyFlutterAssetsTask
 import com.flutter.gradle.tasks.CopyFlutterJniLibsTask
 import com.flutter.gradle.tasks.FlutterTask
+import com.flutter.gradle.tasks.GenerateLockfilesTask
 import com.flutter.gradle.tasks.ManifestVersionCodeTaskHelper
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.internal.os.OperatingSystem
-import org.gradle.kotlin.dsl.support.serviceOf
-import org.gradle.process.ExecOperations
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Paths
@@ -268,20 +267,20 @@ class FlutterPlugin : Plugin<Project> {
         )
     }
 
-    private fun addTaskForLockfileGeneration(rootProject: Project) {
-        rootProject.tasks.register("generateLockfiles") {
-            doLast {
-                rootProject.subprojects.forEach { subproject ->
-                    val gradlew: String =
-                        getExecutableNameForPlatform("${rootProject.projectDir}/gradlew")
-                    val execOps = rootProject.serviceOf<ExecOperations>()
-                    execOps.exec {
-                        workingDir(rootProject.projectDir)
-                        executable(gradlew)
-                        args(":${subproject.name}:dependencies", "--write-locks")
-                    }
-                }
-            }
+    internal fun addTaskForLockfileGeneration(rootProject: Project) {
+        // Guard against duplicate registration when multiple app subprojects apply the plugin.
+        if (GenerateLockfilesTask.TASK_NAME in rootProject.tasks.names) {
+            return
+        }
+        val gradlewName = getExecutableNameForPlatform("gradlew")
+        rootProject.tasks.register(
+            GenerateLockfilesTask.TASK_NAME,
+            GenerateLockfilesTask::class.java
+        ) {
+            description = "Generates Gradle dependency lockfiles for all subprojects."
+            rootProjectDir.set(rootProject.layout.projectDirectory)
+            gradlewExecutableName.set(gradlewName)
+            subprojectPaths.set(rootProject.subprojects.map { it.path }.sorted())
         }
     }
 
