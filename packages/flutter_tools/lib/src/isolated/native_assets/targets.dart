@@ -20,6 +20,8 @@ import '../../build_info.dart'
         getCpuArchsFromEnv,
         kAndroidArchs,
         kIosArchs,
+        kNdkPath,
+        kNdkVersion,
         kSdkRoot;
 import '../../build_system/exceptions.dart' show MissingDefineException;
 import '../../macos/xcode.dart' as xcode show environmentTypeFromSdkroot;
@@ -422,12 +424,16 @@ final class AndroidAssetTarget extends CodeAssetTarget {
     required super.architecture,
     required Map<String, String> environmentDefines,
     required super.supportedAssetTypes,
-  }) : _androidCodeConfig = AndroidCodeConfig(
+  }) : _ndkVersion = _emptyToNull(environmentDefines[kNdkVersion]?.trim()),
+       _ndkPath = _emptyToNull(environmentDefines[kNdkPath]?.trim()),
+       _androidCodeConfig = AndroidCodeConfig(
          targetNdkApi: targetAndroidNdkApi(environmentDefines),
        ),
        super(os: OS.android);
 
   final AndroidSdkLocator? _androidSdkLocator;
+  final String? _ndkVersion;
+  final String? _ndkPath;
   final AndroidCodeConfig? _androidCodeConfig;
 
   @override
@@ -436,6 +442,8 @@ final class AndroidAssetTarget extends CodeAssetTarget {
     bool mustMatchAppBuild = true,
   }) async => cCompilerConfigSync = await cCompilerConfigAndroid(
     androidSdk: _androidSdkLocator?.androidSdk,
+    ndkVersion: _ndkVersion,
+    ndkPath: _ndkPath,
   );
 
   @override

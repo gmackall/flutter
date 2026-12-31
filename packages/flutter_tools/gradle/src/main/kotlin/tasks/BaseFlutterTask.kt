@@ -31,6 +31,14 @@ open class BaseFlutterTask : DefaultTask() {
     @Input
     var minSdkVersion: Int? = null
 
+    @get:Optional
+    @get:Input
+    var ndkVersion: String? = null
+
+    @get:Optional
+    @get:Input
+    var ndkPath: String? = null
+
     @Optional
     @Input
     var localEngine: String? = null

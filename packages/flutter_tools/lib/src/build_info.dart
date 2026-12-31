@@ -1041,6 +1041,21 @@ const kAndroidArchs = 'AndroidArchs';
 /// https://developer.android.com/ndk/guides/other_build_systems#overview
 const kMinSdkVersion = 'MinSdkVersion';
 
+/// The define to control which Android NDK version is used for native asset
+/// build hooks.
+///
+/// Populated from `--android-ndk-version` (passed by the Flutter Gradle plugin
+/// mirroring `android.ndkVersion`) or `-dNdkVersion`.
+const kNdkVersion = 'NdkVersion';
+
+/// The define to control which Android NDK directory path is used for native
+/// asset build hooks.
+///
+/// Populated from `--android-ndk-path` (passed by the Flutter Gradle plugin
+/// mirroring `android.ndkPath`). When set, this takes precedence over
+/// [kNdkVersion].
+const kNdkPath = 'NdkPath';
+
 /// Path to the SDK root to be used as the isysroot.
 const kSdkRoot = 'SdkRoot';
 

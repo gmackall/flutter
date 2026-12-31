@@ -136,6 +136,8 @@ class AssembleCommand extends FlutterCommand<AssembleCommandContext> {
       BuildInfoOptions.extraFrontEndOptions,
       BuildInfoOptions.extraGenSnapshotOptions,
       _resourcePoolSize,
+      _androidNdkVersion,
+      _androidNdkPath,
     ], verboseHelp: verboseHelp);
   }
 
@@ -196,6 +198,18 @@ class AssembleCommand extends FlutterCommand<AssembleCommandContext> {
   static const _resourcePoolSize = StringOptionDescriptor(
     name: 'resource-pool-size',
     help: 'The maximum number of concurrent tasks the build system will run.',
+  );
+
+  static const _androidNdkVersion = StringOptionDescriptor(
+    name: 'android-ndk-version',
+    hide: true,
+    help: 'The Android NDK version configured by Gradle for native asset build hooks.',
+  );
+
+  static const _androidNdkPath = StringOptionDescriptor(
+    name: 'android-ndk-path',
+    hide: true,
+    help: 'The Android NDK directory path configured by Gradle for native asset build hooks.',
   );
 
   @override
@@ -347,8 +361,23 @@ class AssembleCommand extends FlutterCommand<AssembleCommandContext> {
     }
     final Map<String, String> defines = _parseDefines(<String>[
       ...getValue(_define),
-      ...decodedDefines,
+      ...decodedDefines.where((String entry) {
+        final int indexEquals = entry.indexOf('=');
+        if (indexEquals == -1) {
+          return true;
+        }
+        final String key = entry.substring(0, indexEquals);
+        return key != kNdkVersion && key != kNdkPath;
+      }),
     ]);
+    final String? androidNdkVersion = getValue(_androidNdkVersion)?.trim();
+    if (androidNdkVersion != null && androidNdkVersion.isNotEmpty) {
+      defines[kNdkVersion] = androidNdkVersion;
+    }
+    final String? androidNdkPath = getValue(_androidNdkPath)?.trim();
+    if (androidNdkPath != null && androidNdkPath.isNotEmpty) {
+      defines[kNdkPath] = androidNdkPath;
+    }
     if (defines.containsKey(kExtensionConfigDefines)) {
       throwToolExit(
         '"$kExtensionConfigDefines" is reserved by the Flutter tool and cannot be set via '

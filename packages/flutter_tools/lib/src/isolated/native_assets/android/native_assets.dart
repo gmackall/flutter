@@ -83,29 +83,33 @@ Map<FlutterCodeAsset, FlutterCodeAssetTargetLocation> assetTargetLocationsAndroi
   };
 }
 
-/// Looks the NDK clang compiler tools.
+/// Looks up the NDK clang compiler tools.
 ///
-/// Returns `null` if the NDK cannot be found.
+/// Returns `null` if no complete NDK LLVM toolchain can be found.
 ///
-/// Typically the Flutter Gradle Plugin will install an NDK. This method will
-/// return the newest NDK if multiple NDKs are found on the system.
-Future<CCompilerConfig?> cCompilerConfigAndroid({required AndroidSdk? androidSdk}) async {
+/// Typically the Flutter Gradle Plugin will install an NDK and pass the
+/// configured [ndkVersion] (and optional [ndkPath]) via `flutter assemble`
+/// defines. When multiple NDKs are installed, this prefers explicit overrides,
+/// then [ndkPath], then [ndkVersion], and falls back to the newest installed
+/// complete NDK.
+Future<CCompilerConfig?> cCompilerConfigAndroid({
+  required AndroidSdk? androidSdk,
+  String? ndkVersion,
+  String? ndkPath,
+}) async {
   if (androidSdk == null) {
     throwToolExit('Android SDK could not be found.');
   }
-  final Uri? compiler = _toOptionalFileUri(androidSdk.getNdkClangPath());
-  final Uri? archiver = _toOptionalFileUri(androidSdk.getNdkArPath());
-  final Uri? linker = _toOptionalFileUri(androidSdk.getNdkLdPath());
-  if (compiler == null || archiver == null || linker == null) {
+  final ({File clang, File ar, File ld})? toolchain = androidSdk.getNdkToolchain(
+    ndkVersion: ndkVersion,
+    ndkPath: ndkPath,
+  );
+  if (toolchain == null) {
     return null;
   }
-  final result = CCompilerConfig(compiler: compiler, archiver: archiver, linker: linker);
-  return result;
-}
-
-Uri? _toOptionalFileUri(String? string) {
-  if (string == null) {
-    return null;
-  }
-  return Uri.file(string);
+  return CCompilerConfig(
+    compiler: toolchain.clang.absolute.uri,
+    archiver: toolchain.ar.absolute.uri,
+    linker: toolchain.ld.absolute.uri,
+  );
 }

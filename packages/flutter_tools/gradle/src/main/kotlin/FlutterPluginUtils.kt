@@ -535,6 +535,19 @@ object FlutterPluginUtils {
     internal fun getConfiguredNdkVersion(project: Project): String? = getAndroidExtension(project).ndkVersion
 
     /**
+     * Returns the configured `android.ndkPath` resolved against [project]'s directory when
+     * relative, or `null` if `ndkPath` is unset or blank.
+     */
+    internal fun getConfiguredNdkPath(project: Project): String? {
+        val rawPath = getAndroidExtension(project).ndkPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (File(rawPath).isAbsolute) {
+            rawPath
+        } else {
+            project.file(rawPath).path
+        }
+    }
+
+    /**
      * Returns the compile SDK configured on the project's Android extension: the numeric
      * API level (`compileSdk = 36`) or a preview codename (`compileSdkPreview = "Baklava"`).
      */

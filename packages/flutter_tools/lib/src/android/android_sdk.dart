@@ -375,20 +375,33 @@ class AndroidSdk {
     'windows': 'windows-x86_64',
   };
 
-  /// Locates the binary path for an NDK binary.
+  /// Returns candidate Android NDK directories in resolution order.
   ///
   /// The order of resolution is as follows:
   ///
-  /// 1. If [Config] defines an `'android-ndk'` use that.
+  /// 1. If [Config] defines an `'android-ndk'`, use that.
   /// 2. If the environment variable `ANDROID_NDK_HOME` is defined, use that.
   /// 3. If the environment variable `ANDROID_NDK_PATH` is defined, use that.
   /// 4. If the environment variable `ANDROID_NDK_ROOT` is defined, use that.
-  /// 5. Look for the default install location inside the Android SDK:
-  ///    [directory]/ndk/\<version\>/. If multiple versions exist, use the
-  ///    newest.
-  Iterable<Directory> getNdkDirectoriesInResolutionOrder() {
+  /// 5. If [ndkPath] is specified (e.g. from `android.ndkPath` in Gradle),
+  ///    use that.
+  /// 6. Look for the default install location inside the Android SDK:
+  ///    `[directory]/ndk/<version>/`. If [ndkVersion] is specified (e.g. from
+  ///    `android.ndkVersion` in Gradle) and matches an installed directory name,
+  ///    prioritize that directory first; otherwise (or if it is incomplete),
+  ///    fall back to installed versions from newest to oldest.
+  Iterable<Directory> getNdkDirectoriesInResolutionOrder({String? ndkVersion, String? ndkPath}) {
     final ToolContext(:Config config, :Platform platform) = _toolContext;
     final ndkDirectories = <Directory>[];
+    void addDirectory(Directory dir) {
+      final String normalizedPath = _fileSystem.path.normalize(dir.path);
+      if (!ndkDirectories.any(
+        (Directory existing) => _fileSystem.path.equals(existing.path, normalizedPath),
+      )) {
+        ndkDirectories.add(_fileSystem.directory(normalizedPath));
+      }
+    }
+
     String? androidNdkHomeDir;
     if (config.containsKey('android-ndk')) {
       androidNdkHomeDir = config.getValue('android-ndk') as String?;
@@ -399,8 +412,13 @@ class AndroidSdk {
     } else if (platform.environment.containsKey(kAndroidNdkRoot)) {
       androidNdkHomeDir = platform.environment[kAndroidNdkRoot];
     }
-    if (androidNdkHomeDir != null) {
-      ndkDirectories.add(directory.fileSystem.directory(androidNdkHomeDir));
+    if (androidNdkHomeDir != null && androidNdkHomeDir.isNotEmpty) {
+      addDirectory(directory.fileSystem.directory(androidNdkHomeDir));
+    }
+
+    final String? trimmedNdkPath = ndkPath?.trim();
+    if (trimmedNdkPath != null && trimmedNdkPath.isNotEmpty) {
+      addDirectory(directory.fileSystem.directory(trimmedNdkPath));
     }
 
     // Look for the default install location of the NDK inside the Android
@@ -409,34 +427,124 @@ class AndroidSdk {
     if (!ndk.existsSync()) {
       return ndkDirectories;
     }
-    final ndkVersions = <Version>[
-      ...ndk.listSync().map((FileSystemEntity entity) {
-        try {
-          return Version.parse(entity.basename);
-        } on Exception {
-          return null;
+
+    final List<Directory> installedNdkDirs = ndk.listSync().whereType<Directory>().toList();
+    final String? trimmedNdkVersion = ndkVersion?.trim();
+    Directory? requestedNdkDir;
+    if (trimmedNdkVersion != null && trimmedNdkVersion.isNotEmpty) {
+      for (final dir in installedNdkDirs) {
+        if (dir.basename == trimmedNdkVersion) {
+          requestedNdkDir = dir;
+          break;
         }
-      }).whereType<Version>(),
-      // Use latest NDK first.
-    ]..sort((Version a, Version b) => -a.compareTo(b));
-    for (final ndkVersion in ndkVersions) {
-      ndkDirectories.add(ndk.childDirectory(ndkVersion.toString()));
+      }
+    }
+
+    final versionedNdkDirs =
+        <({Directory dir, Version version})>[
+          for (final dir in installedNdkDirs)
+            if (dir.basename != requestedNdkDir?.basename)
+              if (Version.parse(dir.basename) case final Version version)
+                (dir: dir, version: version),
+        ]..sort((a, b) {
+          // Use latest NDK first. When numeric versions are equal, prefer
+          // stable releases over prereleases (e.g. "27.0.12077973" over
+          // "27.0.12077973-beta1") and newer prereleases first (e.g. "rc1"
+          // over "beta2" over "beta1").
+          final int versionComparison = -a.version.compareTo(b.version);
+          if (versionComparison != 0) {
+            return versionComparison;
+          }
+          final bool aIsPrerelease = a.dir.basename.contains('-');
+          final bool bIsPrerelease = b.dir.basename.contains('-');
+          if (aIsPrerelease != bIsPrerelease) {
+            return aIsPrerelease ? 1 : -1;
+          }
+          return -a.dir.basename.compareTo(b.dir.basename);
+        });
+
+    if (requestedNdkDir != null) {
+      addDirectory(requestedNdkDir);
+    }
+    for (final (:Directory dir, version: _) in versionedNdkDirs) {
+      addDirectory(dir);
     }
     return ndkDirectories;
   }
 
-  String? getNdkBinaryPath(String binaryName) {
+  File? _getNdkBinaryFileInDirectory(Directory androidNdkHomeDir, String binaryName) {
     final Platform platform = _toolContext.platform;
+    final String? hostDirectoryName = _llvmHostDirectoryName[platform.operatingSystem];
+    if (hostDirectoryName == null) {
+      return null;
+    }
+    final File executable = androidNdkHomeDir
+        .childDirectory('toolchains')
+        .childDirectory('llvm')
+        .childDirectory('prebuilt')
+        .childDirectory(hostDirectoryName)
+        .childDirectory('bin')
+        .childFile(binaryName);
+    if (executable.existsSync()) {
+      return executable;
+    }
+    return null;
+  }
+
+  /// Returns the LLVM `clang`, `llvm-ar`, and `ld.lld` executables from the
+  /// first NDK directory in resolution order that provides all three binaries,
+  /// or `null` if no complete LLVM toolchain is found.
+  ///
+  /// Resolving all three tools from a single NDK directory prevents mixing
+  /// compiler, archiver, and linker binaries across different NDK versions when
+  /// a higher-priority NDK installation is incomplete.
+  ({File clang, File ar, File ld})? getNdkToolchain({String? ndkVersion, String? ndkPath}) {
+    final Platform platform = _toolContext.platform;
+    final extension = platform.isWindows ? '.exe' : '';
+    final String? trimmedNdkPath = ndkPath?.trim();
+    final String? trimmedNdkVersion = ndkVersion?.trim();
+    for (final Directory androidNdkHomeDir in getNdkDirectoriesInResolutionOrder(
+      ndkVersion: ndkVersion,
+      ndkPath: ndkPath,
+    )) {
+      final File? clang = _getNdkBinaryFileInDirectory(androidNdkHomeDir, 'clang$extension');
+      final File? ar = _getNdkBinaryFileInDirectory(androidNdkHomeDir, 'llvm-ar$extension');
+      final File? ld = _getNdkBinaryFileInDirectory(androidNdkHomeDir, 'ld.lld$extension');
+      if (clang != null && ar != null && ld != null) {
+        if (trimmedNdkPath != null && trimmedNdkPath.isNotEmpty) {
+          if (!_fileSystem.path.equals(
+            androidNdkHomeDir.absolute.path,
+            _fileSystem.directory(trimmedNdkPath).absolute.path,
+          )) {
+            _toolContext.logger.printTrace(
+              'Requested Android NDK path "$trimmedNdkPath" was not used; '
+              'using NDK at "${androidNdkHomeDir.path}".',
+            );
+          }
+        } else if (trimmedNdkVersion != null && trimmedNdkVersion.isNotEmpty) {
+          final bool matchedRequestedVersion =
+              _fileSystem.path.equals(
+                androidNdkHomeDir.parent.absolute.path,
+                directory.childDirectory('ndk').absolute.path,
+              ) &&
+              androidNdkHomeDir.basename == trimmedNdkVersion;
+          if (!matchedRequestedVersion) {
+            _toolContext.logger.printTrace(
+              'Requested Android NDK version "$trimmedNdkVersion" was not used; '
+              'using NDK at "${androidNdkHomeDir.path}".',
+            );
+          }
+        }
+        return (clang: clang, ar: ar, ld: ld);
+      }
+    }
+    return null;
+  }
+
+  String? getNdkBinaryPath(String binaryName) {
     for (final Directory androidNdkHomeDir in getNdkDirectoriesInResolutionOrder()) {
-      final File executable = androidNdkHomeDir
-          .childDirectory('toolchains')
-          .childDirectory('llvm')
-          .childDirectory('prebuilt')
-          .childDirectory(_llvmHostDirectoryName[platform.operatingSystem]!)
-          .childDirectory('bin')
-          .childFile(binaryName);
-      if (executable.existsSync()) {
-        // LLVM missing in this NDK version.
+      final File? executable = _getNdkBinaryFileInDirectory(androidNdkHomeDir, binaryName);
+      if (executable != null) {
         return executable.path;
       }
     }

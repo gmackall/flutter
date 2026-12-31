@@ -551,12 +551,19 @@ class FlutterPlugin : Plugin<Project> {
             targetPlatforms: List<String>
         ): TaskProvider<FlutterTask> {
             val buildMode: String = flutterBuildModeFor(variant)
+            // Read the Android DSL inside `onVariants` (after all `finalizeDsl` callbacks have
+            // finished) and pass plain Strings so task configuration captures finalized values.
+            val configuredNdkVersion: String? =
+                FlutterPluginUtils.getConfiguredNdkVersion(project)?.trim()?.takeIf { it.isNotEmpty() }
+            val configuredNdkPath: String? = FlutterPluginUtils.getConfiguredNdkPath(project)
             return project.tasks.register(flutterCompileTaskName(variant.name), FlutterTask::class.java) {
                 configureCompileTask(
                     project = project,
                     flutterGradlePlugin = flutterGradlePlugin,
                     buildMode = buildMode,
                     minSdkVersion = variant.minSdk.apiLevel,
+                    ndkVersion = configuredNdkVersion,
+                    ndkPath = configuredNdkPath,
                     variantName = variant.name,
                     flavorName = variant.flavorName ?: "",
                     targetPlatforms = targetPlatforms
@@ -585,6 +592,8 @@ class FlutterPlugin : Plugin<Project> {
             flutterGradlePlugin: FlutterPlugin,
             buildMode: String,
             minSdkVersion: Int,
+            ndkVersion: String?,
+            ndkPath: String?,
             variantName: String,
             flavorName: String,
             targetPlatforms: List<String>
@@ -594,6 +603,8 @@ class FlutterPlugin : Plugin<Project> {
             flutterExecutable = flutterGradlePlugin.flutterExecutable
             this.buildMode = buildMode
             this.minSdkVersion = minSdkVersion
+            this.ndkVersion = ndkVersion
+            this.ndkPath = ndkPath
             localEngine = flutterGradlePlugin.localEngine
             localEngineHost = flutterGradlePlugin.localEngineHost
             localEngineSrcPath = flutterGradlePlugin.localEngineSrcPath

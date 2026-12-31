@@ -149,6 +149,12 @@ object BaseFlutterTaskHelper {
 
             args("-dAndroidArchs=${baseFlutterTask.targetPlatformValues!!.joinToString(" ")}")
             args("-dMinSdkVersion=${baseFlutterTask.minSdkVersion}")
+            baseFlutterTask.ndkVersion?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                args("--android-ndk-version=$it")
+            }
+            baseFlutterTask.ndkPath?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                args("--android-ndk-path=$it")
+            }
             args(generateRuleNames(baseFlutterTask))
         }
 
