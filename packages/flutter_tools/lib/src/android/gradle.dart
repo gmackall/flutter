@@ -35,6 +35,7 @@ import '../project.dart';
 import 'android_builder.dart';
 import 'android_sdk.dart';
 import 'android_studio.dart';
+import 'apk_strip_check.dart';
 import 'gradle_errors.dart';
 import 'gradle_utils.dart' as gradle;
 import 'gradle_utils.dart';
@@ -64,9 +65,13 @@ const _kAndroidSdkRootProperty = 'flutter.androidSdkRoot';
 const _kInstalledNdkVersionsProperty = 'flutter.installedNdkVersions';
 @visibleForTesting
 const failedToStripDebugSymbolsErrorMessage = r'''
-Release app bundle failed to strip debug symbols from native libraries.
+Release app bundle failed to strip debug symbols from native libraries, or
+Flutter could not verify stripping (for example if Android SDK
+`cmdline-tools` / `apkanalyzer` is missing).
 Please run flutter doctor and ensure that the Android toolchain does not
-report any issues.
+report any issues, that the `ndkVersion` configured in your app's
+build.gradle(.kts) is installed, and that `libflutter.so` is not excluded
+from stripping (for example via `doNotStrip` or `keepDebugSymbols`).
 
 Otherwise, file an issue at https://github.com/flutter/flutter/issues''';
 
@@ -505,6 +510,8 @@ To fix this, you can either:
     bool deferredComponentsEnabled = false,
     int retry = 0,
     @visibleForTesting int? maxRetries,
+    @visibleForTesting
+    int unstrippedLibFlutterSizeThresholdBytes = kUnstrippedLibFlutterSizeThresholdBytes,
   }) async {
     final ToolContext(
       :Artifacts artifacts,
@@ -714,6 +721,7 @@ To fix this, you can either:
     final Directory apkDirectory = getApkDirectory(project);
 
     // Generate sha1 for every generated APKs.
+    final builtApkFiles = <File>[];
     for (final File apkFile in apkFilesPaths.map(apkDirectory.childFile)) {
       if (!apkFile.existsSync()) {
         _exitWithExpectedFileNotFound(
@@ -737,10 +745,21 @@ To fix this, you can either:
         'Built ${fs.path.relative(apkFile.path)}$appSize',
         color: TerminalColor.green,
       );
+      builtApkFiles.add(apkFile);
 
       if (buildInfo.codeSizeDirectory != null) {
         await _performCodeSizeAnalysis('apk', apkFile, androidBuildInfo);
       }
+    }
+    if (buildInfo.mode == BuildMode.release && localEngineInfo == null) {
+      warnIfReleaseApksMayContainUnstrippedLibFlutter(
+        apkFiles: builtApkFiles,
+        project: project,
+        androidSdk: _androidSdk,
+        fileSystem: fs,
+        logger: logger,
+        thresholdBytes: unstrippedLibFlutterSizeThresholdBytes,
+      );
     }
   }
 
@@ -1165,6 +1184,15 @@ void printHowToConsumeAar({
 ''');
   }
 
+  if (buildModes.contains('release')) {
+    logger.printStatus('''
+Note: For release builds, ensure an Android NDK is installed and configured in
+${fileSystem.path.join('<host>', 'app', 'build.gradle')} (for example,
+`ndkVersion = "${gradle.ndkVersion}"` inside `android { ... }`) so AGP can
+strip debug symbols from `libflutter.so`.
+''');
+  }
+
   logger.printStatus('To learn more, visit https://flutter.dev/to/integrate-android-archive');
 }
 
@@ -1506,21 +1534,5 @@ String _getTargetPlatformByLocalEnginePath(String engineOutPath) {
 }
 
 List<String> _getInstalledNdkVersionsForGradle(AndroidSdk androidSdk) {
-  final Directory ndkDir = androidSdk.directory.childDirectory('ndk');
-  if (!ndkDir.existsSync()) {
-    return const <String>[];
-  }
-
-  final List<String> installedNdkVersions =
-      ndkDir
-          .listSync()
-          .whereType<Directory>()
-          .map((Directory dir) => dir.basename)
-          .where(
-            (String version) =>
-                ndkDir.childDirectory(version).childFile('source.properties').existsSync(),
-          )
-          .toList()
-        ..sort();
-  return installedNdkVersions;
+  return listInstalledNdkVersions(androidSdk);
 }

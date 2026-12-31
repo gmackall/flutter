@@ -265,6 +265,19 @@ class AndroidValidator extends DoctorValidator {
           ),
         ),
       );
+      final List<String>? installedNdkVersions = gradle_utils.tryGetInstalledNdkVersions(
+        androidSdk,
+        logger: _logger,
+      );
+      if (installedNdkVersions != null) {
+        final String versions = installedNdkVersions.isEmpty
+            ? 'none detected under the Android SDK ndk/ directory'
+            : installedNdkVersions.join(', ');
+        final defaultNote = installedNdkVersions.contains(gradle_utils.ndkVersion)
+            ? ''
+            : ' (Flutter defaults to ${gradle_utils.ndkVersion})';
+        messages.add(ValidationMessage('Android NDK: $versions$defaultNote'));
+      }
     } else {
       messages.add(ValidationMessage.error(_userMessages.androidMissingSdkInstructions(_platform)));
     }

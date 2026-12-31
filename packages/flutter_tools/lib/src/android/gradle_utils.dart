@@ -7,6 +7,7 @@ import 'package:process/process.dart';
 import 'package:unified_analytics/unified_analytics.dart';
 
 import '../base/common.dart';
+import '../base/error_handling_io.dart';
 import '../base/file_system.dart';
 import '../base/io.dart';
 import '../base/logger.dart';
@@ -1444,6 +1445,52 @@ var _javaAgpCompatList = const <JavaAgpCompat>[
     agpMax: '4.2',
   ),
 ];
+
+/// Returns the sorted Android NDK versions installed under `<sdk>/ndk/` that
+/// contain a `source.properties` file.
+List<String> listInstalledNdkVersions(AndroidSdk androidSdk) {
+  final Directory ndkDir = androidSdk.directory.childDirectory('ndk');
+  if (!ndkDir.existsSync()) {
+    return const <String>[];
+  }
+  return <String>[
+    for (final FileSystemEntity entity in ndkDir.listSync())
+      if (entity is Directory && entity.childFile('source.properties').existsSync())
+        entity.basename,
+  ]..sort();
+}
+
+/// Best-effort variant of [listInstalledNdkVersions] for advisory diagnostics.
+///
+/// Skips unreadable version directories and returns `null` if `<sdk>/ndk/`
+/// cannot be read, without exiting via [ErrorHandlingFileSystem].
+List<String>? tryGetInstalledNdkVersions(AndroidSdk androidSdk, {Logger? logger}) {
+  return ErrorHandlingFileSystem.noExitOnFailure<List<String>?>(() {
+    final Directory ndkDir = androidSdk.directory.childDirectory('ndk');
+    try {
+      if (!ndkDir.existsSync()) {
+        return const <String>[];
+      }
+      final installed = <String>[];
+      for (final FileSystemEntity entity in ndkDir.listSync()) {
+        if (entity is! Directory) {
+          continue;
+        }
+        try {
+          if (entity.childFile('source.properties').existsSync()) {
+            installed.add(entity.basename);
+          }
+        } on FileSystemException catch (error) {
+          logger?.printTrace('Unable to inspect Android NDK directory ${entity.path}: $error');
+        }
+      }
+      return installed..sort();
+    } on FileSystemException catch (error) {
+      logger?.printTrace('Unable to list Android NDK directory ${ndkDir.path}: $error');
+      return null;
+    }
+  });
+}
 
 /// Provides access to [GradleUtils].
 abstract interface class GradleUtilsProvider {
