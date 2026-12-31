@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:fake_async/fake_async.dart';
@@ -1836,6 +1837,607 @@ void main() {
       expect(processManager, hasNoRemainingExpectations);
     });
 
+    group('unstripped APK debug symbol warning', () {
+      Uint8List buildApkWithLibraries(Map<String, bool> includeDebugByPath) {
+        final archive = Archive();
+        for (final MapEntry<String, bool> entry in includeDebugByPath.entries) {
+          final Uint8List elf = _buildMinimalElf64(includeDebugSection: entry.value);
+          archive.addFile(ArchiveFile.noCompress(entry.key, elf.length, elf));
+        }
+        return Uint8List.fromList(ZipEncoder().encode(archive)!);
+      }
+
+      void createAppGradleScaffold({bool isModule = false, bool editableModuleHost = false}) {
+        if (isModule) {
+          fileSystem.file('pubspec.yaml').writeAsStringSync('''
+name: test
+flutter:
+  module:
+    androidPackage: com.example.test
+    androidX: true
+''');
+          final hostDirName = editableModuleHost ? 'android' : '.android';
+          fileSystem.directory(hostDirName).childFile('build.gradle').createSync(recursive: true);
+          fileSystem
+              .directory(hostDirName)
+              .childFile('gradle.properties')
+              .createSync(recursive: true);
+          fileSystem.directory(hostDirName).childDirectory('app').childFile('build.gradle')
+            ..createSync(recursive: true)
+            ..writeAsStringSync(
+              'def flutterPluginVersion = "managed"\napply plugin: "com.android.application"\n',
+            );
+        } else {
+          fileSystem.directory('android').childFile('build.gradle').createSync(recursive: true);
+          fileSystem
+              .directory('android')
+              .childFile('gradle.properties')
+              .createSync(recursive: true);
+          fileSystem.directory('android').childDirectory('app').childFile('build.gradle')
+            ..createSync(recursive: true)
+            ..writeAsStringSync('apply from: irrelevant/flutter.gradle\n');
+        }
+      }
+
+      test('warns when release APK contains unstripped libflutter.so', () async {
+        final Directory sdkDir = fileSystem.directory(sdkPath())..createSync(recursive: true);
+        fileSystem
+            .file(fileSystem.path.join(ndkPath('27.0.12077973'), 'source.properties'))
+            .createSync(recursive: true);
+        final sdk = AndroidSdk(
+          sdkDir,
+          java: FakeJava(),
+          toolContext: FakeToolContext(
+            fs: fileSystem,
+            logger: logger,
+            platform: FakePlatform(),
+            processManager: processManager,
+          ),
+        );
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: processManager,
+          artifacts: Artifacts.test(),
+          analytics: fakeAnalytics,
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+          androidSdk: sdk,
+        );
+        processManager.addCommand(
+          FakeCommand(
+            command: <String>[
+              'gradlew',
+              '-q',
+              '-Ptarget-platform=android-arm,android-arm64,android-x64',
+              '-Ptarget=lib/main.dart',
+              '-Pbase-application-name=android.app.Application',
+              '-Pdart-obfuscation=false',
+              '-Ptrack-widget-creation=false',
+              '-Ptree-shake-icons=false',
+              '-Pflutter.androidSdkRoot=${sdkDir.path}',
+              '-Pflutter.installedNdkVersions=27.0.12077973',
+              'assembleRelease',
+            ],
+          ),
+        );
+        createAppGradleScaffold();
+        fileSystem.file('build/app/outputs/flutter-apk/app-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/arm64-v8a/libflutter.so': true}),
+          );
+        final FlutterProject project = FlutterProject.fromDirectoryTest(
+          fileSystem.currentDirectory,
+        );
+        project.android.appManifestFile
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+        await builder.buildGradleApp(
+          project: project,
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+        );
+
+        expect(logger.statusText, contains('Built build/app/outputs/flutter-apk/app-release.apk'));
+        expect(
+          logger.warningText,
+          allOf(
+            contains('unstripped native libraries'),
+            contains('lib/arm64-v8a/libflutter.so'),
+            contains('`android/app/build.gradle`'),
+            contains('Installed Android NDK version(s): 27.0.12077973'),
+            contains(ndkVersion),
+            contains('doNotStrip'),
+            contains('--verbose'),
+          ),
+        );
+        expect(processManager, hasNoRemainingExpectations);
+      });
+
+      test('warns with host-app hint and missing-NDK note for module release APK', () async {
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: processManager,
+          artifacts: Artifacts.test(),
+          analytics: fakeAnalytics,
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+        );
+        processManager.addCommand(
+          const FakeCommand(
+            command: <String>[
+              'gradlew',
+              '-q',
+              '-Ptarget-platform=android-arm,android-arm64,android-x64',
+              '-Ptarget=lib/main.dart',
+              '-Pbase-application-name=android.app.Application',
+              '-Pdart-obfuscation=false',
+              '-Ptrack-widget-creation=false',
+              '-Ptree-shake-icons=false',
+              'assembleRelease',
+            ],
+          ),
+        );
+        createAppGradleScaffold(isModule: true);
+        fileSystem.file('build/host/outputs/apk/release/app-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/arm64-v8a/libapp.so': true}),
+          );
+        final FlutterProject project = FlutterProject.fromDirectoryTest(
+          fileSystem.currentDirectory,
+        );
+        project.android.appManifestFile
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+        await builder.buildGradleApp(
+          project: project,
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+        );
+
+        expect(
+          logger.warningText,
+          allOf(
+            contains('lib/arm64-v8a/libapp.so'),
+            contains(
+              'install Android NDK $ndkVersion rather than editing `.android/app/build.gradle`',
+            ),
+            contains('separate Android host app'),
+            contains('No side-by-side Android NDK versions were found'),
+            contains(ndkVersion),
+          ),
+        );
+      });
+
+      test('warns with editable host-app hint for module with android/ directory', () async {
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: processManager,
+          artifacts: Artifacts.test(),
+          analytics: fakeAnalytics,
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+        );
+        processManager.addCommand(
+          const FakeCommand(
+            command: <String>[
+              'gradlew',
+              '-q',
+              '-Ptarget-platform=android-arm,android-arm64,android-x64',
+              '-Ptarget=lib/main.dart',
+              '-Pbase-application-name=android.app.Application',
+              '-Pdart-obfuscation=false',
+              '-Ptrack-widget-creation=false',
+              '-Ptree-shake-icons=false',
+              'assembleRelease',
+            ],
+          ),
+        );
+        createAppGradleScaffold(isModule: true, editableModuleHost: true);
+        fileSystem.file('build/host/outputs/apk/release/app-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/arm64-v8a/libflutter.so': true}),
+          );
+        final FlutterProject project = FlutterProject.fromDirectoryTest(
+          fileSystem.currentDirectory,
+        );
+        project.android.appManifestFile
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+        await builder.buildGradleApp(
+          project: project,
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+        );
+
+        expect(
+          logger.warningText,
+          allOf(
+            contains('editable host app (`android/app/build.gradle`'),
+            isNot(contains('rather than editing `.android/app/build.gradle`')),
+          ),
+        );
+      });
+
+      test('does not warn when release APK is stripped', () async {
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: processManager,
+          artifacts: Artifacts.test(),
+          analytics: fakeAnalytics,
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+        );
+        processManager.addCommand(
+          const FakeCommand(
+            command: <String>[
+              'gradlew',
+              '-q',
+              '-Ptarget-platform=android-arm,android-arm64,android-x64',
+              '-Ptarget=lib/main.dart',
+              '-Pbase-application-name=android.app.Application',
+              '-Pdart-obfuscation=false',
+              '-Ptrack-widget-creation=false',
+              '-Ptree-shake-icons=false',
+              'assembleRelease',
+            ],
+          ),
+        );
+        createAppGradleScaffold();
+        fileSystem.file('build/app/outputs/flutter-apk/app-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{
+              'lib/arm64-v8a/libflutter.so': false,
+              'lib/arm64-v8a/libapp.so': false,
+            }),
+          );
+        final FlutterProject project = FlutterProject.fromDirectoryTest(
+          fileSystem.currentDirectory,
+        );
+        project.android.appManifestFile
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+        await builder.buildGradleApp(
+          project: project,
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+        );
+
+        expect(logger.warningText, isEmpty);
+      });
+
+      test('does not warn for debug or profile APKs', () async {
+        for (final mode in const <BuildMode>[BuildMode.debug, BuildMode.profile]) {
+          final modeLogger = BufferLogger.test();
+          final modeProcessManager = FakeProcessManager.empty();
+          final AndroidGradleBuilder builder = createBuilder(
+            java: FakeJava(),
+            logger: modeLogger,
+            processManager: modeProcessManager,
+            artifacts: Artifacts.test(),
+            analytics: fakeAnalytics,
+            gradleUtils: FakeGradleUtils(),
+            platform: FakePlatform(),
+            androidStudio: FakeAndroidStudio(),
+          );
+          final task = mode == BuildMode.debug ? 'assembleDebug' : 'assembleProfile';
+          modeProcessManager.addCommand(
+            FakeCommand(
+              command: <String>[
+                'gradlew',
+                '-q',
+                '-Ptarget-platform=android-arm,android-arm64,android-x64',
+                '-Ptarget=lib/main.dart',
+                '-Pbase-application-name=android.app.Application',
+                '-Pdart-obfuscation=false',
+                '-Ptrack-widget-creation=false',
+                '-Ptree-shake-icons=false',
+                task,
+              ],
+            ),
+          );
+          createAppGradleScaffold();
+          fileSystem.file('build/app/outputs/flutter-apk/app-${mode.cliName}.apk')
+            ..createSync(recursive: true)
+            ..writeAsBytesSync(
+              buildApkWithLibraries(const <String, bool>{'lib/arm64-v8a/libflutter.so': true}),
+            );
+          final FlutterProject project = FlutterProject.fromDirectoryTest(
+            fileSystem.currentDirectory,
+          );
+          project.android.appManifestFile
+            ..createSync(recursive: true)
+            ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+          await builder.buildGradleApp(
+            project: project,
+            androidBuildInfo: AndroidBuildInfo(
+              BuildInfo(
+                mode,
+                null,
+                treeShakeIcons: false,
+                packageConfigPath: '.dart_tool/package_config.json',
+              ),
+            ),
+            target: 'lib/main.dart',
+            isBuildingBundle: false,
+            configOnly: false,
+            localGradleErrors: const <GradleHandledError>[],
+          );
+
+          expect(modeLogger.warningText, isEmpty, reason: 'mode=${mode.cliName}');
+        }
+      });
+
+      test('warns only for unstripped split-per-abi APK', () async {
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: processManager,
+          artifacts: Artifacts.test(),
+          analytics: fakeAnalytics,
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+        );
+        processManager.addCommand(
+          const FakeCommand(
+            command: <String>[
+              'gradlew',
+              '-q',
+              '-Ptarget-platform=android-arm,android-arm64',
+              '-Ptarget=lib/main.dart',
+              '-Pbase-application-name=android.app.Application',
+              '-Pdart-obfuscation=false',
+              '-Ptrack-widget-creation=false',
+              '-Ptree-shake-icons=false',
+              '-Psplit-per-abi=true',
+              'assembleRelease',
+            ],
+          ),
+        );
+        createAppGradleScaffold();
+        fileSystem.file('build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/armeabi-v7a/libflutter.so': false}),
+          );
+        fileSystem.file('build/app/outputs/flutter-apk/app-arm64-v8a-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/arm64-v8a/libflutter.so': true}),
+          );
+        final FlutterProject project = FlutterProject.fromDirectoryTest(
+          fileSystem.currentDirectory,
+        );
+        project.android.appManifestFile
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+        await builder.buildGradleApp(
+          project: project,
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+            splitPerAbi: true,
+            targetArchs: <CpuArch>[CpuArch.armv7, CpuArch.arm64],
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+        );
+
+        expect(logger.warningText, contains('app-arm64-v8a-release.apk'));
+        expect(logger.warningText, isNot(contains('app-armeabi-v7a-release.apk')));
+      });
+
+      test('prints remediation once when multiple split-per-abi APKs are unstripped', () async {
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: processManager,
+          artifacts: Artifacts.test(),
+          analytics: fakeAnalytics,
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+        );
+        processManager.addCommand(
+          const FakeCommand(
+            command: <String>[
+              'gradlew',
+              '-q',
+              '-Ptarget-platform=android-arm,android-arm64',
+              '-Ptarget=lib/main.dart',
+              '-Pbase-application-name=android.app.Application',
+              '-Pdart-obfuscation=false',
+              '-Ptrack-widget-creation=false',
+              '-Ptree-shake-icons=false',
+              '-Psplit-per-abi=true',
+              'assembleRelease',
+            ],
+          ),
+        );
+        createAppGradleScaffold();
+        fileSystem.file('build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/armeabi-v7a/libflutter.so': true}),
+          );
+        fileSystem.file('build/app/outputs/flutter-apk/app-arm64-v8a-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/arm64-v8a/libflutter.so': true}),
+          );
+        final FlutterProject project = FlutterProject.fromDirectoryTest(
+          fileSystem.currentDirectory,
+        );
+        project.android.appManifestFile
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+        await builder.buildGradleApp(
+          project: project,
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+            splitPerAbi: true,
+            targetArchs: <CpuArch>[CpuArch.armv7, CpuArch.arm64],
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+        );
+
+        expect(logger.warningText, contains('app-armeabi-v7a-release.apk'));
+        expect(logger.warningText, contains('app-arm64-v8a-release.apk'));
+        expect(
+          'This can significantly increase APK size.'.allMatches(logger.warningText),
+          hasLength(1),
+        );
+      });
+
+      test('still warns and succeeds when post-build NDK inventory throws', () async {
+        final Directory sdkDir = fileSystem.directory(sdkPath())..createSync(recursive: true);
+        fileSystem
+            .file(fileSystem.path.join(ndkPath('27.0.12077973'), 'source.properties'))
+            .createSync(recursive: true);
+        // Succeed on pre-build provisioning call; throw on post-build diagnostic lookup.
+        final sdk = _FakePostBuildFailingNdkSdk(
+          sdkDir,
+          failAfterListCalls: 1,
+          error: const FileSystemException('Permission denied', '/android-sdk/ndk'),
+        );
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: processManager,
+          artifacts: Artifacts.test(),
+          analytics: fakeAnalytics,
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+          androidSdk: sdk,
+        );
+        processManager.addCommand(
+          FakeCommand(
+            command: <String>[
+              'gradlew',
+              '-q',
+              '-Ptarget-platform=android-arm,android-arm64,android-x64',
+              '-Ptarget=lib/main.dart',
+              '-Pbase-application-name=android.app.Application',
+              '-Pdart-obfuscation=false',
+              '-Ptrack-widget-creation=false',
+              '-Ptree-shake-icons=false',
+              '-Pflutter.androidSdkRoot=${sdkDir.path}',
+              '-Pflutter.installedNdkVersions=27.0.12077973',
+              'assembleRelease',
+            ],
+          ),
+        );
+        createAppGradleScaffold();
+        fileSystem.file('build/app/outputs/flutter-apk/app-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(
+            buildApkWithLibraries(const <String, bool>{'lib/arm64-v8a/libflutter.so': true}),
+          );
+        final FlutterProject project = FlutterProject.fromDirectoryTest(
+          fileSystem.currentDirectory,
+        );
+        project.android.appManifestFile
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+
+        await builder.buildGradleApp(
+          project: project,
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+        );
+
+        expect(logger.statusText, contains('Built build/app/outputs/flutter-apk/app-release.apk'));
+        expect(logger.warningText, contains('lib/arm64-v8a/libflutter.so'));
+        expect(logger.warningText, isNot(contains('Installed Android NDK version(s)')));
+        expect(logger.warningText, isNot(contains('No side-by-side Android NDK')));
+        expect(logger.traceText, contains('Unable to inspect installed Android NDK versions'));
+      });
+    });
+
     test('Uses namespace attribute if manifest lacks a package attribute', () async {
       final FlutterProject project = FlutterProject.fromDirectoryTest(fileSystem.currentDirectory);
       final AndroidSdk sdk = FakeAndroidSdk();
@@ -3498,6 +4100,111 @@ Gradle Crashed
       },
     );
   });
+}
+
+Uint8List _buildMinimalElf64({required bool includeDebugSection}) {
+  final sectionNames = <String>['.text', if (includeDebugSection) '.debug_info', '.shstrtab'];
+  final shstrBuilder = BytesBuilder()..addByte(0);
+  final nameOffsets = <int>[];
+  for (final name in sectionNames) {
+    nameOffsets.add(shstrBuilder.length);
+    shstrBuilder
+      ..add(ascii.encode(name))
+      ..addByte(0);
+  }
+  final Uint8List shstr = shstrBuilder.takeBytes();
+  const shoff = 64;
+  final int shnum = 1 + sectionNames.length;
+  final int shstrndx = shnum - 1;
+  final int shstrOffset = shoff + shnum * 64;
+  final int payloadOffset = shstrOffset + shstr.length;
+  final int payloadSize = (sectionNames.length - 1) * 16;
+  final bytes = Uint8List(payloadOffset + payloadSize);
+  final data = ByteData.sublistView(bytes);
+  bytes.setRange(0, 6, const <int>[0x7f, 0x45, 0x4c, 0x46, 2, 1]);
+  data
+    ..setUint64(40, shoff, Endian.little)
+    ..setUint16(58, 64, Endian.little)
+    ..setUint16(60, shnum, Endian.little)
+    ..setUint16(62, shstrndx, Endian.little);
+  for (var i = 0; i < sectionNames.length; i++) {
+    final int base = shoff + (i + 1) * 64;
+    final isShstrtab = i == sectionNames.length - 1;
+    data
+      ..setUint32(base, nameOffsets[i], Endian.little)
+      ..setUint32(base + 4, isShstrtab ? 3 : 1, Endian.little)
+      ..setUint64(base + 24, isShstrtab ? shstrOffset : payloadOffset + i * 16, Endian.little)
+      ..setUint64(base + 32, isShstrtab ? shstr.length : 16, Endian.little);
+  }
+  bytes.setRange(shstrOffset, shstrOffset + shstr.length, shstr);
+  return bytes;
+}
+
+class _FakePostBuildFailingNdkSdk extends Fake implements AndroidSdk {
+  _FakePostBuildFailingNdkSdk(
+    Directory sdkDir, {
+    required int failAfterListCalls,
+    required Exception error,
+  }) : directory = _CountingNdkParentDirectory(
+         sdkDir,
+         failAfterListCalls: failAfterListCalls,
+         error: error,
+       );
+
+  @override
+  final Directory directory;
+
+  @override
+  String? get sdkManagerPath => null;
+}
+
+class _CountingNdkParentDirectory extends Fake implements Directory {
+  _CountingNdkParentDirectory(
+    this._delegate, {
+    required int failAfterListCalls,
+    required Exception error,
+  }) : _ndkDir = _CountingNdkDirectory(
+         _delegate.childDirectory('ndk'),
+         failAfterListCalls: failAfterListCalls,
+         error: error,
+       );
+
+  final Directory _delegate;
+  final Directory _ndkDir;
+
+  @override
+  String get path => _delegate.path;
+
+  @override
+  bool existsSync() => _delegate.existsSync();
+
+  @override
+  Directory childDirectory(String basename) =>
+      basename == 'ndk' ? _ndkDir : _delegate.childDirectory(basename);
+}
+
+class _CountingNdkDirectory extends Fake implements Directory {
+  _CountingNdkDirectory(this._delegate, {required this.failAfterListCalls, required this.error});
+
+  final Directory _delegate;
+  final int failAfterListCalls;
+  final Exception error;
+  var _calls = 0;
+
+  @override
+  bool existsSync() => _delegate.existsSync();
+
+  @override
+  Directory childDirectory(String basename) => _delegate.childDirectory(basename);
+
+  @override
+  List<FileSystemEntity> listSync({bool recursive = false, bool followLinks = true}) {
+    if (_calls >= failAfterListCalls) {
+      throw error;
+    }
+    _calls++;
+    return _delegate.listSync(recursive: recursive, followLinks: followLinks);
+  }
 }
 
 class FakeGradleUtils extends Fake implements GradleUtils {

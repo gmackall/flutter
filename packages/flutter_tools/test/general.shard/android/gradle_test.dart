@@ -27,12 +27,20 @@ flutter:
 ''';
 
 void main() {
-  test('Debug symbol stripping error should end with the issue URL', () {
-    expect(
-      failedToStripDebugSymbolsErrorMessage,
-      endsWith('https://github.com/flutter/flutter/issues'),
-    );
-  });
+  test(
+    'Debug symbol stripping error mentions NDK, verification tools, and ends with the issue URL',
+    () {
+      expect(failedToStripDebugSymbolsErrorMessage, contains('android.ndkVersion'));
+      expect(failedToStripDebugSymbolsErrorMessage, contains('doNotStrip'));
+      expect(failedToStripDebugSymbolsErrorMessage, contains('apkanalyzer'));
+      expect(failedToStripDebugSymbolsErrorMessage, contains('cmdline-tools'));
+      expect(failedToStripDebugSymbolsErrorMessage, contains('--verbose'));
+      expect(
+        failedToStripDebugSymbolsErrorMessage,
+        endsWith('https://github.com/flutter/flutter/issues'),
+      );
+    },
+  );
 
   group('build artifacts', () {
     late FileSystem fileSystem;
@@ -670,6 +678,10 @@ flutter:
           '      }\n'
           '    }\n'
           '\n'
+          "  Note: Ensure the Android NDK matching your host app's `android.ndkVersion`\n"
+          '  (Flutter defaults to ${gradle_utils.ndkVersion}) is installed so Android Gradle Plugin\n'
+          '  can strip debug symbols from `libflutter.so` in release builds.\n'
+          '\n'
           'To learn more, visit https://flutter.dev/to/integrate-android-archive\n',
         ),
       );
@@ -707,6 +719,10 @@ flutter:
           '    dependencies {\n'
           "      releaseImplementation 'com.mycompany:flutter_release:1.0'\n"
           '    }\n'
+          '\n'
+          "  Note: Ensure the Android NDK matching your host app's `android.ndkVersion`\n"
+          '  (Flutter defaults to ${gradle_utils.ndkVersion}) is installed so Android Gradle Plugin\n'
+          '  can strip debug symbols from `libflutter.so` in release builds.\n'
           '\n'
           'To learn more, visit https://flutter.dev/to/integrate-android-archive\n',
         ),
@@ -749,6 +765,7 @@ flutter:
           'To learn more, visit https://flutter.dev/to/integrate-android-archive\n',
         ),
       );
+      expect(logger.statusText, isNot(contains('android.ndkVersion')));
     });
 
     test('stdout contains profile', () async {
@@ -799,6 +816,7 @@ flutter:
           'To learn more, visit https://flutter.dev/to/integrate-android-archive\n',
         ),
       );
+      expect(logger.statusText, isNot(contains('android.ndkVersion')));
     });
   });
 

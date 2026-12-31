@@ -3,8 +3,9 @@
 // found in the LICENSE file.
 
 import 'package:file/memory.dart';
+import 'package:flutter_tools/src/android/android_sdk.dart';
 import 'package:flutter_tools/src/android/gradle_utils.dart';
-import 'package:flutter_tools/src/base/common.dart' show ToolExit;
+import 'package:flutter_tools/src/base/common.dart' show ToolExit, throwToolExit;
 import 'package:flutter_tools/src/base/file_system.dart';
 import 'package:flutter_tools/src/base/logger.dart';
 import 'package:flutter_tools/src/base/platform.dart';
@@ -12,6 +13,7 @@ import 'package:flutter_tools/src/base/version.dart';
 import 'package:flutter_tools/src/base/version_range.dart';
 import 'package:flutter_tools/src/cache.dart';
 import 'package:flutter_tools/src/project.dart';
+import 'package:test/fake.dart';
 
 import '../../src/common.dart';
 import '../../src/fake_process_manager.dart';
@@ -1947,6 +1949,114 @@ allprojects {
       );
     });
   });
+
+  group('getInstalledNdkVersions', () {
+    test('returns empty when ndk directory is missing or empty', () {
+      final fileSystem = MemoryFileSystem.test();
+      final Directory sdkDir = fileSystem.directory('/android-sdk')..createSync();
+      final sdk = AndroidSdk(sdkDir, toolContext: FakeToolContext(fs: fileSystem));
+
+      expect(getInstalledNdkVersions(sdk), isEmpty);
+
+      sdkDir.childDirectory('ndk').createSync();
+      expect(getInstalledNdkVersions(sdk), isEmpty);
+    });
+
+    test('returns sorted versions that contain source.properties', () {
+      final fileSystem = MemoryFileSystem.test();
+      final Directory ndkDir = fileSystem.directory('/android-sdk/ndk')
+        ..createSync(recursive: true);
+      ndkDir
+          .childDirectory('28.2.13676358')
+          .childFile('source.properties')
+          .createSync(recursive: true);
+      ndkDir
+          .childDirectory('27.0.12077973')
+          .childFile('source.properties')
+          .createSync(recursive: true);
+      ndkDir.childDirectory('29.0.0-incomplete').createSync();
+      ndkDir.childFile('not-a-directory').createSync();
+      final sdk = AndroidSdk(
+        fileSystem.directory('/android-sdk'),
+        toolContext: FakeToolContext(fs: fileSystem),
+      );
+
+      expect(getInstalledNdkVersions(sdk), <String>['27.0.12077973', '28.2.13676358']);
+    });
+  });
+
+  group('tryGetInstalledNdkVersions', () {
+    test(
+      'returns empty when sdk or ndk directory is missing, and sorted versions when present',
+      () {
+        final fileSystem = MemoryFileSystem.test();
+        final logger = BufferLogger.test();
+        final Directory sdkDir = fileSystem.directory('/android-sdk');
+        final sdk = AndroidSdk(sdkDir, toolContext: FakeToolContext(fs: fileSystem));
+
+        expect(tryGetInstalledNdkVersions(sdk, logger: logger), isEmpty);
+        sdkDir
+            .childDirectory('ndk')
+            .childDirectory('28.2.13676358')
+            .childFile('source.properties')
+            .createSync(recursive: true);
+        expect(tryGetInstalledNdkVersions(sdk, logger: logger), <String>['28.2.13676358']);
+      },
+    );
+
+    test('returns null and logs trace on FileSystemException or ToolExit while getInstalledNdkVersions throws', () {
+      for (final onList in <Never Function()>[
+        () => throw const FileSystemException('Permission denied', '/android-sdk/ndk'),
+        () => throwToolExit('Cannot read ndk directory'),
+      ]) {
+        final backing = MemoryFileSystem.test();
+        backing.directory('/android-sdk/ndk').createSync(recursive: true);
+        final sdkDir = _ThrowingNdkParentDirectory(backing.directory('/android-sdk'), onList);
+        final logger = BufferLogger.test();
+        final sdk = AndroidSdk(sdkDir, toolContext: FakeToolContext(fs: backing));
+
+        expect(
+          () => getInstalledNdkVersions(sdk),
+          throwsA(anyOf(isA<FileSystemException>(), isA<ToolExit>())),
+        );
+        expect(tryGetInstalledNdkVersions(sdk, logger: logger), isNull);
+        expect(logger.traceText, contains('Unable to inspect installed Android NDK versions'));
+      }
+    });
+  });
+}
+
+class _ThrowingNdkParentDirectory extends Fake implements Directory {
+  _ThrowingNdkParentDirectory(this._delegate, this._onList);
+
+  final Directory _delegate;
+  final Never Function() _onList;
+
+  @override
+  FileSystem get fileSystem => _delegate.fileSystem;
+
+  @override
+  bool existsSync() => _delegate.existsSync();
+
+  @override
+  Directory childDirectory(String basename) => basename == 'ndk'
+      ? _ThrowingNdkDirectory(_delegate.childDirectory(basename), _onList)
+      : _delegate.childDirectory(basename);
+}
+
+class _ThrowingNdkDirectory extends Fake implements Directory {
+  _ThrowingNdkDirectory(this._delegate, this._onList);
+
+  final Directory _delegate;
+  final Never Function() _onList;
+
+  @override
+  bool existsSync() => _delegate.existsSync();
+
+  @override
+  List<FileSystemEntity> listSync({bool recursive = false, bool followLinks = true}) {
+    _onList();
+  }
 }
 
 class GradleAgpTestData {

@@ -9,6 +9,7 @@ import 'package:flutter_tools/src/android/android_sdk.dart';
 import 'package:flutter_tools/src/android/android_workflow.dart';
 import 'package:flutter_tools/src/android/gradle_utils.dart' as gradle_utils;
 import 'package:flutter_tools/src/android/java.dart';
+import 'package:flutter_tools/src/base/common.dart' show throwToolExit;
 import 'package:flutter_tools/src/base/file_system.dart';
 import 'package:flutter_tools/src/base/io.dart';
 import 'package:flutter_tools/src/base/logger.dart';
@@ -1025,6 +1026,234 @@ Android sdkmanager tool was found, but failed to run
       false,
     );
   });
+
+  test('AndroidValidator reports a single installed Android NDK version', () async {
+    sdk
+      ..licensesAvailable = true
+      ..platformToolsAvailable = true
+      ..cmdlineToolsAvailable = true
+      ..directory = fileSystem.directory('/foo/bar')
+      ..emulatorPath = 'path/to/emulator'
+      ..latestVersion = (FakeAndroidSdkVersion()
+        ..sdkLevel = gradle_utils.compileSdkVersionInt
+        ..buildToolsVersion = gradle_utils.minBuildToolsVersion);
+    fileSystem
+        .file('/foo/bar/ndk/${gradle_utils.ndkVersion}/source.properties')
+        .createSync(recursive: true);
+
+    final ValidationResult validationResult = await AndroidValidator(
+      java: FakeJava(),
+      androidSdk: sdk,
+      logger: logger,
+      platform: FakePlatform(),
+      userMessages: UserMessages(),
+      processManager: processManager,
+      osUtils: FakeOperatingSystemUtils(),
+    ).validate();
+
+    expect(validationResult.type, ValidationType.success);
+    expect(
+      validationResult.messages.any(
+        (ValidationMessage message) =>
+            message.type == ValidationMessageType.information &&
+            message.message == 'Android NDK version ${gradle_utils.ndkVersion}',
+      ),
+      isTrue,
+    );
+  });
+
+  test(
+    'AndroidValidator reports multiple sorted NDK versions and ignores incomplete ones',
+    () async {
+      sdk
+        ..licensesAvailable = true
+        ..platformToolsAvailable = true
+        ..cmdlineToolsAvailable = true
+        ..directory = fileSystem.directory('/foo/bar')
+        ..emulatorPath = 'path/to/emulator'
+        ..latestVersion = (FakeAndroidSdkVersion()
+          ..sdkLevel = gradle_utils.compileSdkVersionInt
+          ..buildToolsVersion = gradle_utils.minBuildToolsVersion);
+      const otherNdk = gradle_utils.ndkVersion == '27.0.12077973'
+          ? '26.1.10909125'
+          : '27.0.12077973';
+      final expectedSorted = <String>[otherNdk, gradle_utils.ndkVersion]..sort();
+      fileSystem
+          .file('/foo/bar/ndk/${gradle_utils.ndkVersion}/source.properties')
+          .createSync(recursive: true);
+      fileSystem.file('/foo/bar/ndk/$otherNdk/source.properties').createSync(recursive: true);
+      fileSystem.directory('/foo/bar/ndk/25.1.8937393').createSync(recursive: true);
+
+      final ValidationResult validationResult = await AndroidValidator(
+        java: FakeJava(),
+        androidSdk: sdk,
+        logger: logger,
+        platform: FakePlatform(),
+        userMessages: UserMessages(),
+        processManager: processManager,
+        osUtils: FakeOperatingSystemUtils(),
+      ).validate();
+
+      expect(validationResult.type, ValidationType.success);
+      expect(
+        validationResult.messages.any(
+          (ValidationMessage message) =>
+              message.type == ValidationMessageType.information &&
+              message.message == 'Android NDK versions: ${expectedSorted.join(', ')}',
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  test('AndroidValidator reports a non-matching single NDK with Flutter default hint', () async {
+    sdk
+      ..licensesAvailable = true
+      ..platformToolsAvailable = true
+      ..cmdlineToolsAvailable = true
+      ..directory = fileSystem.directory('/foo/bar')
+      ..emulatorPath = 'path/to/emulator'
+      ..latestVersion = (FakeAndroidSdkVersion()
+        ..sdkLevel = gradle_utils.compileSdkVersionInt
+        ..buildToolsVersion = gradle_utils.minBuildToolsVersion);
+    fileSystem.file('/foo/bar/ndk/27.0.12077973/source.properties').createSync(recursive: true);
+
+    final ValidationResult validationResult = await AndroidValidator(
+      java: FakeJava(),
+      androidSdk: sdk,
+      logger: logger,
+      platform: FakePlatform(),
+      userMessages: UserMessages(),
+      processManager: processManager,
+      osUtils: FakeOperatingSystemUtils(),
+    ).validate();
+
+    expect(validationResult.type, ValidationType.success);
+    expect(
+      validationResult.messages.any(
+        (ValidationMessage message) =>
+            message.type == ValidationMessageType.information &&
+            message.message ==
+                'Android NDK version 27.0.12077973 (Flutter defaults to ${gradle_utils.ndkVersion})',
+      ),
+      isTrue,
+    );
+  });
+
+  test('AndroidValidator emits a non-failing hint when no Android NDK is installed', () async {
+    sdk
+      ..licensesAvailable = true
+      ..platformToolsAvailable = true
+      ..cmdlineToolsAvailable = true
+      ..directory = fileSystem.directory('/foo/bar')
+      ..emulatorPath = 'path/to/emulator'
+      ..latestVersion = (FakeAndroidSdkVersion()
+        ..sdkLevel = gradle_utils.compileSdkVersionInt
+        ..buildToolsVersion = gradle_utils.minBuildToolsVersion);
+
+    final ValidationResult validationResult = await AndroidValidator(
+      java: FakeJava(),
+      androidSdk: sdk,
+      logger: logger,
+      platform: FakePlatform(),
+      userMessages: UserMessages(),
+      processManager: processManager,
+      osUtils: FakeOperatingSystemUtils(),
+    ).validate();
+
+    expect(validationResult.type, ValidationType.success);
+    expect(
+      validationResult.messages.any(
+        (ValidationMessage message) =>
+            message.type == ValidationMessageType.hint &&
+            message.message.contains('No side-by-side Android NDK installed') &&
+            message.message.contains(gradle_utils.ndkVersion),
+      ),
+      isTrue,
+    );
+  });
+
+  test(
+    'AndroidValidator stays healthy and skips NDK line when ndk directory is unreadable',
+    () async {
+      for (final onList in <Never Function()>[
+        () => throw const FileSystemException('Permission denied', '/foo/bar/ndk'),
+        () => throwToolExit('Cannot read ndk directory'),
+      ]) {
+        final testLogger = BufferLogger.test();
+        fileSystem.directory('/foo/bar/ndk').createSync(recursive: true);
+        final failingDir = _FailingListDirectory(fileSystem.directory('/foo/bar/ndk'), onList);
+        sdk
+          ..licensesAvailable = true
+          ..platformToolsAvailable = true
+          ..cmdlineToolsAvailable = true
+          ..directory = _CustomChildDirectory(fileSystem.directory('/foo/bar'), 'ndk', failingDir)
+          ..emulatorPath = 'path/to/emulator'
+          ..latestVersion = (FakeAndroidSdkVersion()
+            ..sdkLevel = gradle_utils.compileSdkVersionInt
+            ..buildToolsVersion = gradle_utils.minBuildToolsVersion);
+
+        final ValidationResult validationResult = await AndroidValidator(
+          java: FakeJava(),
+          androidSdk: sdk,
+          logger: testLogger,
+          platform: FakePlatform(),
+          userMessages: UserMessages(),
+          processManager: processManager,
+          osUtils: FakeOperatingSystemUtils(),
+        ).validate();
+
+        expect(validationResult.type, ValidationType.success);
+        expect(
+          validationResult.messages.any((ValidationMessage m) => m.message.contains('Android NDK')),
+          isFalse,
+        );
+        expect(
+          validationResult.messages.any(
+            (ValidationMessage m) => m.message.contains('Java version'),
+          ),
+          isTrue,
+        );
+        expect(testLogger.traceText, contains('Unable to inspect installed Android NDK versions'));
+      }
+    },
+  );
+}
+
+class _CustomChildDirectory extends Fake implements Directory {
+  _CustomChildDirectory(this._delegate, this._childName, this._child);
+
+  final Directory _delegate;
+  final String _childName;
+  final Directory _child;
+
+  @override
+  String get path => _delegate.path;
+
+  @override
+  FileSystem get fileSystem => _delegate.fileSystem;
+
+  @override
+  bool existsSync() => _delegate.existsSync();
+
+  @override
+  Directory childDirectory(String basename) =>
+      basename == _childName ? _child : _delegate.childDirectory(basename);
+}
+
+class _FailingListDirectory extends Fake implements Directory {
+  _FailingListDirectory(this._delegate, this._onList);
+
+  final Directory _delegate;
+  final Never Function() _onList;
+
+  @override
+  bool existsSync() => _delegate.existsSync();
+
+  @override
+  List<FileSystemEntity> listSync({bool recursive = false, bool followLinks = true}) {
+    _onList();
+  }
 }
 
 class ConflictFakeOperatingSystemUtils extends FakeOperatingSystemUtils {

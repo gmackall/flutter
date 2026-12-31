@@ -687,6 +687,39 @@ void main() {
         );
       });
     });
+
+    test('module ephemeral host app build.gradle sets ndkVersion', () async {
+      final logger = BufferLogger.test();
+      final os = FakeOperatingSystemUtils();
+      final FakeToolContext toolContext = createLocalToolContext(
+        logger: logger,
+        os: os,
+        processManager: FakeProcessManager.any(),
+        projectFactory: FakeFlutterProjectFactory(tempDir),
+      );
+      final String projectPath = await createModuleProject(tempDir);
+      final FlutterProject project = FlutterProject.fromDirectory(
+        localFs.directory(projectPath),
+        logger: logger,
+      );
+
+      await project.android.ensureReadyForPlatformSpecificTooling(
+        toolContext: toolContext,
+        gradleUtils: GradleUtils(
+          cache: toolContext.cache,
+          logger: logger,
+          operatingSystemUtils: os,
+          platform: localPlatform,
+        ),
+        templateLocator: TemplateLocator(flutterRoot: flutterRoot),
+        templateRenderer: const MustacheTemplateRenderer(),
+      );
+
+      expect(
+        project.android.appGradleFile.readAsStringSync(),
+        contains('ndkVersion = "$ndkVersion"'),
+      );
+    });
   });
 }
 
