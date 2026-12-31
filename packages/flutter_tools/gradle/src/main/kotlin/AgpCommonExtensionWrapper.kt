@@ -98,6 +98,16 @@ class AgpCommonExtensionWrapper(
             }
         }
 
+    val ndkPath: String?
+        get() =
+            when (backingExtension) {
+                is ApplicationExtension -> backingExtension.ndkPath
+                is LibraryExtension -> backingExtension.ndkPath
+                is DynamicFeatureExtension -> backingExtension.ndkPath
+                is TestExtension -> backingExtension.ndkPath
+                else -> throw IllegalArgumentException(unsupportedMessage())
+            }
+
     val buildTypes: NamedDomainObjectContainer<out BuildType>
         get() =
             when (backingExtension) {
