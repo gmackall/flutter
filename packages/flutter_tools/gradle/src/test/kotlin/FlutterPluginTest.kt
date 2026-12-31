@@ -378,6 +378,35 @@ class FlutterPluginTest {
     }
 
     @Test
+    fun `apply registers host app NDK check for a Flutter module`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        mockkObject(HostAppNdkVersionChecker)
+        every { HostAppNdkVersionChecker.register(any()) } just Runs
+
+        applyPluginToModuleCapturingVariantCallback(env)
+
+        verify(exactly = 1) { HostAppNdkVersionChecker.register(env.project) }
+    }
+
+    @Test
+    fun `apply does not register host app NDK check for a Flutter app`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+        mockkObject(HostAppNdkVersionChecker)
+        every { HostAppNdkVersionChecker.register(any()) } just Runs
+
+        FlutterPlugin().apply(env.project)
+
+        verify(exactly = 0) { HostAppNdkVersionChecker.register(any()) }
+    }
+
+    @Test
     fun `onVariants offsets the defaultConfig versionCode for each per-ABI output for split-per-abi builds`(
         @TempDir tempDir: Path
     ) {

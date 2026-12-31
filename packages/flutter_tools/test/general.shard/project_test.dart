@@ -608,6 +608,13 @@ dependencies:
         );
         expectExists(project.android.hostAppGradleRoot.childFile('settings.gradle'));
         expectExists(project.android.hostAppGradleRoot.childFile('local.properties'));
+        expect(
+          project.android.hostAppGradleRoot
+              .childDirectory('app')
+              .childFile('build.gradle')
+              .readAsStringSync(),
+          contains('ndkVersion = "${gradle_utils.ndkVersion}"'),
+        );
         expectExists(
           androidPluginRegistrant(project.android.hostAppGradleRoot.childDirectory('Flutter')),
         );
