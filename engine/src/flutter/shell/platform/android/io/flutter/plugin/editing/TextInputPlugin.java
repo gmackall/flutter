@@ -37,6 +37,7 @@ import io.flutter.embedding.engine.systemchannels.TextInputChannel;
 import io.flutter.embedding.engine.systemchannels.TextInputChannel.TextEditState;
 import io.flutter.plugin.platform.PlatformViewsController;
 import io.flutter.plugin.platform.PlatformViewsController2;
+import io.flutter.plugin.platform.PlatformViewsControllerDelegator;
 import java.util.ArrayList;
 import java.util.HashMap;
 
@@ -55,8 +56,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
   @NonNull private ListenableEditingState mEditable;
   private boolean mRestartInputPending;
   @Nullable private InputConnection lastInputConnection;
-  @NonNull private PlatformViewsController platformViewsController;
-  @NonNull private PlatformViewsController2 platformViewsController2;
+  @NonNull private final PlatformViewsControllerDelegator platformViewsControllerDelegator;
   @Nullable private Rect lastClientRect;
   private ImeSyncDeferringInsetsCallback imeSyncCallback;
 
@@ -69,13 +69,25 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
   // details.
   private boolean isInputConnectionLocked;
 
-  @SuppressLint("NewApi")
   public TextInputPlugin(
       @NonNull View view,
       @NonNull TextInputChannel textInputChannel,
       @NonNull ScribeChannel scribeChannel,
       @NonNull PlatformViewsController platformViewsController,
       @NonNull PlatformViewsController2 platformViewsController2) {
+    this(
+        view,
+        textInputChannel,
+        scribeChannel,
+        new PlatformViewsControllerDelegator(platformViewsController, platformViewsController2));
+  }
+
+  @SuppressLint("NewApi")
+  public TextInputPlugin(
+      @NonNull View view,
+      @NonNull TextInputChannel textInputChannel,
+      @NonNull ScribeChannel scribeChannel,
+      @NonNull PlatformViewsControllerDelegator platformViewsControllerDelegator) {
     mView = view;
     // Create a default object.
     mEditable = new ListenableEditingState(null, mView);
@@ -176,10 +188,8 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
 
     this.scribeChannel = scribeChannel;
 
-    this.platformViewsController = platformViewsController;
-    this.platformViewsController.attachTextInputPlugin(this);
-    this.platformViewsController2 = platformViewsController2;
-    this.platformViewsController2.attachTextInputPlugin(this);
+    this.platformViewsControllerDelegator = platformViewsControllerDelegator;
+    this.platformViewsControllerDelegator.attachTextInputPlugin(this);
   }
 
   @NonNull
@@ -234,8 +244,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
    */
   @SuppressLint("NewApi")
   public void destroy() {
-    platformViewsController.detachTextInputPlugin();
-    platformViewsController2.detachTextInputPlugin();
+    platformViewsControllerDelegator.detachTextInputPlugin();
     textInputChannel.setTextInputMethodHandler(null);
     notifyViewExited();
     mEditable.removeEditingStateListener(this);
@@ -329,7 +338,7 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
         return lastInputConnection;
       }
       lastInputConnection =
-          platformViewsController
+          platformViewsControllerDelegator
               .getPlatformViewById(inputTarget.id)
               .onCreateInputConnection(outAttrs);
       return lastInputConnection;

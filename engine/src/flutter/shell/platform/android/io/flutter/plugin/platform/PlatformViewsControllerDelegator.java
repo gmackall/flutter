@@ -8,12 +8,17 @@ import android.content.Context;
 import android.view.View;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.UiThread;
 import androidx.annotation.VisibleForTesting;
+import io.flutter.embedding.android.FlutterView;
+import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.dart.DartExecutor;
+import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import io.flutter.embedding.engine.systemchannels.PlatformViewCreationRequest;
 import io.flutter.embedding.engine.systemchannels.PlatformViewTouch;
 import io.flutter.embedding.engine.systemchannels.PlatformViewsChannel;
 import io.flutter.embedding.engine.systemchannels.PlatformViewsChannel2;
+import io.flutter.plugin.editing.TextInputPlugin;
 import io.flutter.view.AccessibilityBridge;
 import io.flutter.view.TextureRegistry;
 
@@ -50,9 +55,8 @@ public class PlatformViewsControllerDelegator
   @Nullable
   @Override
   public View getPlatformViewById(int viewId) {
-    return platformViewsController2.getPlatformViewById(viewId) != null
-        ? platformViewsController2.getPlatformViewById(viewId)
-        : platformViewsController.getPlatformViewById(viewId);
+    View view = platformViewsController2.getPlatformViewById(viewId);
+    return view != null ? view : platformViewsController.getPlatformViewById(viewId);
   }
 
   @Override
@@ -175,6 +179,52 @@ public class PlatformViewsControllerDelegator
     platformViewsController.attach(context, textureRegistry, dartExecutor);
     platformViewsController2.attach(context, dartExecutor);
     platformViewsController.getPlatformViewsChannel().setPlatformViewsHandler(this);
+  }
+
+  @UiThread
+  public void detach() {
+    platformViewsController.detach();
+    platformViewsController2.detach();
+  }
+
+  public void attachToView(@NonNull FlutterView newFlutterView) {
+    platformViewsController.attachToView(newFlutterView);
+    platformViewsController2.attachToView(newFlutterView);
+  }
+
+  public void detachFromView() {
+    platformViewsController.detachFromView();
+    platformViewsController2.detachFromView();
+  }
+
+  public void attachToFlutterRenderer(@NonNull FlutterRenderer flutterRenderer) {
+    platformViewsController.attachToFlutterRenderer(flutterRenderer);
+    platformViewsController2.attachToFlutterRenderer(flutterRenderer);
+  }
+
+  public void attachTextInputPlugin(@NonNull TextInputPlugin textInputPlugin) {
+    platformViewsController.attachTextInputPlugin(textInputPlugin);
+    platformViewsController2.attachTextInputPlugin(textInputPlugin);
+  }
+
+  public void detachTextInputPlugin() {
+    platformViewsController.detachTextInputPlugin();
+    platformViewsController2.detachTextInputPlugin();
+  }
+
+  public void onPreEngineRestart() {
+    platformViewsController.onPreEngineRestart();
+    platformViewsController2.onPreEngineRestart();
+  }
+
+  public void onDetachedFromJNI() {
+    platformViewsController.onDetachedFromJNI();
+    platformViewsController2.onDetachedFromJNI();
+  }
+
+  public void setFlutterJNI(@Nullable FlutterJNI flutterJNI) {
+    platformViewsController.setFlutterJNI(flutterJNI);
+    platformViewsController2.setFlutterJNI(flutterJNI);
   }
 
   // TODO(gmackall) Can we define a common interface, allowing us to do something like this?

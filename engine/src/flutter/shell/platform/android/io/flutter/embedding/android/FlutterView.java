@@ -1206,10 +1206,7 @@ public class FlutterView extends FrameLayout
             this,
             this.flutterEngine.getTextInputChannel(),
             this.flutterEngine.getScribeChannel(),
-            this.flutterEngine
-                .getPlatformViewsController(), // TODO(gmackall): this can be changed to take a pvc
-            // delegator.
-            this.flutterEngine.getPlatformViewsController2());
+            this.flutterEngine.getPlatformViewsControllerDelegator());
 
     try {
       textServicesManager =
@@ -1243,16 +1240,8 @@ public class FlutterView extends FrameLayout
         accessibilityBridge.isAccessibilityEnabled(),
         accessibilityBridge.isTouchExplorationEnabled());
 
-    // Connect AccessibilityBridge to the PlatformViewsController within the FlutterEngine.
-    // This allows platform Views to hook into Flutter's overall accessibility system.
-    this.flutterEngine.getPlatformViewsController().attachAccessibilityBridge(accessibilityBridge);
     this.flutterEngine
-        .getPlatformViewsController()
-        .attachToFlutterRenderer(this.flutterEngine.getRenderer());
-
-    this.flutterEngine.getPlatformViewsController2().attachAccessibilityBridge(accessibilityBridge);
-    this.flutterEngine
-        .getPlatformViewsController2()
+        .getPlatformViewsControllerDelegator()
         .attachToFlutterRenderer(this.flutterEngine.getRenderer());
 
     // Inform the Android framework that it should retrieve a new InputConnection
@@ -1275,8 +1264,7 @@ public class FlutterView extends FrameLayout
 
     sendViewportMetricsToFlutter();
 
-    flutterEngine.getPlatformViewsController().attachToView(this);
-    flutterEngine.getPlatformViewsController2().attachToView(this);
+    flutterEngine.getPlatformViewsControllerDelegator().attachToView(this);
 
     // Notify engine attachment listeners of the attachment.
     for (FlutterEngineAttachmentListener listener : flutterEngineAttachmentListeners) {
@@ -1316,12 +1304,7 @@ public class FlutterView extends FrameLayout
 
     getContext().getContentResolver().unregisterContentObserver(systemSettingsObserver);
 
-    flutterEngine.getPlatformViewsController().detachFromView();
-    flutterEngine.getPlatformViewsController2().detachFromView();
-
-    // Disconnect the FlutterEngine's PlatformViewsController from the AccessibilityBridge.
-    flutterEngine.getPlatformViewsController().detachAccessibilityBridge();
-    flutterEngine.getPlatformViewsController2().detachAccessibilityBridge();
+    flutterEngine.getPlatformViewsControllerDelegator().detachFromView();
 
     // Disconnect and clean up the AccessibilityBridge.
     accessibilityBridge.release();

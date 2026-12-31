@@ -146,8 +146,7 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
             lifecycleListener.onPreEngineRestart();
           }
 
-          platformViewsController.onPreEngineRestart();
-          platformViewsController2.onPreEngineRestart();
+          platformViewsControllerDelegator.onPreEngineRestart();
           restorationChannel.clearData();
         }
 
@@ -391,9 +390,12 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
 
     PlatformViewsController2 platformViewsController2 = new PlatformViewsController2();
     platformViewsController2.setRegistry(platformViewsController.getRegistry());
-    platformViewsController2.setFlutterJNI(flutterJNI);
 
-    platformViewsController.setFlutterJNI(flutterJNI);
+    this.platformViewsController = platformViewsController;
+    this.platformViewsController2 = platformViewsController2;
+    this.platformViewsControllerDelegator =
+        new PlatformViewsControllerDelegator(platformViewsController, platformViewsController2);
+    this.platformViewsControllerDelegator.setFlutterJNI(flutterJNI);
 
     flutterJNI.addEngineLifecycleListener(engineLifecycleListener);
     flutterJNI.setPlatformViewsController(platformViewsController);
@@ -410,11 +412,6 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     }
 
     this.renderer = new FlutterRenderer(flutterJNI);
-    this.platformViewsController = platformViewsController;
-    this.platformViewsController2 = platformViewsController2;
-
-    this.platformViewsControllerDelegator =
-        new PlatformViewsControllerDelegator(platformViewsController, platformViewsController2);
 
     this.pluginRegistry =
         new FlutterEngineConnectionRegistry(
@@ -509,8 +506,7 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
     }
     // The order that these things are destroyed is important.
     pluginRegistry.destroy();
-    platformViewsController.onDetachedFromJNI();
-    platformViewsController2.onDetachedFromJNI();
+    platformViewsControllerDelegator.onDetachedFromJNI();
     dartExecutor.onDetachedFromJNI();
     flutterJNI.removeEngineLifecycleListener(engineLifecycleListener);
     flutterJNI.setDeferredComponentManager(null);
