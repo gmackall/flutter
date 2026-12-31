@@ -8,7 +8,6 @@
 
 #include "flow/view_slicer.h"
 #include "flutter/common/constants.h"
-#include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/fml/trace_event.h"
 #include "fml/make_copyable.h"
 
@@ -299,16 +298,27 @@ void AndroidExternalViewEmbedder::Teardown() {
 
 // |ExternalViewEmbedder|
 void AndroidExternalViewEmbedder::DestroySurfaces() {
-  if (!surface_pool_->HasLayers() && !surface_pool_->HasPendingDestroy()) {
+  std::vector<std::shared_ptr<OverlayLayer>> layers =
+      surface_pool_->TakeLayers();
+  // Release rendering surfaces on the calling thread before closing their Java
+  // overlay surfaces on the platform thread.
+  layers.clear();
+  if (!surface_pool_->HasPendingDestroy()) {
     return;
   }
-  fml::AutoResetWaitableEvent latch;
-  fml::TaskRunner::RunNowOrPostTask(task_runners_.GetPlatformTaskRunner(),
-                                    [&]() {
-                                      surface_pool_->DestroyLayers(jni_facade_);
-                                      latch.Signal();
-                                    });
-  latch.Wait();
+  // If preempted because the platform thread is blocked in a synchronization
+  // wait, the queued task finishes destroying the pending Java overlays once
+  // the platform thread unblocks (and any intervening GetLayer() flushes
+  // pending_java_destroy_ first on the platform thread). Capture only
+  // JavaOverlayState (never SurfacePool or native OverlayLayers) so stale
+  // queued tasks can never keep any generation of native surfaces alive past
+  // embedder destruction.
+  (void)task_runners_.RunOnPlatformThreadWithPreemption(
+      [java_overlay_state = surface_pool_->GetJavaOverlayState(),
+       jni_facade = jni_facade_]() {
+        java_overlay_state->DestroyPendingLayers(jni_facade);
+      },
+      PlatformWaitPreemptionAction::kRunAsynchronously);
 }
 
 void AndroidExternalViewEmbedder::ReleaseOverlayLayers() {

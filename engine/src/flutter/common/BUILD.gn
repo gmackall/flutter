@@ -11,6 +11,8 @@ config("flutter_config") {
 source_set("common") {
   sources = [
     "macros.h",
+    "platform_wait_preemptor.cc",
+    "platform_wait_preemptor.h",
     "settings.cc",
     "settings.h",
     "task_runners.cc",

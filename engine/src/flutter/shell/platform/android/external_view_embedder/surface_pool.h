@@ -45,6 +45,40 @@ struct OverlayLayer {
 
 class SurfacePool {
  public:
+  // Holds only Java-side overlay teardown flags (never native OverlayLayer or
+  // AndroidSurface objects) so queued asynchronous platform cleanup tasks can
+  // capture a shared_ptr<JavaOverlayState> without keeping SurfacePool or any
+  // generation of native surfaces alive past embedder destruction.
+  class JavaOverlayState {
+   public:
+    explicit JavaOverlayState(bool use_new_surface_methods);
+
+    // Destroys any Java overlay surfaces marked pending by |TakeLayers| if
+    // they have not already been destroyed. Must be called on the platform
+    // thread.
+    void DestroyPendingLayers(
+        const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
+
+   private:
+    friend class SurfacePool;
+
+    void MarkJavaOverlayCreated();
+    void MarkPendingDestroy(bool has_taken_layers);
+    bool HasPendingDestroy() const;
+    bool HasJavaOverlay() const;
+    void DestroyIfPendingOrPresent(
+        const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+        bool has_native_layers);
+    void DestroyJavaLayersLocked(
+        const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
+
+    // Strict leaf mutex: never acquire SurfacePool::mutex_ while holding this.
+    mutable std::mutex mutex_;
+    const bool use_new_surface_methods_;
+    bool pending_java_destroy_ = false;
+    bool has_java_overlay_ = false;
+  };
+
   explicit SurfacePool(bool use_new_surface_methods);
 
   ~SurfacePool();
@@ -84,19 +118,24 @@ class SurfacePool {
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
 
   // Removes all the layers from the pool and returns them without calling into
-  // Java, marking their Java overlay surfaces as pending destruction on the
-  // platform thread (via |DestroyPendingLayers|, |GetLayer|, or
-  // |DestroyLayers|).
+  // Java, marking their Java overlay surfaces (or any allocated HCPP Java
+  // overlay whose native setup failed) as pending destruction on the platform
+  // thread (via |DestroyPendingLayers|, |GetLayer|, or |DestroyLayers|).
   std::vector<std::shared_ptr<OverlayLayer>> TakeLayers();
 
-  // Returns true if |TakeLayers| removed layers whose Java overlay surfaces
-  // have not yet been destroyed on the platform thread.
+  // Returns true if |TakeLayers| left Java overlay surfaces awaiting
+  // destruction on the platform thread.
   bool HasPendingDestroy();
 
   // Returns true if |GetLayer| allocated a Java HCPP overlay surface that may
   // need destruction on the platform thread (including when native setup failed
   // after |createOverlaySurface2| succeeded).
   bool HasJavaOverlay();
+
+  // Returns the Java-only teardown state so queued asynchronous platform
+  // cleanup tasks can destroy pending Java overlays without retaining
+  // |SurfacePool| or native |OverlayLayer|s.
+  const std::shared_ptr<JavaOverlayState>& GetJavaOverlayState() const;
 
   // Sets the frame size used by the layers in the pool.
   // If the current layers in the pool have a different frame size,
@@ -135,15 +174,13 @@ class SurfacePool {
   // The frame size to be used by future layers.
   DlISize requested_frame_size_;
 
-  // Used to guard public methods.
+  // Used to guard public methods. Always acquired before
+  // |JavaOverlayState::mutex_| when both are needed.
   std::mutex mutex_;
-  bool use_new_surface_methods_ = false;
-  bool pending_java_destroy_ = false;
-  bool has_java_overlay_ = false;
+  const bool use_new_surface_methods_ = false;
+  const std::shared_ptr<JavaOverlayState> java_overlay_state_;
 
   void DestroyLayersLocked(
-      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
-  void DestroyJavaLayersLocked(
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
 };
 

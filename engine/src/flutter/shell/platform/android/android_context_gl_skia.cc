@@ -122,7 +122,10 @@ AndroidContextGLSkia::~AndroidContextGLSkia() {
     }
     latch.Signal();
   });
-  latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    latch.Wait();
+  }
 
   if (!TeardownContext(environment_->Display(), context_)) {
     FML_LOG(ERROR)

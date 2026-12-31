@@ -235,6 +235,7 @@ void PlatformViewAndroid::NotifySurfaceWindowChanged(
           surface->SetNativeWindow(native_window, jni_facade);
           latch.Signal();
         });
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
     latch.Wait();
   }
 
@@ -253,6 +254,7 @@ void PlatformViewAndroid::NotifyDestroyed() {
           surface->TeardownOnScreenContext();
           latch.Signal();
         });
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
     latch.Wait();
   }
 }

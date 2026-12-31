@@ -76,7 +76,10 @@ void PlatformView::NotifyCreated() {
         }
         latch.Signal();
       });
-  latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    latch.Wait();
+  }
   if (!surface) {
     FML_LOG(ERROR) << "Failed to create platform view rendering surface";
     return;

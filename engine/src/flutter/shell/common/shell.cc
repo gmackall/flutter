@@ -364,6 +364,7 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
        &unref_queue_promise,                                               //
        platform_view_ptr,                                                  //
        io_task_runner,                                                     //
+       io_task_runners = shell->GetTaskRunners(),                          //
        is_backgrounded_sync_switch = shell->GetIsGpuDisabledSyncSwitch(),  //
        impeller_enabled = settings.enable_impeller,                        //
        impeller_context_future]() {
@@ -385,8 +386,11 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
         io_manager_promise.set_value(io_manager);
 
         // Wait until Impeller context setup is complete before creating the
-        // resource context.
-        io_manager->GetImpellerContext();
+        // resource context. Guard in case IO shares the platform thread.
+        {
+          auto preemption = io_task_runners.EnterPlatformBlockingWait();
+          io_manager->GetImpellerContext();
+        }
         sk_sp<GrDirectContext> resource_context =
             platform_view_ptr->CreateResourceContext();
         io_manager->NotifyResourceContextAvailable(resource_context);
@@ -415,6 +419,16 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
         auto animator = std::make_unique<Animator>(*shell, task_runners,
                                                    std::move(vsync_waiter));
 
+        fml::WeakPtr<IOManager> weak_io_manager;
+        fml::RefPtr<SkiaUnrefQueue> unref_queue;
+        fml::TaskRunnerAffineWeakPtr<SnapshotDelegate> snapshot_delegate;
+        {
+          auto preemption = task_runners.EnterPlatformBlockingWait();
+          weak_io_manager = weak_io_manager_future.get();
+          unref_queue = unref_queue_future.get();
+          snapshot_delegate = snapshot_delegate_future.get();
+        }
+
         engine_promise.set_value(
             on_create_engine(*shell,                               //
                              *shell->GetDartVM(),                  //
@@ -423,17 +437,27 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
                              platform_data,                        //
                              shell->GetSettings(),                 //
                              std::move(animator),                  //
-                             weak_io_manager_future.get(),         //
-                             unref_queue_future.get(),             //
-                             snapshot_delegate_future.get(),       //
+                             std::move(weak_io_manager),           //
+                             std::move(unref_queue),               //
+                             std::move(snapshot_delegate),         //
                              shell->is_gpu_disabled_sync_switch_,  //
                              runtime_stage_future));
       }));
 
+  std::unique_ptr<Engine> engine;
+  std::unique_ptr<Rasterizer> rasterizer;
+  std::shared_ptr<ShellIOManager> io_manager;
+  {
+    auto preemption = shell->GetTaskRunners().EnterPlatformBlockingWait();
+    engine = engine_future.get();
+    rasterizer = rasterizer_future.get();
+    io_manager = io_manager_future.get();
+  }
+
   if (!shell->Setup(std::move(platform_view),  //
-                    engine_future.get(),       //
-                    rasterizer_future.get(),   //
-                    io_manager_future.get())   //
+                    std::move(engine),         //
+                    std::move(rasterizer),     //
+                    std::move(io_manager))     //
   ) {
     return nullptr;
   }
@@ -619,7 +643,10 @@ Shell::~Shell() {
       task_runners_.GetIOTaskRunner());
 #endif  //  !SLIMPELLER
 
-  vm_->GetServiceProtocol()->RemoveHandler(this);
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    vm_->GetServiceProtocol()->RemoveHandler(this);
+  }
 
   fml::AutoResetWaitableEvent platiso_latch, ui_latch, gpu_latch,
       platform_latch, io_latch;
@@ -638,7 +665,10 @@ Shell::~Shell() {
         engine_.reset();
         ui_latch.Signal();
       }));
-  ui_latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    ui_latch.Wait();
+  }
 
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetRasterTaskRunner(),
@@ -648,7 +678,10 @@ Shell::~Shell() {
             this->weak_factory_gpu_.reset();
             gpu_latch.Signal();
           }));
-  gpu_latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    gpu_latch.Wait();
+  }
 
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetIOTaskRunner(),
@@ -666,7 +699,10 @@ Shell::~Shell() {
         io_latch.Signal();
       }));
 
-  io_latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    io_latch.Wait();
+  }
 
   // The platform view must go last because it may be holding onto platform side
   // counterparts to resources owned by subsystems running on other threads. For
@@ -1074,7 +1110,10 @@ void Shell::OnPlatformViewCreated(std::unique_ptr<Surface> surface) {
 
   fml::TaskRunner::RunNowOrPostTask(task_runners_.GetIOTaskRunner(), io_task);
 
-  latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    latch.Wait();
+  }
   if (!should_post_raster_task) {
     // See comment on should_post_raster_task, in this case the raster_task
     // wasn't executed, and we just run it here as the platform thread
@@ -1193,7 +1232,10 @@ void Shell::OnPlatformViewDestroyed() {
   // rasterizer the output surface is going away.
   fml::TaskRunner::RunNowOrPostTask(task_runners_.GetRasterTaskRunner(),
                                     raster_task);
-  latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    latch.Wait();
+  }
   // On Android, the external view embedder may post a task to the platform
   // thread, and wait until it completes if overlay surfaces must be released.
   // However, the platform thread might be blocked when Dart is initializing.
@@ -1764,6 +1806,7 @@ void Shell::OnRootIsolateCreated() {
       [self = weak_factory_.GetWeakPtr(),
        description = std::move(description)]() {
         if (self) {
+          auto preemption = self->task_runners_.EnterPlatformBlockingWait();
           self->vm_->GetServiceProtocol()->AddHandler(self.get(), description);
         }
       });
@@ -1774,6 +1817,7 @@ void Shell::OnRootIsolateCreated() {
 void Shell::UpdateIsolateDescription(const std::string isolate_name,
                                      int64_t isolate_port) {
   Handler::Description description(isolate_port, isolate_name);
+  auto preemption = task_runners_.EnterPlatformBlockingWait();
   vm_->GetServiceProtocol()->SetHandlerDescription(this, description);
 }
 
@@ -2518,7 +2562,10 @@ Rasterizer::Screenshot Shell::Screenshot(
         }
         latch.Signal();
       });
-  latch.Wait();
+  {
+    auto preemption = task_runners_.EnterPlatformBlockingWait();
+    latch.Wait();
+  }
   return screenshot;
 }
 
@@ -2564,10 +2611,13 @@ std::shared_ptr<const fml::SyncSwitch> Shell::GetIsGpuDisabledSyncSwitch()
 void Shell::SetGpuAvailability(GpuAvailability availability) {
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
   switch (availability) {
-    case GpuAvailability::kAvailable:
+    case GpuAvailability::kAvailable: {
+      auto preemption = task_runners_.EnterPlatformBlockingWait();
       is_gpu_disabled_sync_switch_->SetSwitch(false);
       return;
+    }
     case GpuAvailability::kFlushAndMakeUnavailable: {
+      auto preemption = task_runners_.EnterPlatformBlockingWait();
       fml::AutoResetWaitableEvent latch;
       fml::TaskRunner::RunNowOrPostTask(
           task_runners_.GetIOTaskRunner(),
@@ -2576,11 +2626,14 @@ void Shell::SetGpuAvailability(GpuAvailability availability) {
             latch.Signal();
           });
       latch.Wait();
-    }
-      // FALLTHROUGH
-    case GpuAvailability::kUnavailable:
       is_gpu_disabled_sync_switch_->SetSwitch(true);
       return;
+    }
+    case GpuAvailability::kUnavailable: {
+      auto preemption = task_runners_.EnterPlatformBlockingWait();
+      is_gpu_disabled_sync_switch_->SetSwitch(true);
+      return;
+    }
     default:
       FML_DCHECK(false);
   }

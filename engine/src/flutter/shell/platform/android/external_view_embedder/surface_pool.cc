@@ -19,8 +19,65 @@ OverlayLayer::OverlayLayer(int id,
 
 OverlayLayer::~OverlayLayer() = default;
 
-SurfacePool::SurfacePool(bool use_new_surface_methods)
+SurfacePool::JavaOverlayState::JavaOverlayState(bool use_new_surface_methods)
     : use_new_surface_methods_(use_new_surface_methods) {}
+
+void SurfacePool::JavaOverlayState::DestroyPendingLayers(
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  std::lock_guard lock(mutex_);
+  if (!pending_java_destroy_) {
+    return;
+  }
+  DestroyJavaLayersLocked(jni_facade);
+}
+
+void SurfacePool::JavaOverlayState::MarkJavaOverlayCreated() {
+  std::lock_guard lock(mutex_);
+  has_java_overlay_ = true;
+}
+
+void SurfacePool::JavaOverlayState::MarkPendingDestroy(bool has_taken_layers) {
+  std::lock_guard lock(mutex_);
+  if (has_taken_layers || has_java_overlay_) {
+    pending_java_destroy_ = true;
+  }
+}
+
+bool SurfacePool::JavaOverlayState::HasPendingDestroy() const {
+  std::lock_guard lock(mutex_);
+  return pending_java_destroy_;
+}
+
+bool SurfacePool::JavaOverlayState::HasJavaOverlay() const {
+  std::lock_guard lock(mutex_);
+  return has_java_overlay_;
+}
+
+void SurfacePool::JavaOverlayState::DestroyIfPendingOrPresent(
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
+    bool has_native_layers) {
+  std::lock_guard lock(mutex_);
+  if (!has_native_layers && !pending_java_destroy_ && !has_java_overlay_) {
+    return;
+  }
+  DestroyJavaLayersLocked(jni_facade);
+}
+
+void SurfacePool::JavaOverlayState::DestroyJavaLayersLocked(
+    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
+  pending_java_destroy_ = false;
+  has_java_overlay_ = false;
+  if (use_new_surface_methods_) {
+    jni_facade->destroyOverlaySurface2();
+  } else {
+    jni_facade->FlutterViewDestroyOverlaySurfaces();
+  }
+}
+
+SurfacePool::SurfacePool(bool use_new_surface_methods)
+    : use_new_surface_methods_(use_new_surface_methods),
+      java_overlay_state_(
+          std::make_shared<JavaOverlayState>(use_new_surface_methods)) {}
 
 SurfacePool::~SurfacePool() = default;
 
@@ -30,13 +87,11 @@ std::shared_ptr<OverlayLayer> SurfacePool::GetLayer(
     const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade,
     const std::shared_ptr<AndroidSurfaceFactory>& surface_factory) {
   std::lock_guard lock(mutex_);
-  if (pending_java_destroy_) {
-    // Flush any Java overlay surfaces orphaned by an earlier |TakeLayers| call
-    // before allocating a new overlay surface. During a dynamic thread merge,
-    // an earlier-queued raster task can run on the platform thread ahead of the
-    // cleanup task posted by |ReleaseOverlayLayers|.
-    DestroyJavaLayersLocked(jni_facade);
-  }
+  // Flush any Java overlay surfaces orphaned by an earlier |TakeLayers| call
+  // before allocating a new overlay surface. During a dynamic thread merge,
+  // an earlier-queued raster task can run on the platform thread ahead of the
+  // cleanup task posted by |ReleaseOverlayLayers|.
+  java_overlay_state_->DestroyPendingLayers(jni_facade);
   if (requested_frame_size_ != current_frame_size_) {
     if (use_new_surface_methods_) {
       // The overlay surface is persistent, so resize it in place. Nothing else
@@ -74,7 +129,7 @@ std::shared_ptr<OverlayLayer> SurfacePool::GetLayer(
         return nullptr;
       }
       if (java_metadata->window) {
-        has_java_overlay_ = true;
+        java_overlay_state_->MarkJavaOverlayCreated();
       }
       if (!java_metadata->window || (!java_metadata->window->IsValid() &&
                                      !java_metadata->window->IsFakeWindow())) {
@@ -151,11 +206,7 @@ void SurfacePool::DestroyLayers(
 
 void SurfacePool::DestroyPendingLayers(
     const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
-  std::lock_guard lock(mutex_);
-  if (!pending_java_destroy_) {
-    return;
-  }
-  DestroyJavaLayersLocked(jni_facade);
+  java_overlay_state_->DestroyPendingLayers(jni_facade);
 }
 
 std::vector<std::shared_ptr<OverlayLayer>> SurfacePool::TakeLayers() {
@@ -163,41 +214,28 @@ std::vector<std::shared_ptr<OverlayLayer>> SurfacePool::TakeLayers() {
   std::vector<std::shared_ptr<OverlayLayer>> layers;
   layers.swap(layers_);
   available_layer_index_ = 0;
-  if (!layers.empty()) {
-    pending_java_destroy_ = true;
-  }
+  java_overlay_state_->MarkPendingDestroy(!layers.empty());
   return layers;
 }
 
 bool SurfacePool::HasPendingDestroy() {
-  std::lock_guard lock(mutex_);
-  return pending_java_destroy_;
+  return java_overlay_state_->HasPendingDestroy();
 }
 
 bool SurfacePool::HasJavaOverlay() {
-  std::lock_guard lock(mutex_);
-  return has_java_overlay_;
+  return java_overlay_state_->HasJavaOverlay();
+}
+
+const std::shared_ptr<SurfacePool::JavaOverlayState>&
+SurfacePool::GetJavaOverlayState() const {
+  return java_overlay_state_;
 }
 
 void SurfacePool::DestroyLayersLocked(
     const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
-  if (layers_.empty() && !pending_java_destroy_ && !has_java_overlay_) {
-    return;
-  }
-  DestroyJavaLayersLocked(jni_facade);
+  java_overlay_state_->DestroyIfPendingOrPresent(jni_facade, !layers_.empty());
   layers_.clear();
   available_layer_index_ = 0;
-}
-
-void SurfacePool::DestroyJavaLayersLocked(
-    const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) {
-  pending_java_destroy_ = false;
-  has_java_overlay_ = false;
-  if (use_new_surface_methods_) {
-    jni_facade->destroyOverlaySurface2();
-  } else {
-    jni_facade->FlutterViewDestroyOverlaySurfaces();
-  }
 }
 
 std::vector<std::shared_ptr<OverlayLayer>> SurfacePool::GetUnusedLayers() {
