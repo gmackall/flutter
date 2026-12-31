@@ -2729,6 +2729,614 @@ public class AccessibilityBridgeTest {
     assertEquals("android.widget.RadioGroup", nodeInfo.getClassName().toString());
   }
 
+  private TestSemanticsNode createRoleNode(int id, AccessibilityBridge.Role role, String label) {
+    TestSemanticsNode node = new TestSemanticsNode();
+    node.id = id;
+    node.role = role.value;
+    node.label = label;
+    return node;
+  }
+
+  @SuppressWarnings("deprecation")
+  private static boolean isCollectionItemHeading(AccessibilityNodeInfo.CollectionItemInfo info) {
+    return info.isHeading();
+  }
+
+  private static void assertTableCollectionInfo(
+      AccessibilityNodeInfo tableInfo, int expectedRows, int expectedColumns) {
+    assertNotNull(tableInfo);
+    assertEquals("android.widget.TableLayout", tableInfo.getClassName().toString());
+    AccessibilityNodeInfo.CollectionInfo collectionInfo = tableInfo.getCollectionInfo();
+    assertNotNull(collectionInfo);
+    assertEquals(expectedRows, collectionInfo.getRowCount());
+    assertEquals(expectedColumns, collectionInfo.getColumnCount());
+    assertFalse(collectionInfo.isHierarchical());
+  }
+
+  private static void assertCellCollectionItemInfo(
+      AccessibilityNodeInfo cellInfo,
+      int expectedRow,
+      int expectedColumn,
+      boolean expectedHeading) {
+    assertNotNull(cellInfo);
+    AccessibilityNodeInfo.CollectionItemInfo itemInfo = cellInfo.getCollectionItemInfo();
+    assertNotNull(itemInfo);
+    assertEquals(expectedRow, itemInfo.getRowIndex());
+    assertEquals(1, itemInfo.getRowSpan());
+    assertEquals(expectedColumn, itemInfo.getColumnIndex());
+    assertEquals(1, itemInfo.getColumnSpan());
+    assertEquals(expectedHeading, isCollectionItemHeading(itemInfo));
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+      assertEquals(expectedHeading, cellInfo.isHeading());
+    }
+  }
+
+  private void assertDataTableSemantics() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    // Matches DataTable's semantics tree: TABLE -> ROW -> COLUMN_HEADER / CELL.
+    TestSemanticsNode table = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode headerRow = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    headerRow.addChild(createRoleNode(2, AccessibilityBridge.Role.COLUMN_HEADER, "Item"));
+    headerRow.addChild(createRoleNode(3, AccessibilityBridge.Role.COLUMN_HEADER, "Price"));
+    TestSemanticsNode row1 = createRoleNode(4, AccessibilityBridge.Role.ROW, null);
+    row1.addChild(createRoleNode(5, AccessibilityBridge.Role.CELL, "Apple"));
+    row1.addChild(createRoleNode(6, AccessibilityBridge.Role.CELL, "$1.00"));
+    TestSemanticsNode row2 = createRoleNode(7, AccessibilityBridge.Role.ROW, null);
+    row2.addChild(createRoleNode(8, AccessibilityBridge.Role.CELL, "Banana"));
+    row2.addChild(createRoleNode(9, AccessibilityBridge.Role.CELL, "$0.50"));
+    table.addChild(headerRow);
+    table.addChild(row1);
+    table.addChild(row2);
+
+    table.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 3, 2);
+
+    AccessibilityNodeInfo headerRowInfo = accessibilityBridge.createAccessibilityNodeInfo(1);
+    assertEquals("android.view.View", headerRowInfo.getClassName().toString());
+    assertNull(headerRowInfo.getCollectionInfo());
+    assertNull(headerRowInfo.getCollectionItemInfo());
+
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(2), 0, 0, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 0, 1, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(5), 1, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(6), 1, 1, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(8), 2, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(9), 2, 1, false);
+  }
+
+  @Config(sdk = API_LEVELS.API_24)
+  @Test
+  public void itMapsDataTableSemanticsAPI24() {
+    assertDataTableSemantics();
+  }
+
+  @Config(sdk = API_LEVELS.API_32)
+  @Test
+  public void itMapsDataTableSemanticsAPI32() {
+    assertDataTableSemantics();
+  }
+
+  @Config(sdk = API_LEVELS.API_33)
+  @Test
+  public void itMapsDataTableSemanticsAPI33() {
+    assertDataTableSemantics();
+  }
+
+  @Config(sdk = API_LEVELS.API_37)
+  @Test
+  public void itMapsDataTableSemanticsAPI37() {
+    assertDataTableSemantics();
+  }
+
+  @Test
+  public void itComputesRaggedTableDimensionsAndIndices() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    TestSemanticsNode table = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row0 = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    row0.addChild(createRoleNode(2, AccessibilityBridge.Role.CELL, "r0c0"));
+    TestSemanticsNode row1 = createRoleNode(3, AccessibilityBridge.Role.ROW, null);
+    row1.addChild(createRoleNode(4, AccessibilityBridge.Role.CELL, "r1c0"));
+    row1.addChild(createRoleNode(5, AccessibilityBridge.Role.CELL, "r1c1"));
+    row1.addChild(createRoleNode(6, AccessibilityBridge.Role.CELL, "r1c2"));
+    TestSemanticsNode row2 = createRoleNode(7, AccessibilityBridge.Role.ROW, null);
+    row2.addChild(createRoleNode(8, AccessibilityBridge.Role.CELL, "r2c0"));
+    row2.addChild(createRoleNode(9, AccessibilityBridge.Role.CELL, "r2c1"));
+    table.addChild(row0);
+    table.addChild(row1);
+    table.addChild(row2);
+
+    table.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 3, 3);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(2), 0, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(4), 1, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(5), 1, 1, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(6), 1, 2, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(8), 2, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(9), 2, 1, false);
+
+    // An empty middle row still counts as a row so rowIndex stays aligned with rowCount.
+    TestSemanticsNode tableWithEmptyMiddleRow =
+        createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode firstRow = createRoleNode(10, AccessibilityBridge.Role.ROW, null);
+    firstRow.addChild(createRoleNode(11, AccessibilityBridge.Role.CELL, "a"));
+    firstRow.addChild(createRoleNode(12, AccessibilityBridge.Role.CELL, "b"));
+    TestSemanticsNode emptyRow = createRoleNode(13, AccessibilityBridge.Role.ROW, null);
+    TestSemanticsNode lastRow = createRoleNode(14, AccessibilityBridge.Role.ROW, null);
+    lastRow.addChild(createRoleNode(15, AccessibilityBridge.Role.CELL, "c"));
+    tableWithEmptyMiddleRow.addChild(firstRow);
+    tableWithEmptyMiddleRow.addChild(emptyRow);
+    tableWithEmptyMiddleRow.addChild(lastRow);
+
+    tableWithEmptyMiddleRow.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 3, 2);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(11), 0, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(12), 0, 1, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(15), 2, 0, false);
+  }
+
+  @Test
+  public void itSkipsNonRowAndNonCellSiblingsInTableOrdinalCounting() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    TestSemanticsNode table = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    table.addChild(createRoleNode(1, AccessibilityBridge.Role.NONE, "Caption"));
+
+    TestSemanticsNode row0 = createRoleNode(2, AccessibilityBridge.Role.ROW, null);
+    row0.addChild(createRoleNode(3, AccessibilityBridge.Role.NONE, "Leading spacer"));
+    row0.addChild(createRoleNode(4, AccessibilityBridge.Role.CELL, "r0c0"));
+    row0.addChild(createRoleNode(5, AccessibilityBridge.Role.ROW, "Nested row sibling"));
+    row0.addChild(createRoleNode(6, AccessibilityBridge.Role.COLUMN_HEADER, "r0c1"));
+    row0.addChild(createRoleNode(7, AccessibilityBridge.Role.NONE, "Trailing spacer"));
+    table.addChild(row0);
+
+    // Non-direct ROW wrapper must not be counted by the outer table.
+    TestSemanticsNode wrapper = createRoleNode(8, AccessibilityBridge.Role.NONE, "Wrapper");
+    TestSemanticsNode wrappedRow = createRoleNode(9, AccessibilityBridge.Role.ROW, null);
+    wrappedRow.addChild(createRoleNode(10, AccessibilityBridge.Role.CELL, "Wrapped cell"));
+    wrapper.addChild(wrappedRow);
+    table.addChild(wrapper);
+
+    TestSemanticsNode row1 = createRoleNode(11, AccessibilityBridge.Role.ROW, null);
+    row1.addChild(createRoleNode(12, AccessibilityBridge.Role.NONE, "Divider"));
+    row1.addChild(createRoleNode(13, AccessibilityBridge.Role.CELL, "r1c0"));
+    table.addChild(row1);
+
+    table.addChild(createRoleNode(14, AccessibilityBridge.Role.CELL, "Stray direct cell"));
+
+    table.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 2, 2);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(4), 0, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(6), 0, 1, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(13), 1, 0, false);
+
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(1).getCollectionItemInfo());
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(3).getCollectionItemInfo());
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(5).getCollectionItemInfo());
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(10).getCollectionItemInfo());
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(14).getCollectionItemInfo());
+
+    // Direct ROW and CELL nodes marked IS_HIDDEN are omitted from the exposed Android child tree,
+    // yet intentionally retain their logical slots in counts and ordinal indices.
+    TestSemanticsNode tableWithHidden = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode hiddenRow = createRoleNode(20, AccessibilityBridge.Role.ROW, null);
+    hiddenRow.addFlag(Flag.IS_HIDDEN);
+    TestSemanticsNode hiddenRowCell0 =
+        createRoleNode(21, AccessibilityBridge.Role.COLUMN_HEADER, "Hidden H0");
+    hiddenRowCell0.addFlag(Flag.IS_HIDDEN);
+    TestSemanticsNode hiddenRowCell1 =
+        createRoleNode(22, AccessibilityBridge.Role.CELL, "Hidden C1");
+    hiddenRowCell1.addFlag(Flag.IS_HIDDEN);
+    hiddenRow.addChild(hiddenRowCell0);
+    hiddenRow.addChild(hiddenRowCell1);
+
+    TestSemanticsNode visibleRow = createRoleNode(23, AccessibilityBridge.Role.ROW, null);
+    TestSemanticsNode hiddenLeadingCell =
+        createRoleNode(24, AccessibilityBridge.Role.CELL, "Hidden leading");
+    hiddenLeadingCell.addFlag(Flag.IS_HIDDEN);
+    visibleRow.addChild(hiddenLeadingCell);
+    visibleRow.addChild(createRoleNode(25, AccessibilityBridge.Role.CELL, "Visible r1c1"));
+
+    tableWithHidden.addChild(hiddenRow);
+    tableWithHidden.addChild(visibleRow);
+    tableWithHidden.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityNodeInfo tableWithHiddenInfo = accessibilityBridge.createAccessibilityNodeInfo(0);
+    assertEquals(1, tableWithHiddenInfo.getChildCount());
+    assertTableCollectionInfo(tableWithHiddenInfo, 2, 2);
+    assertEquals(1, accessibilityBridge.createAccessibilityNodeInfo(23).getChildCount());
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(25), 1, 1, false);
+  }
+
+  private void assertColumnHeaderPromotionAndOrphans() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    TestSemanticsNode root = createRoleNode(0, AccessibilityBridge.Role.NONE, null);
+    TestSemanticsNode table = createRoleNode(1, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row = createRoleNode(2, AccessibilityBridge.Role.ROW, null);
+
+    // TableCell(child: Semantics(role: columnHeader)) produces ROW -> CELL -> COLUMN_HEADER.
+    TestSemanticsNode soleHeaderCell = createRoleNode(3, AccessibilityBridge.Role.CELL, null);
+    soleHeaderCell.addChild(
+        createRoleNode(4, AccessibilityBridge.Role.COLUMN_HEADER, "Promoted header"));
+
+    // Mixed children [COLUMN_HEADER, NONE] do not promote the enclosing CELL.
+    TestSemanticsNode mixedHeaderCell = createRoleNode(5, AccessibilityBridge.Role.CELL, null);
+    mixedHeaderCell.addChild(
+        createRoleNode(6, AccessibilityBridge.Role.COLUMN_HEADER, "Inner header"));
+    mixedHeaderCell.addChild(createRoleNode(7, AccessibilityBridge.Role.NONE, "Subtitle"));
+
+    // Multiple COLUMN_HEADER children also do not promote the enclosing CELL.
+    TestSemanticsNode multiHeaderCell = createRoleNode(8, AccessibilityBridge.Role.CELL, null);
+    multiHeaderCell.addChild(createRoleNode(9, AccessibilityBridge.Role.COLUMN_HEADER, "Header 1"));
+    multiHeaderCell.addChild(
+        createRoleNode(10, AccessibilityBridge.Role.COLUMN_HEADER, "Header 2"));
+
+    // Sole non-header child does not promote the enclosing CELL.
+    TestSemanticsNode plainWrappedCell = createRoleNode(11, AccessibilityBridge.Role.CELL, null);
+    plainWrappedCell.addChild(createRoleNode(12, AccessibilityBridge.Role.NONE, "Value"));
+
+    // Visible labeled CELL whose sole COLUMN_HEADER child is IS_HIDDEN must not be promoted.
+    TestSemanticsNode hiddenHeaderCell = createRoleNode(21, AccessibilityBridge.Role.CELL, "Apple");
+    TestSemanticsNode hiddenHeaderChild =
+        createRoleNode(22, AccessibilityBridge.Role.COLUMN_HEADER, "Hidden header");
+    hiddenHeaderChild.addFlag(Flag.IS_HIDDEN);
+    hiddenHeaderCell.addChild(hiddenHeaderChild);
+
+    row.addChild(soleHeaderCell);
+    row.addChild(mixedHeaderCell);
+    row.addChild(multiHeaderCell);
+    row.addChild(plainWrappedCell);
+    row.addChild(hiddenHeaderCell);
+    table.addChild(row);
+
+    // Direct COLUMN_HEADER under TABLE (missing ROW).
+    table.addChild(
+        createRoleNode(13, AccessibilityBridge.Role.COLUMN_HEADER, "Direct table header"));
+    root.addChild(table);
+
+    // Orphan COLUMN_HEADER directly under root.
+    root.addChild(createRoleNode(14, AccessibilityBridge.Role.COLUMN_HEADER, "Orphan header"));
+
+    // ROW without a TABLE parent containing a COLUMN_HEADER and a CELL.
+    TestSemanticsNode orphanRow = createRoleNode(15, AccessibilityBridge.Role.ROW, null);
+    orphanRow.addChild(
+        createRoleNode(16, AccessibilityBridge.Role.COLUMN_HEADER, "Orphan row header"));
+    orphanRow.addChild(createRoleNode(17, AccessibilityBridge.Role.CELL, "Orphan row cell"));
+    root.addChild(orphanRow);
+
+    // Orphan CELL wrapping a sole COLUMN_HEADER is not positioned and must not be promoted.
+    TestSemanticsNode orphanWrappedCell = createRoleNode(18, AccessibilityBridge.Role.CELL, null);
+    orphanWrappedCell.addChild(
+        createRoleNode(19, AccessibilityBridge.Role.COLUMN_HEADER, "Orphan nested header"));
+    root.addChild(orphanWrappedCell);
+
+    // Orphan CELL with explicit headingLevel retains BaseRoleConfigurator's heading state.
+    TestSemanticsNode orphanHeadingCell =
+        createRoleNode(20, AccessibilityBridge.Role.CELL, "Orphan heading cell");
+    orphanHeadingCell.headingLevel = 2;
+    root.addChild(orphanHeadingCell);
+
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(1), 1, 5);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 0, 0, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(5), 0, 1, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(8), 0, 2, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(11), 0, 3, false);
+
+    AccessibilityNodeInfo hiddenHeaderCellInfo =
+        accessibilityBridge.createAccessibilityNodeInfo(21);
+    assertEquals(0, hiddenHeaderCellInfo.getChildCount());
+    assertCellCollectionItemInfo(hiddenHeaderCellInfo, 0, 4, false);
+
+    int[] nonPositionedHeaderIds = new int[] {4, 6, 9, 10, 13, 14, 16, 19};
+    for (int id : nonPositionedHeaderIds) {
+      AccessibilityNodeInfo headerInfo = accessibilityBridge.createAccessibilityNodeInfo(id);
+      assertNull(headerInfo.getCollectionItemInfo());
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+        assertTrue(headerInfo.isHeading());
+      }
+    }
+
+    int[] nonPositionedNonHeadingCellIds = new int[] {17, 18};
+    for (int id : nonPositionedNonHeadingCellIds) {
+      AccessibilityNodeInfo cellInfo = accessibilityBridge.createAccessibilityNodeInfo(id);
+      assertNull(cellInfo.getCollectionItemInfo());
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+        assertFalse(cellInfo.isHeading());
+      }
+    }
+
+    AccessibilityNodeInfo orphanHeadingCellInfo =
+        accessibilityBridge.createAccessibilityNodeInfo(20);
+    assertNull(orphanHeadingCellInfo.getCollectionItemInfo());
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+      assertTrue(orphanHeadingCellInfo.isHeading());
+    }
+
+    // Unhiding the sole COLUMN_HEADER child promotes the enclosing CELL.
+    hiddenHeaderChild.flags = 0;
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    AccessibilityNodeInfo unhiddenHeaderCellInfo =
+        accessibilityBridge.createAccessibilityNodeInfo(21);
+    assertEquals(1, unhiddenHeaderCellInfo.getChildCount());
+    assertCellCollectionItemInfo(unhiddenHeaderCellInfo, 0, 4, true);
+  }
+
+  @Config(sdk = API_LEVELS.API_24)
+  @Test
+  public void itPromotesSoleColumnHeaderChildAndHandlesOrphanHeadersAPI24() {
+    assertColumnHeaderPromotionAndOrphans();
+  }
+
+  @Config(sdk = API_LEVELS.API_28)
+  @Test
+  public void itPromotesSoleColumnHeaderChildAndHandlesOrphanHeadersAPI28() {
+    assertColumnHeaderPromotionAndOrphans();
+  }
+
+  @Config(sdk = API_LEVELS.API_33)
+  @Test
+  public void itPromotesSoleColumnHeaderChildAndHandlesOrphanHeadersAPI33() {
+    assertColumnHeaderPromotionAndOrphans();
+  }
+
+  private void assertIsHeaderFlagAndHeadingLevelPreserved() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    TestSemanticsNode table = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+
+    TestSemanticsNode isHeaderCell = createRoleNode(2, AccessibilityBridge.Role.CELL, "IS_HEADER");
+    isHeaderCell.addFlag(Flag.IS_HEADER);
+
+    TestSemanticsNode headingLevelCell =
+        createRoleNode(3, AccessibilityBridge.Role.CELL, "Heading level");
+    headingLevelCell.headingLevel = 3;
+
+    TestSemanticsNode plainCell = createRoleNode(4, AccessibilityBridge.Role.CELL, "Plain");
+
+    TestSemanticsNode mixedWithIsHeader = createRoleNode(5, AccessibilityBridge.Role.CELL, null);
+    mixedWithIsHeader.addFlag(Flag.IS_HEADER);
+    mixedWithIsHeader.addChild(createRoleNode(6, AccessibilityBridge.Role.COLUMN_HEADER, "H"));
+    mixedWithIsHeader.addChild(createRoleNode(7, AccessibilityBridge.Role.NONE, "Sub"));
+
+    TestSemanticsNode mixedWithHeadingLevel =
+        createRoleNode(8, AccessibilityBridge.Role.CELL, null);
+    mixedWithHeadingLevel.headingLevel = 2;
+    mixedWithHeadingLevel.addChild(createRoleNode(9, AccessibilityBridge.Role.COLUMN_HEADER, "H"));
+    mixedWithHeadingLevel.addChild(createRoleNode(10, AccessibilityBridge.Role.NONE, "Sub"));
+
+    TestSemanticsNode buttonHeader =
+        createRoleNode(11, AccessibilityBridge.Role.COLUMN_HEADER, "Sortable");
+    buttonHeader.addFlag(Flag.IS_BUTTON);
+
+    TestSemanticsNode buttonCell = createRoleNode(12, AccessibilityBridge.Role.CELL, "Action");
+    buttonCell.addFlag(Flag.IS_BUTTON);
+
+    row.addChild(isHeaderCell);
+    row.addChild(headingLevelCell);
+    row.addChild(plainCell);
+    row.addChild(mixedWithIsHeader);
+    row.addChild(mixedWithHeadingLevel);
+    row.addChild(buttonHeader);
+    row.addChild(buttonCell);
+    table.addChild(row);
+
+    table.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 1, 7);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(2), 0, 0, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 0, 1, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(4), 0, 2, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(5), 0, 3, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(8), 0, 4, true);
+
+    AccessibilityNodeInfo buttonHeaderInfo = accessibilityBridge.createAccessibilityNodeInfo(11);
+    assertEquals("android.widget.Button", buttonHeaderInfo.getClassName().toString());
+    assertCellCollectionItemInfo(buttonHeaderInfo, 0, 5, true);
+
+    AccessibilityNodeInfo buttonCellInfo = accessibilityBridge.createAccessibilityNodeInfo(12);
+    assertEquals("android.widget.Button", buttonCellInfo.getClassName().toString());
+    assertCellCollectionItemInfo(buttonCellInfo, 0, 6, false);
+  }
+
+  @Config(sdk = API_LEVELS.API_24)
+  @Test
+  public void itPreservesIsHeaderFlagAndHeadingLevelOnTableCellsAPI24() {
+    assertIsHeaderFlagAndHeadingLevelPreserved();
+  }
+
+  @Config(sdk = API_LEVELS.API_37)
+  @Test
+  public void itPreservesIsHeaderFlagAndHeadingLevelOnTableCellsAPI37() {
+    assertIsHeaderFlagAndHeadingLevelPreserved();
+  }
+
+  @Test
+  public void itIsolatesNestedTableDimensionsAndCellIndices() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    TestSemanticsNode outerTable = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode outerRow0 = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    outerRow0.addChild(createRoleNode(2, AccessibilityBridge.Role.COLUMN_HEADER, "A"));
+    outerRow0.addChild(createRoleNode(3, AccessibilityBridge.Role.COLUMN_HEADER, "B"));
+
+    TestSemanticsNode outerRow1 = createRoleNode(4, AccessibilityBridge.Role.ROW, null);
+    outerRow1.addChild(createRoleNode(5, AccessibilityBridge.Role.CELL, "outer 1,0"));
+    TestSemanticsNode outerCell11 = createRoleNode(6, AccessibilityBridge.Role.CELL, null);
+
+    TestSemanticsNode innerTable = createRoleNode(7, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode innerRow0 = createRoleNode(8, AccessibilityBridge.Role.ROW, null);
+    innerRow0.addChild(createRoleNode(9, AccessibilityBridge.Role.COLUMN_HEADER, "Inner H"));
+    TestSemanticsNode innerRow1 = createRoleNode(10, AccessibilityBridge.Role.ROW, null);
+    innerRow1.addChild(createRoleNode(11, AccessibilityBridge.Role.CELL, "Inner 1"));
+    TestSemanticsNode innerRow2 = createRoleNode(12, AccessibilityBridge.Role.ROW, null);
+    innerRow2.addChild(createRoleNode(13, AccessibilityBridge.Role.CELL, "Inner 2"));
+    innerTable.addChild(innerRow0);
+    innerTable.addChild(innerRow1);
+    innerTable.addChild(innerRow2);
+
+    outerCell11.addChild(innerTable);
+    outerRow1.addChild(outerCell11);
+    outerTable.addChild(outerRow0);
+    outerTable.addChild(outerRow1);
+
+    outerTable.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 2, 2);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(2), 0, 0, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 0, 1, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(5), 1, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(6), 1, 1, false);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(7), 3, 1);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(9), 0, 0, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(11), 1, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(13), 2, 0, false);
+  }
+
+  @Test
+  public void itOmitsCollectionInfoForEmptyTableAndTablesWithoutCells() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    // No children.
+    TestSemanticsNode emptyTable = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    emptyTable.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    AccessibilityNodeInfo emptyInfo = accessibilityBridge.createAccessibilityNodeInfo(0);
+    assertEquals("android.widget.TableLayout", emptyInfo.getClassName().toString());
+    assertNull(emptyInfo.getCollectionInfo());
+
+    // Rows with no cells.
+    TestSemanticsNode rowsOnlyTable = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    rowsOnlyTable.addChild(createRoleNode(1, AccessibilityBridge.Role.ROW, null));
+    TestSemanticsNode rowWithNone = createRoleNode(2, AccessibilityBridge.Role.ROW, null);
+    rowWithNone.addChild(createRoleNode(3, AccessibilityBridge.Role.NONE, "Placeholder"));
+    rowsOnlyTable.addChild(rowWithNone);
+    rowsOnlyTable.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    AccessibilityNodeInfo rowsOnlyInfo = accessibilityBridge.createAccessibilityNodeInfo(0);
+    assertEquals("android.widget.TableLayout", rowsOnlyInfo.getClassName().toString());
+    assertNull(rowsOnlyInfo.getCollectionInfo());
+
+    // Only non-row children (including a stray direct CELL).
+    TestSemanticsNode noRowsTable = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    noRowsTable.addChild(createRoleNode(4, AccessibilityBridge.Role.NONE, "Caption"));
+    noRowsTable.addChild(createRoleNode(5, AccessibilityBridge.Role.CELL, "Stray"));
+    noRowsTable.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    AccessibilityNodeInfo noRowsInfo = accessibilityBridge.createAccessibilityNodeInfo(0);
+    assertEquals("android.widget.TableLayout", noRowsInfo.getClassName().toString());
+    assertNull(noRowsInfo.getCollectionInfo());
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(5).getCollectionItemInfo());
+  }
+
+  @Test
+  public void itUpdatesTableDimensionsAndCellIndicesOnIncrementalUpdates() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    // Initial 1x2 table.
+    TestSemanticsNode table = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row1 = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    row1.addChild(createRoleNode(2, AccessibilityBridge.Role.CELL, "A"));
+    row1.addChild(createRoleNode(3, AccessibilityBridge.Role.CELL, "B"));
+    table.addChild(row1);
+    table.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 1, 2);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(2), 0, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 0, 1, false);
+
+    // Partial update: prepend header row 4 and cell 6 while reusing unchanged cells 2 and 3.
+    TestSemanticsNode tableUpdate2 = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row0 = createRoleNode(4, AccessibilityBridge.Role.ROW, null);
+    row0.addChild(createRoleNode(5, AccessibilityBridge.Role.COLUMN_HEADER, "H0"));
+    TestSemanticsNode row1Update2 = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    row1Update2.addChild(createRoleNode(6, AccessibilityBridge.Role.CELL, "New"));
+    row1Update2.phantomChildIds.add(2);
+    row1Update2.phantomChildIds.add(3);
+    tableUpdate2.addChild(row0);
+    tableUpdate2.addChild(row1Update2);
+    tableUpdate2.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 2, 3);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(5), 0, 0, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(6), 1, 0, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(2), 1, 1, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 1, 2, false);
+
+    // Partial update: reorder row 1 to [3, 2], drop cell 6, and wrap cell 3 around a columnHeader.
+    TestSemanticsNode tableUpdate3 = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row1Update3 = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    TestSemanticsNode cell3Promoted = createRoleNode(3, AccessibilityBridge.Role.CELL, null);
+    cell3Promoted.addChild(createRoleNode(7, AccessibilityBridge.Role.COLUMN_HEADER, "B header"));
+    row1Update3.addChild(cell3Promoted);
+    row1Update3.phantomChildIds.add(2);
+    tableUpdate3.addChild(row1Update3);
+    tableUpdate3.phantomChildIds.add(4);
+    tableUpdate3.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 2, 2);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 0, 0, true);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(2), 0, 1, false);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(5), 1, 0, true);
+
+    // Partial update: remove sole columnHeader child from cell 3 and verify heading clears.
+    TestSemanticsNode tableUpdate4 = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row1Update4 = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    row1Update4.addChild(createRoleNode(3, AccessibilityBridge.Role.CELL, "B plain"));
+    tableUpdate4.addChild(row1Update4);
+    tableUpdate4.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertTableCollectionInfo(accessibilityBridge.createAccessibilityNodeInfo(0), 1, 1);
+    assertCellCollectionItemInfo(accessibilityBridge.createAccessibilityNodeInfo(3), 0, 0, false);
+
+    // Empty the table and verify CollectionInfo is omitted again.
+    TestSemanticsNode tableUpdate5 = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    tableUpdate5.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(0).getCollectionInfo());
+  }
+
+  @Test
+  public void itOmitsCollectionItemInfoWhenDetachedFromTraversalOrder() {
+    AccessibilityBridge accessibilityBridge = setUpBridge();
+
+    TestSemanticsNode table = createRoleNode(0, AccessibilityBridge.Role.TABLE, null);
+    TestSemanticsNode row = createRoleNode(1, AccessibilityBridge.Role.ROW, null);
+    row.addChild(createRoleNode(2, AccessibilityBridge.Role.CELL, "Cell"));
+    row.addChild(createRoleNode(3, AccessibilityBridge.Role.COLUMN_HEADER, "Header"));
+    table.addChild(row);
+    table.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityBridge.SemanticsNode tableNode = accessibilityBridge.flutterSemanticsTree.get(0);
+    AccessibilityBridge.SemanticsNode rowNode = accessibilityBridge.flutterSemanticsTree.get(1);
+    List<AccessibilityBridge.SemanticsNode> originalRowChildren =
+        new ArrayList<>(rowNode.childrenInTraversalOrder);
+
+    // Cells missing from row.childrenInTraversalOrder despite stale parent pointer.
+    rowNode.childrenInTraversalOrder.clear();
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(2).getCollectionItemInfo());
+    AccessibilityNodeInfo detachedHeader = accessibilityBridge.createAccessibilityNodeInfo(3);
+    assertNull(detachedHeader.getCollectionItemInfo());
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+      assertTrue(detachedHeader.isHeading());
+    }
+
+    // Row missing from table.childrenInTraversalOrder despite stale parent pointer.
+    rowNode.childrenInTraversalOrder.addAll(originalRowChildren);
+    tableNode.childrenInTraversalOrder.clear();
+    assertNull(accessibilityBridge.createAccessibilityNodeInfo(2).getCollectionItemInfo());
+    AccessibilityNodeInfo detachedRowHeader = accessibilityBridge.createAccessibilityNodeInfo(3);
+    assertNull(detachedRowHeader.getCollectionItemInfo());
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+      assertTrue(detachedRowHeader.isHeading());
+    }
+  }
+
   @Test
   public void itAddsRangeInfoToProgressBar() {
     AccessibilityBridge accessibilityBridge = setUpBridge();
@@ -3592,9 +4200,17 @@ public class AccessibilityBridgeTest {
     }
     // custom actions not supported.
 
+    private int countNodes() {
+      int count = 1;
+      for (TestSemanticsNode child : children) {
+        count += child.countNodes();
+      }
+      return count;
+    }
+
     TestSemanticsUpdate toUpdate() {
       ArrayList<String> strings = new ArrayList<String>();
-      ByteBuffer bytes = ByteBuffer.allocate(1000);
+      ByteBuffer bytes = ByteBuffer.allocate(countNodes() * 1000);
       ArrayList<ByteBuffer> stringAttributeArgs = new ArrayList<ByteBuffer>();
       addToBuffer(bytes, strings, stringAttributeArgs);
       bytes.flip();
