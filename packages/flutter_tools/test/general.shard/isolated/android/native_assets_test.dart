@@ -17,9 +17,11 @@ import 'package:flutter_tools/src/base/process.dart';
 import 'package:flutter_tools/src/build_info.dart';
 import 'package:flutter_tools/src/build_system/build_system.dart';
 import 'package:flutter_tools/src/build_system/targets/native_assets.dart';
+import 'package:flutter_tools/src/isolated/native_assets/android/native_assets.dart';
 import 'package:flutter_tools/src/isolated/native_assets/dart_hook_result.dart';
 import 'package:flutter_tools/src/isolated/native_assets/native_assets.dart';
 import 'package:flutter_tools/src/isolated/native_assets/targets.dart';
+import 'package:hooks/hooks.dart';
 import 'package:test/fake.dart';
 
 import '../../../src/common.dart';
@@ -239,6 +241,291 @@ void main() {
     expect(buildResult.codeAssets, isEmpty);
     expect(androidSdkLocator.lookupCount, 1);
   });
+
+  const llvmHostDirectoryName = <String, String>{
+    'macos': 'darwin-x86_64',
+    'linux': 'linux-x86_64',
+    'windows': 'windows-x86_64',
+  };
+
+  for (final operatingSystem in <String>['windows', 'linux', 'macos']) {
+    test(
+      'runFlutterSpecificHooks passes configured kNdkVersion toolchain to build and link hooks ($operatingSystem)',
+      () async {
+        final isWindows = operatingSystem == 'windows';
+        final localFs = isWindows
+            ? MemoryFileSystem.test(style: FileSystemStyle.windows)
+            : MemoryFileSystem.test();
+        final extension = isWindows ? '.exe' : '';
+        final Platform platform = FakePlatform(operatingSystem: operatingSystem);
+        final Directory sdkDir = localFs.systemTempDirectory.createTempSync('android_sdk.');
+        sdkDir.childDirectory('platform-tools').createSync(recursive: true);
+
+        void populateNdk(Directory ndkRoot) {
+          final Directory binDir =
+              ndkRoot
+                  .childDirectory('toolchains')
+                  .childDirectory('llvm')
+                  .childDirectory('prebuilt')
+                  .childDirectory(llvmHostDirectoryName[operatingSystem]!)
+                  .childDirectory('bin')
+                ..createSync(recursive: true);
+          binDir.childFile('clang$extension').createSync();
+          binDir.childFile('llvm-ar$extension').createSync();
+          binDir.childFile('ld.lld$extension').createSync();
+        }
+
+        final Directory ndk27 = sdkDir.childDirectory('ndk').childDirectory('27.0.12077973');
+        final Directory ndk28 = sdkDir.childDirectory('ndk').childDirectory('28.2.13676358');
+        populateNdk(ndk27);
+        populateNdk(ndk28);
+
+        final androidSdk = AndroidSdk(
+          sdkDir,
+          toolContext: FakeToolContext(
+            config: Config.test()..setValue('android-sdk', sdkDir.path),
+            fs: localFs,
+            logger: logger,
+            platform: platform,
+          ),
+        );
+
+        CCompilerConfig? buildCompiler;
+        CCompilerConfig? linkCompiler;
+        final buildRunner = _DelegatingCCompilerConfigBuildRunner(
+          logger: logger,
+          processManager: processManager,
+          packagesWithNativeAssetsResult: <String>['bar'],
+          onBuild: (BuildInput input) {
+            buildCompiler = input.config.code.cCompiler;
+            return const FakeFlutterNativeAssetsBuilderResult();
+          },
+          onLink: (LinkInput input) {
+            linkCompiler = input.config.code.cCompiler;
+            return const FakeFlutterNativeAssetsBuilderResult();
+          },
+        );
+
+        await runFlutterSpecificHooks(
+          androidSdkLocator: AndroidSdkLocator.fixed(androidSdk),
+          environmentDefines: <String, String>{
+            kBuildMode: BuildMode.release.cliName,
+            kMinSdkVersion: minSdkVersion,
+            kNdkVersion: '27.0.12077973',
+          },
+          targetPlatform: TargetPlatform.android_arm64,
+          projectUri: localFs.currentDirectory.uri,
+          fileSystem: localFs,
+          featureFlags: TestFeatureFlags(
+            isNativeAssetsEnabled: true,
+            isDartDataAssetsEnabled: true,
+          ),
+          logger: logger,
+          buildRunner: buildRunner,
+          buildCodeAssets: const BuildCodeAssetsOptions(appBuildDirectory: null),
+          buildDataAssets: true,
+          recordedUsesFile: null,
+        );
+
+        expect(buildCompiler, isNotNull);
+        expect(buildCompiler!.compiler.toFilePath(windows: isWindows), startsWith(ndk27.path));
+        expect(buildCompiler!.archiver.toFilePath(windows: isWindows), startsWith(ndk27.path));
+        expect(buildCompiler!.linker.toFilePath(windows: isWindows), startsWith(ndk27.path));
+
+        expect(linkCompiler, isNotNull);
+        expect(linkCompiler!.compiler.toFilePath(windows: isWindows), startsWith(ndk27.path));
+        expect(linkCompiler!.archiver.toFilePath(windows: isWindows), startsWith(ndk27.path));
+        expect(linkCompiler!.linker.toFilePath(windows: isWindows), startsWith(ndk27.path));
+      },
+    );
+  }
+
+  for (final operatingSystem in <String>['windows', 'linux', 'macos']) {
+    test(
+      'runFlutterSpecificBuildHooks prefers kNdkPath over kNdkVersion ($operatingSystem)',
+      () async {
+        final isWindows = operatingSystem == 'windows';
+        final localFs = isWindows
+            ? MemoryFileSystem.test(style: FileSystemStyle.windows)
+            : MemoryFileSystem.test();
+        final extension = isWindows ? '.exe' : '';
+        final Platform platform = FakePlatform(operatingSystem: operatingSystem);
+        final Directory sdkDir = localFs.systemTempDirectory.createTempSync('android_sdk.');
+        final Directory customNdkDir = localFs.systemTempDirectory.createTempSync('custom_ndk.');
+        sdkDir.childDirectory('platform-tools').createSync(recursive: true);
+
+        void populateNdk(Directory ndkRoot) {
+          final Directory binDir =
+              ndkRoot
+                  .childDirectory('toolchains')
+                  .childDirectory('llvm')
+                  .childDirectory('prebuilt')
+                  .childDirectory(llvmHostDirectoryName[operatingSystem]!)
+                  .childDirectory('bin')
+                ..createSync(recursive: true);
+          binDir.childFile('clang$extension').createSync();
+          binDir.childFile('llvm-ar$extension').createSync();
+          binDir.childFile('ld.lld$extension').createSync();
+        }
+
+        populateNdk(sdkDir.childDirectory('ndk').childDirectory('28.2.13676358'));
+        populateNdk(customNdkDir);
+
+        final androidSdk = AndroidSdk(
+          sdkDir,
+          toolContext: FakeToolContext(
+            config: Config.test()..setValue('android-sdk', sdkDir.path),
+            fs: localFs,
+            logger: logger,
+            platform: platform,
+          ),
+        );
+
+        CCompilerConfig? buildCompiler;
+        final buildRunner = _DelegatingCCompilerConfigBuildRunner(
+          logger: logger,
+          processManager: processManager,
+          packagesWithNativeAssetsResult: <String>['bar'],
+          onBuild: (BuildInput input) {
+            buildCompiler = input.config.code.cCompiler;
+            return const FakeFlutterNativeAssetsBuilderResult();
+          },
+        );
+
+        await runFlutterSpecificBuildHooks(
+          androidSdkLocator: AndroidSdkLocator.fixed(androidSdk),
+          environmentDefines: <String, String>{
+            kBuildMode: BuildMode.debug.cliName,
+            kMinSdkVersion: minSdkVersion,
+            kNdkVersion: '28.2.13676358',
+            kNdkPath: customNdkDir.path,
+          },
+          targetPlatform: TargetPlatform.android_arm64,
+          projectUri: localFs.currentDirectory.uri,
+          fileSystem: localFs,
+          featureFlags: TestFeatureFlags(
+            isNativeAssetsEnabled: true,
+            isDartDataAssetsEnabled: true,
+          ),
+          logger: logger,
+          buildRunner: buildRunner,
+          buildCodeAssets: const BuildCodeAssetsOptions(appBuildDirectory: null),
+          buildDataAssets: true,
+          visualStudio: null,
+        );
+
+        expect(buildCompiler, isNotNull);
+        expect(
+          buildCompiler!.compiler.toFilePath(windows: isWindows),
+          startsWith(customNdkDir.path),
+        );
+        expect(
+          buildCompiler!.archiver.toFilePath(windows: isWindows),
+          startsWith(customNdkDir.path),
+        );
+        expect(buildCompiler!.linker.toFilePath(windows: isWindows), startsWith(customNdkDir.path));
+      },
+    );
+  }
+
+  test('cCompilerConfigAndroid emits absolute file URIs for relative ndkPath', () async {
+    final platform = FakePlatform();
+    final Directory sdkDir = fileSystem.systemTempDirectory.createTempSync('android_sdk.');
+    sdkDir.childDirectory('platform-tools').createSync(recursive: true);
+
+    final Directory relativeNdk = fileSystem.currentDirectory.childDirectory('rel_ndk');
+    final Directory binDir =
+        relativeNdk
+            .childDirectory('toolchains')
+            .childDirectory('llvm')
+            .childDirectory('prebuilt')
+            .childDirectory('linux-x86_64')
+            .childDirectory('bin')
+          ..createSync(recursive: true);
+    binDir.childFile('clang').createSync();
+    binDir.childFile('llvm-ar').createSync();
+    binDir.childFile('ld.lld').createSync();
+
+    final androidSdk = AndroidSdk(
+      sdkDir,
+      toolContext: FakeToolContext(
+        config: Config.test()..setValue('android-sdk', sdkDir.path),
+        fs: fileSystem,
+        logger: logger,
+        platform: platform,
+      ),
+    );
+
+    final CCompilerConfig? config = await cCompilerConfigAndroid(
+      androidSdk: androidSdk,
+      ndkPath: 'rel_ndk',
+    );
+    expect(config, isNotNull);
+    expect(config!.compiler.isScheme('file'), isTrue);
+    expect(config.archiver.isScheme('file'), isTrue);
+    expect(config.linker.isScheme('file'), isTrue);
+    expect(config.compiler.toFilePath(windows: false), startsWith(relativeNdk.absolute.path));
+    expect(config.archiver.toFilePath(windows: false), startsWith(relativeNdk.absolute.path));
+    expect(config.linker.toFilePath(windows: false), startsWith(relativeNdk.absolute.path));
+  });
+
+  test(
+    'cCompilerConfigAndroid returns null when requested NDK is missing and no NDK is installed',
+    () async {
+      final platform = FakePlatform();
+      final Directory sdkDir = fileSystem.systemTempDirectory.createTempSync('android_sdk.');
+      sdkDir.childDirectory('platform-tools').createSync(recursive: true);
+
+      final androidSdk = AndroidSdk(
+        sdkDir,
+        toolContext: FakeToolContext(
+          config: Config.test()..setValue('android-sdk', sdkDir.path),
+          fs: fileSystem,
+          logger: logger,
+          platform: platform,
+        ),
+      );
+
+      final CCompilerConfig? config = await cCompilerConfigAndroid(
+        androidSdk: androidSdk,
+        ndkVersion: '27.0.12077973',
+      );
+      expect(config, isNull);
+    },
+  );
+
+  test('Environment buildDir changes when kNdkVersion or kNdkPath define changes', () {
+    Environment envWith(Map<String, String> defines) {
+      return Environment.test(
+        fileSystem.currentDirectory,
+        defines: <String, String>{
+          kBuildMode: BuildMode.debug.cliName,
+          kMinSdkVersion: minSdkVersion,
+          ...defines,
+        },
+        artifacts: artifacts,
+        featureFlags: TestFeatureFlags(),
+        processManager: processManager,
+        fileSystem: fileSystem,
+        logger: logger,
+      );
+    }
+
+    final Environment ndk27Env = envWith(<String, String>{kNdkVersion: '27.0.12077973'});
+    final Environment ndk28Env = envWith(<String, String>{kNdkVersion: '28.2.13676358'});
+    final Environment customPathAEnv = envWith(<String, String>{
+      kNdkVersion: '27.0.12077973',
+      kNdkPath: '/custom/ndk-a',
+    });
+    final Environment customPathBEnv = envWith(<String, String>{
+      kNdkVersion: '27.0.12077973',
+      kNdkPath: '/custom/ndk-b',
+    });
+
+    expect(ndk27Env.buildDir.path, isNot(ndk28Env.buildDir.path));
+    expect(ndk27Env.buildDir.path, isNot(customPathAEnv.buildDir.path));
+    expect(customPathAEnv.buildDir.path, isNot(customPathBEnv.buildDir.path));
+  });
 }
 
 class _BuildRunnerWithoutNdk extends FakeFlutterNativeAssetsBuildRunner {
@@ -253,6 +540,8 @@ class _DelegatingCCompilerConfigBuildRunner extends FakeFlutterNativeAssetsBuild
     required this.logger,
     required this.processManager,
     super.packagesWithNativeAssetsResult,
+    super.onBuild,
+    super.onLink,
   });
 
   final Logger logger;
@@ -279,11 +568,5 @@ class _CountingAndroidSdkLocator implements AndroidSdkLocator {
 
 class _FakeAndroidSdk extends Fake implements AndroidSdk {
   @override
-  String? getNdkClangPath() => null;
-
-  @override
-  String? getNdkArPath() => null;
-
-  @override
-  String? getNdkLdPath() => null;
+  ({File clang, File ar, File ld})? getNdkToolchain({String? ndkVersion, String? ndkPath}) => null;
 }

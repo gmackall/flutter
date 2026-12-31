@@ -13,6 +13,8 @@ import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.logging.LoggingManager
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.Optional
 import org.gradle.kotlin.dsl.support.serviceOf
 import org.gradle.process.ExecOperations
 import org.gradle.process.ExecSpec
@@ -22,6 +24,7 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class BaseFlutterTaskHelperTest {
     object BaseFlutterTaskPropertiesTest {
@@ -33,8 +36,10 @@ class BaseFlutterTaskHelperTest {
         internal const val EXTRA_GEN_SNAPSHOT_OPTIONS_TEST = "--debugger"
         internal const val TARGET_PLATFORM_VALUES_JOINED_LIST = "android linux"
         val MIN_SDK_VERSION_TEST = DependencyVersionChecker.warnMinSdkVersion
+        internal const val NDK_VERSION_TEST = "27.0.12077973"
 
         // Using File.separator to ensure all paths use platform-specific separators
+        internal val NDK_PATH_TEST = "/path/to/custom/ndk".replace("/", File.separator)
         internal val FLUTTER_ROOT_ABSOLUTE_PATH_TEST = "/path/to/flutter".replace("/", File.separator)
         internal val FLUTTER_EXECUTABLE_ABSOLUTE_PATH_TEST = "/path/to/flutter/bin/flutter".replace("/", File.separator)
         internal val LOCAL_ENGINE_SRC_PATH_TEST = "/path/to/flutter/engine/src".replace("/", File.separator)
@@ -209,6 +214,8 @@ class BaseFlutterTaskHelperTest {
         every { baseFlutterTask.targetPlatformValues } returns BaseFlutterTaskPropertiesTest.targetPlatformValuesList
 
         every { baseFlutterTask.minSdkVersion } returns BaseFlutterTaskPropertiesTest.MIN_SDK_VERSION_TEST
+        every { baseFlutterTask.ndkVersion } returns BaseFlutterTaskPropertiesTest.NDK_VERSION_TEST
+        every { baseFlutterTask.ndkPath } returns BaseFlutterTaskPropertiesTest.NDK_PATH_TEST
 
         // Mock the method calls. We collapse all the args mock calls into four calls.
         every { mockExecSpec.executable(any<String>()) } returns mockExecSpec
@@ -255,6 +262,8 @@ class BaseFlutterTaskHelperTest {
         verify { mockExecSpec.args("--ExtraFrontEndOptions=${BaseFlutterTaskPropertiesTest.EXTRA_FRONTEND_OPTIONS_TEST}") }
         verify { mockExecSpec.args("-dAndroidArchs=${BaseFlutterTaskPropertiesTest.TARGET_PLATFORM_VALUES_JOINED_LIST}") }
         verify { mockExecSpec.args("-dMinSdkVersion=${BaseFlutterTaskPropertiesTest.MIN_SDK_VERSION_TEST}") }
+        verify { mockExecSpec.args("--android-ndk-version=${BaseFlutterTaskPropertiesTest.NDK_VERSION_TEST}") }
+        verify { mockExecSpec.args("--android-ndk-path=${BaseFlutterTaskPropertiesTest.NDK_PATH_TEST}") }
         verify { mockExecSpec.args(ruleNamesList) }
     }
 
@@ -310,6 +319,8 @@ class BaseFlutterTaskHelperTest {
         every { baseFlutterTask.targetPlatformValues } returns BaseFlutterTaskPropertiesTest.targetPlatformValuesList
 
         every { baseFlutterTask.minSdkVersion } returns BaseFlutterTaskPropertiesTest.MIN_SDK_VERSION_TEST
+        every { baseFlutterTask.ndkVersion } returns null
+        every { baseFlutterTask.ndkPath } returns null
 
         // Mock the method calls. We collapse all the args mock calls into four calls.
         every { mockExecSpec.executable(any<String>()) } returns mockExecSpec
@@ -341,7 +352,59 @@ class BaseFlutterTaskHelperTest {
         verify { mockExecSpec.args("-dBuildMode=$buildModeString") }
         verify { mockExecSpec.args("-dAndroidArchs=${BaseFlutterTaskPropertiesTest.TARGET_PLATFORM_VALUES_JOINED_LIST}") }
         verify { mockExecSpec.args("-dMinSdkVersion=${BaseFlutterTaskPropertiesTest.MIN_SDK_VERSION_TEST}") }
+        verify(exactly = 0) { mockExecSpec.args(match<String> { it.startsWith("--android-ndk-version=") }) }
+        verify(exactly = 0) { mockExecSpec.args(match<String> { it.startsWith("--android-ndk-path=") }) }
         verify { mockExecSpec.args(ruleNamesList) }
+    }
+
+    @Test
+    fun `createSpecActionFromTask trims ndkVersion and ndkPath and omits blank values`() {
+        fun executeWith(
+            ndkVersion: String?,
+            ndkPath: String?
+        ): ExecSpec {
+            val baseFlutterTask = mockk<BaseFlutterTask>(relaxed = true)
+            val mockExecSpec = mockk<ExecSpec>(relaxed = true)
+            every { baseFlutterTask.sourceDir } returns BaseFlutterTaskPropertiesTest.sourceDirTest
+            every { baseFlutterTask.flutterExecutable } returns BaseFlutterTaskPropertiesTest.flutterExecutableTest
+            every {
+                baseFlutterTask.flutterExecutable!!.absolutePath
+            } returns BaseFlutterTaskPropertiesTest.FLUTTER_EXECUTABLE_ABSOLUTE_PATH_TEST
+            every { baseFlutterTask.targetPath } returns BaseFlutterTaskPropertiesTest.FLUTTER_TARGET_FILE_PATH
+            every { baseFlutterTask.intermediateDir } returns BaseFlutterTaskPropertiesTest.intermediateDirFileTest
+            every { baseFlutterTask.buildMode } returns "debug"
+            every { baseFlutterTask.targetPlatformValues } returns BaseFlutterTaskPropertiesTest.targetPlatformValuesList
+            every { baseFlutterTask.minSdkVersion } returns BaseFlutterTaskPropertiesTest.MIN_SDK_VERSION_TEST
+            every { baseFlutterTask.ndkVersion } returns ndkVersion
+            every { baseFlutterTask.ndkPath } returns ndkPath
+
+            BaseFlutterTaskHelper.createExecSpecActionFromTask(baseFlutterTask).execute(mockExecSpec)
+            return mockExecSpec
+        }
+
+        val specialPath = "/path/to/sdk,archive/my=ndk dir".replace("/", File.separator)
+        val trimmedSpec =
+            executeWith(
+                ndkVersion = "  ${BaseFlutterTaskPropertiesTest.NDK_VERSION_TEST}  ",
+                ndkPath = "  $specialPath  "
+            )
+        verify { trimmedSpec.args("--android-ndk-version=${BaseFlutterTaskPropertiesTest.NDK_VERSION_TEST}") }
+        verify { trimmedSpec.args("--android-ndk-path=$specialPath") }
+
+        val blankSpec = executeWith(ndkVersion = "   ", ndkPath = "  \t ")
+        verify(exactly = 0) { blankSpec.args(match<String> { it.startsWith("--android-ndk-version=") }) }
+        verify(exactly = 0) { blankSpec.args(match<String> { it.startsWith("--android-ndk-path=") }) }
+    }
+
+    @Test
+    fun `BaseFlutterTask declares ndkVersion and ndkPath as optional Gradle task inputs`() {
+        val getNdkVersion = BaseFlutterTask::class.java.getMethod("getNdkVersion")
+        assertTrue(getNdkVersion.isAnnotationPresent(Input::class.java))
+        assertTrue(getNdkVersion.isAnnotationPresent(Optional::class.java))
+
+        val getNdkPath = BaseFlutterTask::class.java.getMethod("getNdkPath")
+        assertTrue(getNdkPath.isAnnotationPresent(Input::class.java))
+        assertTrue(getNdkPath.isAnnotationPresent(Optional::class.java))
     }
 
     @Test

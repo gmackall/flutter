@@ -126,6 +126,31 @@ class AgpCommonExtensionWrapperTest {
     }
 
     @Test
+    fun `ndkPath delegates to application, library, dynamicFeature, and test extensions`() {
+        val appExt = mockk<ApplicationExtension>(relaxed = true) { every { ndkPath } returns "/ndk/app" }
+        val libExt = mockk<LibraryExtension>(relaxed = true) { every { ndkPath } returns "/ndk/lib" }
+        val dfExt = mockk<DynamicFeatureExtension>(relaxed = true) { every { ndkPath } returns "/ndk/df" }
+        val testExt = mockk<TestExtension>(relaxed = true) { every { ndkPath } returns null }
+
+        assertEquals("/ndk/app", AgpCommonExtensionWrapper(appExt).ndkPath)
+        assertEquals("/ndk/lib", AgpCommonExtensionWrapper(libExt).ndkPath)
+        assertEquals("/ndk/df", AgpCommonExtensionWrapper(dfExt).ndkPath)
+        assertEquals(null, AgpCommonExtensionWrapper(testExt).ndkPath)
+
+        AgpCommonExtensionWrapper(appExt).ndkPath = "/ndk/app2"
+        verify { appExt.ndkPath = "/ndk/app2" }
+
+        AgpCommonExtensionWrapper(libExt).ndkPath = "/ndk/lib2"
+        verify { libExt.ndkPath = "/ndk/lib2" }
+
+        AgpCommonExtensionWrapper(dfExt).ndkPath = "/ndk/df2"
+        verify { dfExt.ndkPath = "/ndk/df2" }
+
+        AgpCommonExtensionWrapper(testExt).ndkPath = null
+        verify { testExt.ndkPath = null }
+    }
+
+    @Test
     fun `buildTypes delegates to application, library, dynamicFeature, and test extensions`() {
         val appContainer = mockk<NamedDomainObjectContainer<ApplicationBuildType>>()
         val libContainer = mockk<NamedDomainObjectContainer<LibraryBuildType>>()
@@ -223,6 +248,8 @@ class AgpCommonExtensionWrapperTest {
         assertFailsWith<IllegalArgumentException> { wrapper.namespace = "com.example" }
         assertFailsWith<IllegalArgumentException> { wrapper.ndkVersion }
         assertFailsWith<IllegalArgumentException> { wrapper.ndkVersion = "29.0.0" }
+        assertFailsWith<IllegalArgumentException> { wrapper.ndkPath }
+        assertFailsWith<IllegalArgumentException> { wrapper.ndkPath = "/ndk/path" }
         assertFailsWith<IllegalArgumentException> { wrapper.getDefaultProguardFile("proguard-android.txt") }
         assertFailsWith<IllegalArgumentException> { wrapper.compileOptions {} }
         assertFailsWith<IllegalArgumentException> { wrapper.externalNativeBuild }

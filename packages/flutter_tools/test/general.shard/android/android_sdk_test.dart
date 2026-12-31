@@ -758,6 +758,364 @@ void main() {
       expect(sdk.getNdkArPath(), ar.path);
       expect(sdk.getNdkLdPath(), ld.path);
     });
+
+    test('ndk executables respect requested ndkVersion over newest $operatingSystem', () {
+      final localFs = operatingSystem == 'windows'
+          ? MemoryFileSystem.test(style: FileSystemStyle.windows)
+          : MemoryFileSystem.test();
+      final Platform platform = FakePlatform(operatingSystem: operatingSystem);
+      final Directory sdkDir = createSdkDirectory(fileSystem: localFs, platform: platform);
+      final testConfig = Config.test();
+      final testLogger = BufferLogger.test();
+      testConfig.setValue('android-sdk', sdkDir.path);
+
+      final sdk = AndroidSdk(
+        sdkDir,
+        toolContext: FakeToolContext(
+          config: testConfig,
+          fs: localFs,
+          logger: testLogger,
+          platform: platform,
+        ),
+      );
+
+      Directory createNdkBinDir(Directory ndkRoot) {
+        return ndkRoot
+            .childDirectory('toolchains')
+            .childDirectory('llvm')
+            .childDirectory('prebuilt')
+            .childDirectory(llvmHostDirectoryName[operatingSystem]!)
+            .childDirectory('bin')
+          ..createSync(recursive: true);
+      }
+
+      final Directory ndk27Bin = createNdkBinDir(
+        sdk.directory.childDirectory('ndk').childDirectory('27.0.12077973'),
+      );
+      final File clang27 = ndk27Bin.childFile('clang$extension')..createSync();
+      final File ar27 = ndk27Bin.childFile('llvm-ar$extension')..createSync();
+      final File ld27 = ndk27Bin.childFile('ld.lld$extension')..createSync();
+
+      final Directory ndk28Bin = createNdkBinDir(
+        sdk.directory.childDirectory('ndk').childDirectory('28.2.13676358'),
+      );
+      final File clang28 = ndk28Bin.childFile('clang$extension')..createSync();
+      final File ar28 = ndk28Bin.childFile('llvm-ar$extension')..createSync();
+      final File ld28 = ndk28Bin.childFile('ld.lld$extension')..createSync();
+
+      // Default uses newest installed version.
+      expect(sdk.getNdkClangPath(), clang28.path);
+      expect(sdk.getNdkArPath(), ar28.path);
+      expect(sdk.getNdkLdPath(), ld28.path);
+
+      // Requested older version is selected (including with surrounding whitespace).
+      for (final requested in <String>['27.0.12077973', '  27.0.12077973  ']) {
+        final ({File clang, File ar, File ld})? toolchain = sdk.getNdkToolchain(
+          ndkVersion: requested,
+        );
+        expect(toolchain, isNotNull);
+        expect(toolchain!.clang.path, clang27.path);
+        expect(toolchain.ar.path, ar27.path);
+        expect(toolchain.ld.path, ld27.path);
+      }
+      expect(testLogger.traceText, isEmpty);
+
+      // Empty or blank ndkVersion falls back to newest without fallback trace.
+      for (final blank in <String>['', '   ']) {
+        expect(sdk.getNdkToolchain(ndkVersion: blank)?.clang.path, clang28.path);
+      }
+      expect(testLogger.traceText, isEmpty);
+
+      // Non-installed ndkVersion falls back to newest and logs a trace message.
+      final ({File clang, File ar, File ld})? fallbackToolchain = sdk.getNdkToolchain(
+        ndkVersion: '26.3.11579264',
+      );
+      expect(fallbackToolchain?.clang.path, clang28.path);
+      expect(fallbackToolchain?.ar.path, ar28.path);
+      expect(fallbackToolchain?.ld.path, ld28.path);
+      expect(
+        testLogger.traceText,
+        contains('Requested Android NDK version "26.3.11579264" was not used'),
+      );
+    });
+
+    test(
+      'ndkVersion requires exact directory match, blocks traversal, and orders prereleases $operatingSystem',
+      () {
+        final localFs = operatingSystem == 'windows'
+            ? MemoryFileSystem.test(style: FileSystemStyle.windows)
+            : MemoryFileSystem.test();
+        final Platform platform = FakePlatform(operatingSystem: operatingSystem);
+        final Directory sdkDir = createSdkDirectory(fileSystem: localFs, platform: platform);
+        final testConfig = Config.test();
+        testConfig.setValue('android-sdk', sdkDir.path);
+
+        final sdk = AndroidSdk(
+          sdkDir,
+          toolContext: FakeToolContext(config: testConfig, fs: localFs, platform: platform),
+        );
+
+        File createTool(Directory ndkRoot, String name) {
+          return ndkRoot
+              .childDirectory('toolchains')
+              .childDirectory('llvm')
+              .childDirectory('prebuilt')
+              .childDirectory(llvmHostDirectoryName[operatingSystem]!)
+              .childDirectory('bin')
+              .childFile('$name$extension')
+            ..createSync(recursive: true);
+        }
+
+        // Create an NDK outside `sdk/ndk/` that a `../outside` traversal would reach.
+        final Directory outsideDir = sdk.directory.childDirectory('outside');
+        createTool(outsideDir, 'clang');
+        createTool(outsideDir, 'llvm-ar');
+        createTool(outsideDir, 'ld.lld');
+
+        // Create prerelease NDKs whose numeric Version.parse equals 27.0.12077973.
+        final Directory beta1Dir = sdk.directory
+            .childDirectory('ndk')
+            .childDirectory('27.0.12077973-beta1');
+        final File beta1Clang = createTool(beta1Dir, 'clang');
+        createTool(beta1Dir, 'llvm-ar');
+        createTool(beta1Dir, 'ld.lld');
+
+        final Directory beta2Dir = sdk.directory
+            .childDirectory('ndk')
+            .childDirectory('27.0.12077973-beta2');
+        createTool(beta2Dir, 'clang');
+        createTool(beta2Dir, 'llvm-ar');
+        createTool(beta2Dir, 'ld.lld');
+
+        final Directory rc1Dir = sdk.directory
+            .childDirectory('ndk')
+            .childDirectory('27.0.12077973-rc1');
+        final File rc1Clang = createTool(rc1Dir, 'clang');
+        createTool(rc1Dir, 'llvm-ar');
+        createTool(rc1Dir, 'ld.lld');
+
+        final Directory ndk28Dir = sdk.directory
+            .childDirectory('ndk')
+            .childDirectory('28.2.13676358');
+        final File clang28 = createTool(ndk28Dir, 'clang');
+        createTool(ndk28Dir, 'llvm-ar');
+        createTool(ndk28Dir, 'ld.lld');
+
+        // Requesting 27.0.12077973 must NOT falsely match 27.0.12077973-beta1/rc1.
+        expect(sdk.getNdkToolchain(ndkVersion: '27.0.12077973')?.clang.path, clang28.path);
+
+        // Requesting the exact prerelease directory name DOES match it.
+        expect(sdk.getNdkToolchain(ndkVersion: '27.0.12077973-beta1')?.clang.path, beta1Clang.path);
+
+        // Path traversal attempts must NOT escape `sdk/ndk/`.
+        expect(sdk.getNdkToolchain(ndkVersion: '../outside')?.clang.path, clang28.path);
+        expect(sdk.getNdkToolchain(ndkVersion: r'..\outside')?.clang.path, clang28.path);
+
+        // Among prereleases of the same numeric version, newer prereleases come first
+        // (rc1 > beta2 > beta1), and stable beats all prereleases.
+        ndk28Dir.deleteSync(recursive: true);
+        expect(
+          sdk.getNdkDirectoriesInResolutionOrder().map((Directory dir) => dir.basename).toList(),
+          <String>['27.0.12077973-rc1', '27.0.12077973-beta2', '27.0.12077973-beta1'],
+        );
+        expect(sdk.getNdkToolchain()?.clang.path, rc1Clang.path);
+
+        final Directory stable27Dir = sdk.directory
+            .childDirectory('ndk')
+            .childDirectory('27.0.12077973');
+        final File stable27Clang = createTool(stable27Dir, 'clang');
+        createTool(stable27Dir, 'llvm-ar');
+        createTool(stable27Dir, 'ld.lld');
+
+        expect(
+          sdk.getNdkDirectoriesInResolutionOrder().map((Directory dir) => dir.basename).toList(),
+          <String>[
+            '27.0.12077973',
+            '27.0.12077973-rc1',
+            '27.0.12077973-beta2',
+            '27.0.12077973-beta1',
+          ],
+        );
+        expect(sdk.getNdkToolchain()?.clang.path, stable27Clang.path);
+        expect(sdk.getNdkToolchain(ndkVersion: '27.0.12077973-beta1')?.clang.path, beta1Clang.path);
+      },
+    );
+
+    test('getNdkToolchain resolves all binaries atomically from a single NDK $operatingSystem', () {
+      final localFs = operatingSystem == 'windows'
+          ? MemoryFileSystem.test(style: FileSystemStyle.windows)
+          : MemoryFileSystem.test();
+      final Platform platform = FakePlatform(operatingSystem: operatingSystem);
+      final Directory sdkDir = createSdkDirectory(fileSystem: localFs, platform: platform);
+      final testConfig = Config.test();
+      final testLogger = BufferLogger.test();
+      testConfig.setValue('android-sdk', sdkDir.path);
+
+      final sdk = AndroidSdk(
+        sdkDir,
+        toolContext: FakeToolContext(
+          config: testConfig,
+          fs: localFs,
+          logger: testLogger,
+          platform: platform,
+        ),
+      );
+
+      Directory createBinDir(String version) {
+        return sdk.directory
+            .childDirectory('ndk')
+            .childDirectory(version)
+            .childDirectory('toolchains')
+            .childDirectory('llvm')
+            .childDirectory('prebuilt')
+            .childDirectory(llvmHostDirectoryName[operatingSystem]!)
+            .childDirectory('bin')
+          ..createSync(recursive: true);
+      }
+
+      // Requested NDK 27 is incomplete: has clang and ld.lld, missing llvm-ar.
+      final Directory bin27 = createBinDir('27.0.12077973');
+      bin27.childFile('clang$extension').createSync();
+      bin27.childFile('ld.lld$extension').createSync();
+
+      // Fallback NDK 28 has the complete toolchain.
+      final Directory bin28 = createBinDir('28.2.13676358');
+      final File clang28 = bin28.childFile('clang$extension')..createSync();
+      final File ar28 = bin28.childFile('llvm-ar$extension')..createSync();
+      final File ld28 = bin28.childFile('ld.lld$extension')..createSync();
+
+      // Atomic toolchain skips incomplete NDK 27 instead of mixing clang27 with ar28.
+      final ({File clang, File ar, File ld})? toolchain = sdk.getNdkToolchain(
+        ndkVersion: '27.0.12077973',
+      );
+      expect(toolchain, isNotNull);
+      expect(toolchain!.clang.path, clang28.path);
+      expect(toolchain.ar.path, ar28.path);
+      expect(toolchain.ld.path, ld28.path);
+      expect(
+        testLogger.traceText,
+        contains('Requested Android NDK version "27.0.12077973" was not used'),
+      );
+    });
+
+    test(
+      'ndkPath takes precedence over ndkVersion while explicit overrides stay highest $operatingSystem',
+      () {
+        final localFs = operatingSystem == 'windows'
+            ? MemoryFileSystem.test(style: FileSystemStyle.windows)
+            : MemoryFileSystem.test();
+        final Directory customNdkDir = localFs.systemTempDirectory.createTempSync(
+          'flutter_custom_ndk_path.',
+        );
+        final Directory envNdkDir = localFs.systemTempDirectory.createTempSync('flutter_env_ndk.');
+        final Directory sdkDir = createSdkDirectory(
+          fileSystem: localFs,
+          platform: FakePlatform(operatingSystem: operatingSystem),
+        );
+
+        void populateToolchain(Directory ndkRoot) {
+          final Directory binDir =
+              ndkRoot
+                  .childDirectory('toolchains')
+                  .childDirectory('llvm')
+                  .childDirectory('prebuilt')
+                  .childDirectory(llvmHostDirectoryName[operatingSystem]!)
+                  .childDirectory('bin')
+                ..createSync(recursive: true);
+          binDir.childFile('clang$extension').createSync();
+          binDir.childFile('llvm-ar$extension').createSync();
+          binDir.childFile('ld.lld$extension').createSync();
+        }
+
+        populateToolchain(customNdkDir);
+        populateToolchain(envNdkDir);
+
+        // Works even when `<sdk>/ndk/` does not exist at all.
+        final testConfig = Config.test()..setValue('android-sdk', sdkDir.path);
+        final testLogger = BufferLogger.test();
+        final sdkWithoutEnv = AndroidSdk(
+          sdkDir,
+          toolContext: FakeToolContext(
+            config: testConfig,
+            fs: localFs,
+            logger: testLogger,
+            platform: FakePlatform(operatingSystem: operatingSystem),
+          ),
+        );
+        final ({File clang, File ar, File ld})? fromNdkPathOnly = sdkWithoutEnv.getNdkToolchain(
+          ndkVersion: '28.2.13676358',
+          ndkPath: customNdkDir.path,
+        );
+        expect(fromNdkPathOnly, isNotNull);
+        expect(fromNdkPathOnly!.clang.path, startsWith(customNdkDir.path));
+        expect(testLogger.traceText, isEmpty);
+
+        // Even when `<sdk>/ndk/28.2.13676358` exists, `ndkPath` beats `ndkVersion`.
+        final Directory sdkNdk28 = sdkDir.childDirectory('ndk').childDirectory('28.2.13676358');
+        populateToolchain(sdkNdk28);
+        final ({File clang, File ar, File ld})? fromNdkPathOverVersion = sdkWithoutEnv
+            .getNdkToolchain(ndkVersion: '28.2.13676358', ndkPath: customNdkDir.path);
+        expect(fromNdkPathOverVersion, isNotNull);
+        expect(fromNdkPathOverVersion!.clang.path, startsWith(customNdkDir.path));
+
+        // Explicit `ANDROID_NDK_HOME` override still beats `ndkPath` and `ndkVersion`.
+        final sdkWithEnv = AndroidSdk(
+          sdkDir,
+          toolContext: FakeToolContext(
+            config: testConfig,
+            fs: localFs,
+            platform: FakePlatform(
+              operatingSystem: operatingSystem,
+              environment: <String, String>{kAndroidNdkHome: envNdkDir.path},
+            ),
+          ),
+        );
+        final ({File clang, File ar, File ld})? fromEnv = sdkWithEnv.getNdkToolchain(
+          ndkVersion: '28.2.13676358',
+          ndkPath: customNdkDir.path,
+        );
+        expect(fromEnv, isNotNull);
+        expect(fromEnv!.clang.path, startsWith(envNdkDir.path));
+
+        // Duplicate paths (including trailing separator, and differing case on Windows) are deduplicated.
+        final duplicateNdkPath = operatingSystem == 'windows'
+            ? '${sdkNdk28.path.toLowerCase()}${localFs.path.separator}'
+            : '${sdkNdk28.path}${localFs.path.separator}';
+        final List<Directory> dirs = sdkWithoutEnv
+            .getNdkDirectoriesInResolutionOrder(
+              ndkVersion: '28.2.13676358',
+              ndkPath: duplicateNdkPath,
+            )
+            .toList();
+        expect(dirs.length, 1);
+        expect(localFs.path.equals(dirs.single.path, sdkNdk28.path), isTrue);
+
+        // Broken ndkPath falls back to requested ndkVersion (over newer SDK NDK) and traces.
+        final Directory sdkNdk27 = sdkDir.childDirectory('ndk').childDirectory('27.0.12077973');
+        populateToolchain(sdkNdk27);
+        final Directory brokenNdkPath = localFs.systemTempDirectory.createTempSync(
+          'flutter_broken_ndk_path.',
+        );
+        final fallbackLogger = BufferLogger.test();
+        final sdkWithLogger = AndroidSdk(
+          sdkDir,
+          toolContext: FakeToolContext(
+            config: testConfig,
+            fs: localFs,
+            logger: fallbackLogger,
+            platform: FakePlatform(operatingSystem: operatingSystem),
+          ),
+        );
+        final ({File clang, File ar, File ld})? fallbackFromBrokenPath = sdkWithLogger
+            .getNdkToolchain(ndkVersion: '27.0.12077973', ndkPath: brokenNdkPath.path);
+        expect(fallbackFromBrokenPath, isNotNull);
+        expect(fallbackFromBrokenPath!.clang.path, startsWith(sdkNdk27.path));
+        expect(
+          fallbackLogger.traceText,
+          contains('Requested Android NDK path "${brokenNdkPath.path}" was not used'),
+        );
+      },
+    );
   }
 }
 

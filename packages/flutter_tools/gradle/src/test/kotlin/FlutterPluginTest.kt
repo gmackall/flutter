@@ -739,6 +739,8 @@ class FlutterPluginTest {
 
         verify { mockFlutterTask.buildMode = "debug" }
         verify { mockFlutterTask.minSdkVersion = 24 }
+        verify { mockFlutterTask.ndkVersion = null }
+        verify { mockFlutterTask.ndkPath = null }
         verify { mockFlutterTask.flavor = "free" }
         verify { mockFlutterTask.trackWidgetCreation = false }
         verify { mockFlutterTask.dartObfuscation = true }
@@ -753,6 +755,45 @@ class FlutterPluginTest {
         verify { mockFlutterTask.dartDefines = "key=val" }
         verify { mockFlutterTask.performanceMeasurementFile = "perf.json" }
         verify { mockFlutterTask.codeSizeDirectory = "code/size" }
+    }
+
+    @Test
+    fun `registerFlutterCompileTask captures finalized ndkVersion and ndkPath from application extension`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val configureCompileTask = env.project.captureTaskConfiguration<FlutterTask>("compileFlutterBuildDebug")
+        val onVariant = applyPluginCapturingVariantCallback(env)
+        // Simulate a finalizeDsl callback mutating ndkVersion and ndkPath after plugin apply.
+        val appExtension = env.project.extensions.getByType(ApplicationExtension::class.java)
+        val customNdkPath = tempDir.resolve("custom-ndk").toAbsolutePath().toString()
+        every { appExtension.ndkVersion } returns " 27.0.12077973 "
+        every { appExtension.ndkPath } returns " $customNdkPath "
+
+        onVariant(mockApplicationVariant())
+        val mockFlutterTask = configureCompileTask()
+
+        verify { mockFlutterTask.ndkVersion = "27.0.12077973" }
+        verify { mockFlutterTask.ndkPath = customNdkPath }
+    }
+
+    @Test
+    fun `registerFlutterCompileTask captures configured ndkVersion and ndkPath for add-to-app module`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val configureCompileTask = env.project.captureTaskConfiguration<FlutterTask>("compileFlutterBuildRelease")
+        val onVariant = applyPluginToModuleCapturingVariantCallback(env)
+        val libraryExtension = env.project.extensions.getByType(LibraryExtension::class.java)
+        val customNdkPath = tempDir.resolve("module-ndk").toAbsolutePath().toString()
+        every { libraryExtension.ndkVersion } returns "27.0.12077973"
+        every { libraryExtension.ndkPath } returns customNdkPath
+
+        onVariant(mockLibraryVariant(name = "release", buildType = "release", debuggable = false))
+        val mockFlutterTask = configureCompileTask()
+
+        verify { mockFlutterTask.ndkVersion = "27.0.12077973" }
+        verify { mockFlutterTask.ndkPath = customNdkPath }
     }
 
     @Test

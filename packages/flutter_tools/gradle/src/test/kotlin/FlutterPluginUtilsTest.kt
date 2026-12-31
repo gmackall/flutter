@@ -2487,6 +2487,51 @@ class FlutterPluginUtilsTest {
         }
     }
 
+    @Test
+    fun `getConfiguredNdkPath returns null when ndkPath is null or blank`() {
+        val project = mockk<Project>(relaxed = true)
+        val androidExtension = mockk<ApplicationExtension>()
+        every { project.extensions.findByName("android") } returns androidExtension
+
+        every { androidExtension.ndkPath } returns null
+        assertNull(FlutterPluginUtils.getConfiguredNdkPath(project))
+
+        every { androidExtension.ndkPath } returns ""
+        assertNull(FlutterPluginUtils.getConfiguredNdkPath(project))
+
+        every { androidExtension.ndkPath } returns "   "
+        assertNull(FlutterPluginUtils.getConfiguredNdkPath(project))
+    }
+
+    @Test
+    fun `getConfiguredNdkPath returns trimmed absolute path without re-resolving against project`(
+        @TempDir tempDir: Path
+    ) {
+        val project = mockk<Project>(relaxed = true)
+        val androidExtension = mockk<ApplicationExtension>()
+        val absoluteNdkPath = tempDir.resolve("custom-ndk").toAbsolutePath().toString()
+        every { project.extensions.findByName("android") } returns androidExtension
+        every { androidExtension.ndkPath } returns "  $absoluteNdkPath  "
+
+        assertEquals(absoluteNdkPath, FlutterPluginUtils.getConfiguredNdkPath(project))
+        verify(exactly = 0) { project.file(any()) }
+    }
+
+    @Test
+    fun `getConfiguredNdkPath resolves relative path against project directory`(
+        @TempDir tempDir: Path
+    ) {
+        val project = mockk<Project>(relaxed = true)
+        val androidExtension = mockk<ApplicationExtension>()
+        val resolvedDir = tempDir.resolve("resolved-ndk").toFile()
+        every { project.extensions.findByName("android") } returns androidExtension
+        every { androidExtension.ndkPath } returns "../resolved-ndk"
+        every { project.file("../resolved-ndk") } returns resolvedDir
+
+        assertEquals(resolvedDir.path, FlutterPluginUtils.getConfiguredNdkPath(project))
+        verify(exactly = 1) { project.file("../resolved-ndk") }
+    }
+
     // isFlutterAppProject skipped as it is a wrapper for a single getter that we would have to mock
 
     // addFlutterDependencies

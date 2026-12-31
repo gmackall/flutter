@@ -8,6 +8,7 @@ import 'package:file_testing/file_testing.dart';
 import 'package:flutter_tools/src/artifacts.dart';
 import 'package:flutter_tools/src/base/file_system.dart';
 import 'package:flutter_tools/src/base/logger.dart';
+import 'package:flutter_tools/src/build_info.dart';
 import 'package:flutter_tools/src/build_system/build_system.dart';
 import 'package:flutter_tools/src/cache.dart';
 import 'package:flutter_tools/src/commands/assemble.dart';
@@ -643,6 +644,71 @@ void main() {
       commandRunner.run(<String>['assemble', '-o Output', 'debug_macos_bundle_flutter_assets']),
       throwsToolExit(message: 'No pubspec.yaml file found'),
     );
+  });
+
+  test(
+    'flutter assemble passes --android-ndk-version and --android-ndk-path without comma splitting',
+    () async {
+      const ndkPathWithSpecialChars = '/opt/sdk,archive/my=ndk dir';
+      Map<String, String>? capturedDefines;
+      final CommandRunner<void> commandRunner = createTestCommandRunner(
+        AssembleCommand(
+          context: TestAssembleCommandContext(
+            buildSystem: TestBuildSystem.all(BuildResult(success: true), (
+              Target target,
+              Environment environment,
+            ) {
+              capturedDefines = environment.defines;
+            }),
+            toolContext: toolContext,
+          ),
+        ),
+      );
+
+      await commandRunner.run(<String>[
+        'assemble',
+        '-o Output',
+        '--android-ndk-version=27.0.12077973',
+        '--android-ndk-path=$ndkPathWithSpecialChars',
+        'debug_android_application',
+      ]);
+
+      expect(capturedDefines, containsPair(kNdkVersion, '27.0.12077973'));
+      expect(capturedDefines, containsPair(kNdkPath, ndkPathWithSpecialChars));
+    },
+  );
+
+  test('flutter assemble isolates NdkVersion and NdkPath from application --DartDefines and omits blanks', () async {
+    final String encodedNdkPath = base64.encode(utf8.encode('NdkPath=/app/define/path'));
+    final String encodedNdkVersion = base64.encode(utf8.encode('NdkVersion=99.0.0'));
+    Map<String, String>? capturedDefines;
+    final CommandRunner<void> commandRunner = createTestCommandRunner(
+      AssembleCommand(
+        context: TestAssembleCommandContext(
+          buildSystem: TestBuildSystem.all(BuildResult(success: true), (
+            Target target,
+            Environment environment,
+          ) {
+            capturedDefines = environment.defines;
+          }),
+          toolContext: toolContext,
+        ),
+      ),
+    );
+
+    await commandRunner.run(<String>[
+      'assemble',
+      '-o Output',
+      '--DartDefines=$encodedNdkPath,$encodedNdkVersion',
+      '--android-ndk-version=   ',
+      '--android-ndk-path=   ',
+      'debug_android_application',
+    ]);
+
+    expect(capturedDefines, isNot(contains(kNdkVersion)));
+    expect(capturedDefines, isNot(contains(kNdkPath)));
+    expect(capturedDefines?[kDartDefines], contains(encodedNdkPath));
+    expect(capturedDefines?[kDartDefines], contains(encodedNdkVersion));
   });
 }
 
