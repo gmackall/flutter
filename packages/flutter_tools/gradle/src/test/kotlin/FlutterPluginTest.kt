@@ -23,6 +23,7 @@ import com.flutter.gradle.tasks.CopyFlutterAssetsTask
 import com.flutter.gradle.tasks.CopyFlutterJniLibsTask
 import com.flutter.gradle.tasks.FlutterTask
 import com.flutter.gradle.tasks.GenerateEngineFlagsManifestTask
+import com.flutter.gradle.tasks.GenerateLockfilesTask
 import com.flutter.gradle.tasks.ManifestVersionCodeTask
 import com.flutter.gradle.tasks.ManifestVersionCodeTaskHelper
 import com.flutter.gradle.tasks.PrintTask
@@ -84,7 +85,7 @@ class FlutterPluginTest {
         val flutterPlugin = FlutterPlugin()
         flutterPlugin.apply(env.project)
 
-        verify { env.project.tasks.register("generateLockfiles", any()) }
+        verify { env.project.tasks.register("generateLockfiles", GenerateLockfilesTask::class.java, any()) }
         val registeredPrintTasks = mutableListOf<String>()
         verify {
             env.project.tasks.register(capture(registeredPrintTasks), PrintTask::class.java, any())
@@ -94,6 +95,78 @@ class FlutterPluginTest {
         assertContains(registeredPrintTasks, "kgpVersion")
         assertContains(registeredPrintTasks, "printBuildVariants")
         assertContains(registeredPrintTasks, "printNdkVersion")
+    }
+
+    @Test
+    fun `FlutterPlugin apply() configures generateLockfiles on rootProject lazily with sorted subproject paths`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val rootProject = mockk<Project>(relaxed = true)
+        val rootProjectDirectory = mockk<Directory>(relaxed = true)
+        val appSubproject = mockk<Project>(relaxed = true)
+        val nestedSubproject = mockk<Project>(relaxed = true)
+        every { appSubproject.path } returns ":app"
+        every { nestedSubproject.path } returns ":features:login"
+        every { rootProject.layout.projectDirectory } returns rootProjectDirectory
+        every { rootProject.subprojects } returns linkedSetOf(nestedSubproject, appSubproject)
+        every { rootProject.tasks.names } returns sortedSetOf()
+        every { env.project.rootProject } returns rootProject
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+
+        val configureTask = rootProject.captureTaskConfiguration<GenerateLockfilesTask>("generateLockfiles")
+
+        FlutterPlugin().apply(env.project)
+
+        // Configuration avoidance: subprojects must not be queried until the task is configured.
+        verify(exactly = 0) { rootProject.subprojects }
+
+        val task = configureTask()
+        val expectedGradlew =
+            if (System.getProperty("os.name").lowercase().contains("win")) "gradlew.bat" else "gradlew"
+        verify { task.description = "Generates Gradle dependency lockfiles for all subprojects." }
+        verify { task.rootProjectDir.set(rootProjectDirectory) }
+        verify { task.gradlewExecutableName.set(expectedGradlew) }
+        verify { task.subprojectPaths.set(listOf(":app", ":features:login")) }
+    }
+
+    @Test
+    fun `FlutterPlugin apply() skips generateLockfiles registration when already present on rootProject`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val tasks = env.project.tasks
+        every { tasks.names } returns sortedSetOf("generateLockfiles")
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+
+        FlutterPlugin().apply(env.project)
+
+        verify(exactly = 0) {
+            tasks.register("generateLockfiles", GenerateLockfilesTask::class.java, any())
+        }
+        verify(exactly = 0) {
+            tasks.register("generateLockfiles", any())
+        }
+    }
+
+    @Test
+    fun `FlutterPlugin apply() does not register generateLockfiles for library modules`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val tasks = env.project.tasks
+        applyPluginToModuleCapturingVariantCallback(env)
+
+        verify(exactly = 0) {
+            tasks.register("generateLockfiles", GenerateLockfilesTask::class.java, any())
+        }
+        verify(exactly = 0) {
+            tasks.register("generateLockfiles", any())
+        }
     }
 
     @Test
