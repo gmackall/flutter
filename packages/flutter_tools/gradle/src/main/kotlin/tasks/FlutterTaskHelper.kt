@@ -4,10 +4,12 @@
 
 package com.flutter.gradle.tasks
 
+import androidx.annotation.VisibleForTesting
 import com.flutter.gradle.FlutterPluginConstants
 import org.gradle.api.Project
 import org.gradle.api.file.CopySpec
 import org.gradle.api.file.FileCollection
+import org.gradle.api.provider.Provider
 import java.io.File
 
 /**
@@ -16,6 +18,8 @@ import java.io.File
  */
 object FlutterTaskHelper {
     const val FLUTTER_ASSETS_INCLUDE_DIRECTORY = "flutter_assets/**"
+
+    private val DEPENDENCY_TOKEN_REGEX = Regex("""(\\ |\S)+""")
 
     internal fun getOutputDirectory(flutterTask: FlutterTask): File? = flutterTask.intermediateDir
 
@@ -43,45 +47,53 @@ object FlutterTaskHelper {
             }
         }
 
+    @VisibleForTesting
+    internal fun parseDependencies(
+        depText: String,
+        inputs: Boolean
+    ): List<String> {
+        // Dependencies file has Makefile syntax:
+        //   <target> <files>: <source> <files> <separated> <by> <non-escaped space>
+        val parts = depText.split(": ", limit = 2)
+        if (parts.size < 2) {
+            // Ignore empty or truncated depfiles lacking the Makefile ": " delimiter.
+            return emptyList()
+        }
+        val fileString = parts[if (inputs) 1 else 0]
+        // Split list of files by non-escaped (by backslash) space,
+        // then replace all escaped spaces with regular spaces.
+        return DEPENDENCY_TOKEN_REGEX
+            .findAll(fileString)
+            .map { it.value.replace("\\ ", " ") }
+            .toList()
+    }
+
     private fun readDependencies(
-        project: Project,
+        flutterTask: FlutterTask,
         dependenciesFile: File,
         inputs: Boolean
-    ): FileCollection {
-        if (dependenciesFile.exists()) {
-            // Dependencies file has Makefile syntax:
-            //   <target> <files>: <source> <files> <separated> <by> <non-escaped space>
-            val depText = dependenciesFile.readText()
-            // So we split list of files by non-escaped(by backslash) space,
-            val parts = depText.split(": ")
-            val fileString = parts[if (inputs) 1 else 0]
-            val matcher = Regex("""(\\ |\S)+""").findAll(fileString)
-            // then we replace all escaped spaces with regular spaces
-            val depList =
-                matcher.map { it.value.replace("\\ ", " ") }.toList()
-            return project.files(depList)
-        }
-        return project.files()
+    ): Provider<List<String>> {
+        val regularFile = flutterTask.projectLayout.file(flutterTask.providers.provider { dependenciesFile })
+        return flutterTask.providers
+            .fileContents(regularFile)
+            .asBytes // Not asText, which decodes with the JVM default charset; depfiles are UTF-8.
+            .map { bytes -> parseDependencies(bytes.toString(Charsets.UTF_8), inputs) }
+            .orElse(emptyList())
     }
 
-    internal fun getSourceFiles(
-        project: Project,
-        flutterTask: FlutterTask
-    ): FileCollection {
-        var sources: FileCollection = project.files()
+    internal fun getSourceFiles(flutterTask: FlutterTask): FileCollection {
+        val sources = flutterTask.objectFactory.fileCollection()
         flutterTask.getDependenciesFiles().forEach { dependenciesFile ->
-            sources += readDependencies(project, dependenciesFile, true)
+            sources.from(readDependencies(flutterTask, dependenciesFile, inputs = true))
         }
-        return sources + project.files("pubspec.yaml")
+        sources.from(flutterTask.projectLayout.projectDirectory.file("pubspec.yaml"))
+        return sources
     }
 
-    internal fun getOutputFiles(
-        project: Project,
-        flutterTask: FlutterTask
-    ): FileCollection {
-        var outputs: FileCollection = project.files()
+    internal fun getOutputFiles(flutterTask: FlutterTask): FileCollection {
+        val outputs = flutterTask.objectFactory.fileCollection()
         flutterTask.getDependenciesFiles().forEach { dependenciesFile ->
-            outputs += readDependencies(project, dependenciesFile, false)
+            outputs.from(readDependencies(flutterTask, dependenciesFile, inputs = false))
         }
         return outputs
     }

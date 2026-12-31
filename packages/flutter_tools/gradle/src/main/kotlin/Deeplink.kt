@@ -10,13 +10,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 class Deeplink(
-    @VisibleForTesting
+    @get:VisibleForTesting
     val scheme: String?,
-    @VisibleForTesting
+    @get:VisibleForTesting
     val host: String?,
-    @VisibleForTesting
+    @get:VisibleForTesting
     val path: String?,
-    @VisibleForTesting
+    @get:VisibleForTesting
     val intentFilterCheck: IntentFilterCheck
 ) {
     // TODO(gmackall): This behavior was kept identical to the original Groovy behavior as part of

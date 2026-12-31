@@ -773,10 +773,7 @@ object FlutterPluginUtils {
 
                         pluginSdksMap[name] = pluginAndroidExtension?.compileSdk ?: Int.MAX_VALUE
 
-                        val ndkVersion = pluginAndroidExtension?.ndkVersion ?: projectAndroidExtension.ndkVersion
-                        if (ndkVersion != null) {
-                            pluginNdksMap[name] = ndkVersion
-                        }
+                        pluginNdksMap[name] = pluginAndroidExtension?.ndkVersion ?: projectAndroidExtension.ndkVersion
                     }
                 }
                 pluginCompileSdks.set(pluginSdksMap)

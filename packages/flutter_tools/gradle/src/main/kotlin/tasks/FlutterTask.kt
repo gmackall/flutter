@@ -41,11 +41,11 @@ abstract class FlutterTask : BaseFlutterTask() {
 
     @get:InputFiles
     val sourceFiles: FileCollection
-        get() = FlutterTaskHelper.getSourceFiles(project, flutterTask = this)
+        get() = FlutterTaskHelper.getSourceFiles(flutterTask = this)
 
     @get:OutputFiles
     val outputFiles: FileCollection
-        get() = FlutterTaskHelper.getOutputFiles(project, flutterTask = this)
+        get() = FlutterTaskHelper.getOutputFiles(flutterTask = this)
 
     @TaskAction
     fun build() = FlutterTaskHelper.build(flutterTask = this)

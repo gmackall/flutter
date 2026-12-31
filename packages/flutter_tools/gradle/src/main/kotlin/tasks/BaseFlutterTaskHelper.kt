@@ -9,10 +9,8 @@ import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.file.FileCollection
 import org.gradle.api.logging.LogLevel
-import org.gradle.api.tasks.OutputFiles
-import org.gradle.kotlin.dsl.support.serviceOf
-import org.gradle.process.ExecOperations
 import org.gradle.process.ExecSpec
+import java.io.File
 
 /**
  * Stateless object to contain the logic used in [BaseFlutterTask]. Any required state should be stored
@@ -29,14 +27,15 @@ object BaseFlutterTaskHelper {
      *
      * @return the dependency file(s) based on the current intermediate directory.
      */
-    @OutputFiles
     @VisibleForTesting
     internal fun getDependenciesFiles(baseFlutterTask: BaseFlutterTask): FileCollection {
-        var depfiles: FileCollection = baseFlutterTask.project.files()
+        val depfiles = baseFlutterTask.objectFactory.fileCollection()
 
         // TODO(jesswon): During cleanup determine if .../flutter_build.d is ever a directory and refactor accordingly
         // Includes all sources used in the flutter compilation.
-        depfiles += baseFlutterTask.project.files("${baseFlutterTask.intermediateDir}/flutter_build.d")
+        baseFlutterTask.intermediateDir?.let {
+            depfiles.from(File(it, "flutter_build.d"))
+        }
         return depfiles
     }
 
@@ -155,7 +154,6 @@ object BaseFlutterTaskHelper {
     fun buildBundle(baseFlutterTask: BaseFlutterTask) {
         checkPreConditions(baseFlutterTask)
         baseFlutterTask.logging.captureStandardError(LogLevel.ERROR)
-        val execOps = baseFlutterTask.project.serviceOf<ExecOperations>()
-        execOps.exec(createExecSpecActionFromTask(baseFlutterTask = baseFlutterTask))
+        baseFlutterTask.execOperations.exec(createExecSpecActionFromTask(baseFlutterTask = baseFlutterTask))
     }
 }

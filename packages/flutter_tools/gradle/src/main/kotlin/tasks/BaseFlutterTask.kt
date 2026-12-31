@@ -5,11 +5,16 @@
 package com.flutter.gradle.tasks
 
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ProjectLayout
+import org.gradle.api.model.ObjectFactory
+import org.gradle.api.provider.ProviderFactory
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFiles
+import org.gradle.process.ExecOperations
 import java.io.File
+import javax.inject.Inject
 
 // IMPORTANT: Do not add logic to the methods in this class directly,
 // instead add logic to [BaseFlutterTaskHelper].
@@ -18,7 +23,19 @@ import java.io.File
  * Base implementation of a Gradle task. Gradle tasks can not be instantiated for testing,
  * so this class delegates all logic to [BaseFlutterTaskHelper].
  */
-open class BaseFlutterTask : DefaultTask() {
+abstract class BaseFlutterTask : DefaultTask() {
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @get:Inject
+    abstract val objectFactory: ObjectFactory
+
+    @get:Inject
+    abstract val providers: ProviderFactory
+
+    @get:Inject
+    abstract val projectLayout: ProjectLayout
+
     @Internal
     var flutterRoot: File? = null
 
