@@ -146,6 +146,9 @@ struct SemanticsNode {
   int32_t scrollChildren = 0;
   int32_t scrollIndex = 0;
   int32_t traversalParent = 0;
+  int32_t indexInParent = -1;
+  int32_t tableRowCount = -1;
+  int32_t tableColumnCount = -1;
   double scrollPosition = std::nan("");
   double scrollExtentMax = std::nan("");
   double scrollExtentMin = std::nan("");

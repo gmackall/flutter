@@ -42,6 +42,9 @@ void SemanticsUpdateBuilder::updateNode(
     int scrollChildren,
     int scrollIndex,
     int traversalParent,
+    int indexInParent,
+    int tableRowCount,
+    int tableColumnCount,
     double scrollPosition,
     double scrollExtentMax,
     double scrollExtentMin,
@@ -95,6 +98,9 @@ void SemanticsUpdateBuilder::updateNode(
   node.scrollChildren = scrollChildren;
   node.scrollIndex = scrollIndex;
   node.traversalParent = traversalParent;
+  node.indexInParent = indexInParent;
+  node.tableRowCount = tableRowCount;
+  node.tableColumnCount = tableColumnCount;
   node.scrollPosition = scrollPosition;
   node.scrollExtentMax = scrollExtentMax;
   node.scrollExtentMin = scrollExtentMin;

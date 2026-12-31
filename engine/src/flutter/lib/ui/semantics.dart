@@ -1907,6 +1907,16 @@ abstract class SemanticsUpdateBuilder {
   /// through this parameter. A value of -1 indicates no special traversal
   /// parent. This parameter has no effect on other platforms.
   ///
+  /// The `indexInParent` specifies the zero-based index of this node within its
+  /// parent's list of semantic children (for example, a row's index within a
+  /// table or a cell's column index within a row). A value of -1 indicates that
+  /// no index is specified.
+  ///
+  /// The `tableRowCount` and `tableColumnCount` specify the total number of
+  /// logical rows and columns when this node represents a table, including rows
+  /// or columns without semantic children. A value of -1 indicates that the
+  /// count is unspecified.
+  ///
   /// The `rect` is the region occupied by this node in its own coordinate
   /// system.
   ///
@@ -1970,6 +1980,9 @@ abstract class SemanticsUpdateBuilder {
     required int scrollChildren,
     required int scrollIndex,
     required int traversalParent,
+    int indexInParent = -1,
+    int tableRowCount = -1,
+    int tableColumnCount = -1,
     required double scrollPosition,
     required double scrollExtentMax,
     required double scrollExtentMin,
@@ -2053,6 +2066,9 @@ base class _NativeSemanticsUpdateBuilder extends NativeFieldWrapperClass1
     required int scrollChildren,
     required int scrollIndex,
     required int traversalParent,
+    int indexInParent = -1,
+    int tableRowCount = -1,
+    int tableColumnCount = -1,
     required double scrollPosition,
     required double scrollExtentMax,
     required double scrollExtentMin,
@@ -2103,6 +2119,9 @@ base class _NativeSemanticsUpdateBuilder extends NativeFieldWrapperClass1
       scrollChildren,
       scrollIndex,
       traversalParent,
+      indexInParent,
+      tableRowCount,
+      tableColumnCount,
       scrollPosition,
       scrollExtentMax,
       scrollExtentMin,
@@ -2146,6 +2165,9 @@ base class _NativeSemanticsUpdateBuilder extends NativeFieldWrapperClass1
       Pointer<Void>,
       Int32,
       Handle,
+      Int32,
+      Int32,
+      Int32,
       Int32,
       Int32,
       Int32,
@@ -2204,6 +2226,9 @@ base class _NativeSemanticsUpdateBuilder extends NativeFieldWrapperClass1
     int scrollChildren,
     int scrollIndex,
     int traversalParent,
+    int indexInParent,
+    int tableRowCount,
+    int tableColumnCount,
     double scrollPosition,
     double scrollExtentMax,
     double scrollExtentMin,

@@ -213,6 +213,9 @@ void PlatformViewAndroidDelegate::UpdateSemantics(
         buffer_int32[position++] = node.scrollChildren;
         buffer_int32[position++] = node.scrollIndex;
         buffer_int32[position++] = node.traversalParent;
+        buffer_int32[position++] = node.indexInParent;
+        buffer_int32[position++] = node.tableRowCount;
+        buffer_int32[position++] = node.tableColumnCount;
         buffer_float32[position++] = static_cast<float>(node.scrollPosition);
         buffer_float32[position++] = static_cast<float>(node.scrollExtentMax);
         buffer_float32[position++] = static_cast<float>(node.scrollExtentMin);

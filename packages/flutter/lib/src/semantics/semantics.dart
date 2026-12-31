@@ -1168,6 +1168,9 @@ class SemanticsData with Diagnosticable {
     required this.locale,
     required this.minValue,
     required this.maxValue,
+    this.indexInParent,
+    this.tableRowCount,
+    this.tableColumnCount,
     this.tags,
     this.transform,
     this.customSemanticsActionIds,
@@ -1327,6 +1330,17 @@ class SemanticsData with Diagnosticable {
 
   /// The index of the first visible semantic child of a scroll node.
   final int? scrollIndex;
+
+  /// The index of this node within the parent's list of semantic children.
+  final int? indexInParent;
+
+  /// The total number of logical rows in a table, including rows without
+  /// semantic children.
+  final int? tableRowCount;
+
+  /// The total number of logical columns in a table, including columns without
+  /// semantic children.
+  final int? tableColumnCount;
 
   /// Indicates the current scrolling position in logical pixels if the node is
   /// scrollable.
@@ -1553,6 +1567,9 @@ class SemanticsData with Diagnosticable {
     properties.add(DoubleProperty('scrollExtentMin', scrollExtentMin, defaultValue: null));
     properties.add(DoubleProperty('scrollPosition', scrollPosition, defaultValue: null));
     properties.add(DoubleProperty('scrollExtentMax', scrollExtentMax, defaultValue: null));
+    properties.add(IntProperty('indexInParent', indexInParent, defaultValue: null));
+    properties.add(IntProperty('tableRowCount', tableRowCount, defaultValue: null));
+    properties.add(IntProperty('tableColumnCount', tableColumnCount, defaultValue: null));
     properties.add(IntProperty('headingLevel', headingLevel, defaultValue: 0));
     properties.add(DiagnosticsProperty<Uri>('linkUrl', linkUrl, defaultValue: null));
     if (controlsNodes != null) {
@@ -1593,6 +1610,9 @@ class SemanticsData with Diagnosticable {
         setEquals(other.tags, tags) &&
         other.scrollChildCount == scrollChildCount &&
         other.scrollIndex == scrollIndex &&
+        other.indexInParent == indexInParent &&
+        other.tableRowCount == tableRowCount &&
+        other.tableColumnCount == tableColumnCount &&
         other.textSelection == textSelection &&
         other.scrollPosition == scrollPosition &&
         other.scrollExtentMax == scrollExtentMax &&
@@ -1637,6 +1657,9 @@ class SemanticsData with Diagnosticable {
     scrollExtentMin,
     platformViewId,
     Object.hash(
+      indexInParent,
+      tableRowCount,
+      tableColumnCount,
       maxValueLength,
       currentValueLength,
       transform,
@@ -3012,7 +3035,19 @@ class SemanticsNode with DiagnosticableTreeMixin {
   /// child list. For example, if a scrollable has five children but the first
   /// two are not visible (and thus not included in the list of children), then
   /// the index of the last node will still be 4.
-  int? indexInParent;
+  /// Assigning to this setter records a parent-assigned override that takes
+  /// precedence over [SemanticsConfiguration.indexInParent] until cleared by
+  /// setting it to null or until this node is dropped from its parent.
+  int? get indexInParent => _parentAssignedIndexInParent ?? _configIndexInParent;
+  int? _parentAssignedIndexInParent;
+  int? _configIndexInParent;
+  set indexInParent(int? value) {
+    final int? previous = indexInParent;
+    _parentAssignedIndexInParent = value;
+    if (indexInParent != previous) {
+      _markDirty();
+    }
+  }
 
   /// Whether the node is invisible.
   ///
@@ -3368,6 +3403,7 @@ class SemanticsNode with DiagnosticableTreeMixin {
     if (attached) {
       child.detach();
     }
+    child.indexInParent = null;
   }
 
   /// Mark this node as attached to the given owner.
@@ -3489,7 +3525,9 @@ class SemanticsNode with DiagnosticableTreeMixin {
         _scrollExtentMax != config._scrollExtentMax ||
         _scrollExtentMin != config._scrollExtentMin ||
         _actionsAsBits != config._actionsAsBits ||
-        indexInParent != config.indexInParent ||
+        indexInParent != (_parentAssignedIndexInParent ?? config.indexInParent) ||
+        _tableRowCount != config.tableRowCount ||
+        _tableColumnCount != config.tableColumnCount ||
         platformViewId != config.platformViewId ||
         _maxValueLength != config._maxValueLength ||
         _currentValueLength != config._currentValueLength ||
@@ -3706,6 +3744,16 @@ class SemanticsNode with DiagnosticableTreeMixin {
   int? get scrollIndex => _scrollIndex;
   int? _scrollIndex;
 
+  /// The total number of logical rows in a table, including rows without
+  /// semantic children.
+  int? get tableRowCount => _tableRowCount;
+  int? _tableRowCount;
+
+  /// The total number of logical columns in a table, including columns without
+  /// semantic children.
+  int? get tableColumnCount => _tableColumnCount;
+  int? _tableColumnCount;
+
   /// Indicates the current scrolling position in logical pixels if the node is
   /// scrollable.
   ///
@@ -3915,7 +3963,9 @@ class SemanticsNode with DiagnosticableTreeMixin {
     _mergeAllDescendantsIntoThisNode = config.isMergingSemanticsOfDescendants;
     _scrollChildCount = config.scrollChildCount;
     _scrollIndex = config.scrollIndex;
-    indexInParent = config.indexInParent;
+    _configIndexInParent = config.indexInParent;
+    _tableRowCount = config.tableRowCount;
+    _tableColumnCount = config.tableColumnCount;
     _platformViewId = config._platformViewId;
     _maxValueLength = config._maxValueLength;
     _currentValueLength = config._currentValueLength;
@@ -3971,6 +4021,9 @@ class SemanticsNode with DiagnosticableTreeMixin {
     TextSelection? textSelection = _textSelection;
     int? scrollChildCount = _scrollChildCount;
     int? scrollIndex = _scrollIndex;
+    int? indexInParent = this.indexInParent;
+    int? tableRowCount = _tableRowCount;
+    int? tableColumnCount = _tableColumnCount;
     double? scrollPosition = _scrollPosition;
     double? scrollExtentMax = _scrollExtentMax;
     double? scrollExtentMin = _scrollExtentMin;
@@ -4017,6 +4070,9 @@ class SemanticsNode with DiagnosticableTreeMixin {
         textSelection ??= node._textSelection;
         scrollChildCount ??= node._scrollChildCount;
         scrollIndex ??= node._scrollIndex;
+        indexInParent ??= node.indexInParent;
+        tableRowCount ??= node._tableRowCount;
+        tableColumnCount ??= node._tableColumnCount;
         scrollPosition ??= node._scrollPosition;
         scrollExtentMax ??= node._scrollExtentMax;
         scrollExtentMin ??= node._scrollExtentMin;
@@ -4134,6 +4190,9 @@ class SemanticsNode with DiagnosticableTreeMixin {
       textSelection: textSelection,
       scrollChildCount: scrollChildCount,
       scrollIndex: scrollIndex,
+      indexInParent: indexInParent,
+      tableRowCount: tableRowCount,
+      tableColumnCount: tableColumnCount,
       scrollPosition: scrollPosition,
       scrollExtentMax: scrollExtentMax,
       scrollExtentMin: scrollExtentMin,
@@ -4361,6 +4420,9 @@ class SemanticsNode with DiagnosticableTreeMixin {
       scrollExtentMin: data.scrollExtentMin ?? double.nan,
       transform: (_traversalTransform ?? _kIdentityTransform).storage,
       traversalParent: traversalParentId,
+      indexInParent: data.indexInParent ?? -1,
+      tableRowCount: data.tableRowCount ?? -1,
+      tableColumnCount: data.tableColumnCount ?? -1,
       hitTestTransform: (data.transform ?? _kIdentityTransform).storage,
       childrenInTraversalOrder: childrenInTraversalOrder,
       childrenInHitTestOrder: childrenInHitTestOrder,
@@ -4674,6 +4736,8 @@ class SemanticsNode with DiagnosticableTreeMixin {
     properties.add(DoubleProperty('scrollPosition', scrollPosition, defaultValue: null));
     properties.add(DoubleProperty('scrollExtentMax', scrollExtentMax, defaultValue: null));
     properties.add(IntProperty('indexInParent', indexInParent, defaultValue: null));
+    properties.add(IntProperty('tableRowCount', tableRowCount, defaultValue: null));
+    properties.add(IntProperty('tableColumnCount', tableColumnCount, defaultValue: null));
     properties.add(IntProperty('headingLevel', _headingLevel, defaultValue: 0));
     if (_inputType != SemanticsInputType.none) {
       properties.add(EnumProperty<SemanticsInputType>('inputType', _inputType));
@@ -6096,6 +6160,36 @@ class SemanticsConfiguration {
     _hasBeenAnnotated = true;
   }
 
+  /// The total number of logical rows in a table, including rows without
+  /// semantic children.
+  ///
+  /// If this node is not a table or the row count is unknown, this value is
+  /// null.
+  int? get tableRowCount => _tableRowCount;
+  int? _tableRowCount;
+  set tableRowCount(int? value) {
+    if (value == tableRowCount) {
+      return;
+    }
+    _tableRowCount = value;
+    _hasBeenAnnotated = true;
+  }
+
+  /// The total number of logical columns in a table, including columns without
+  /// semantic children.
+  ///
+  /// If this node is not a table or the column count is unknown, this value is
+  /// null.
+  int? get tableColumnCount => _tableColumnCount;
+  int? _tableColumnCount;
+  set tableColumnCount(int? value) {
+    if (value == tableColumnCount) {
+      return;
+    }
+    _tableColumnCount = value;
+    _hasBeenAnnotated = true;
+  }
+
   /// The total number of scrollable children that contribute to semantics.
   ///
   /// If the number of children are unknown or unbounded, this value will be
@@ -7094,6 +7188,8 @@ class SemanticsConfiguration {
     _scrollExtentMin ??= child._scrollExtentMin;
     _hintOverrides ??= child._hintOverrides;
     _indexInParent ??= child.indexInParent;
+    _tableRowCount ??= child._tableRowCount;
+    _tableColumnCount ??= child._tableColumnCount;
     _scrollIndex ??= child._scrollIndex;
     _scrollChildCount ??= child._scrollChildCount;
     _platformViewId ??= child._platformViewId;
@@ -7204,6 +7300,8 @@ class SemanticsConfiguration {
       .._scrollExtentMin = _scrollExtentMin
       .._actionsAsBits = _actionsAsBits
       .._indexInParent = indexInParent
+      .._tableRowCount = _tableRowCount
+      .._tableColumnCount = _tableColumnCount
       .._scrollIndex = _scrollIndex
       .._scrollChildCount = _scrollChildCount
       .._platformViewId = _platformViewId

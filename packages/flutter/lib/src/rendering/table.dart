@@ -651,6 +651,8 @@ class RenderTable extends RenderBox {
     config.role = SemanticsRole.table;
     config.isSemanticBoundary = true;
     config.explicitChildNodes = true;
+    config.tableRowCount = _rows;
+    config.tableColumnCount = _columns;
   }
 
   @override
@@ -818,6 +820,10 @@ class RenderTable extends RenderBox {
 
       // The list of cells of this Row.
       final cells = <SemanticsNode>[];
+      // Reused child nodes get their column index after `newRow.updateWith`,
+      // because reparenting a cell drops it from its previous row first and
+      // clears any parent-assigned `indexInParent`.
+      final reusedCellIndices = <(SemanticsNode, int)>[];
 
       double columnRight(int column) =>
           column == _columns - 1 ? rowBox.width : _columnLefts!.elementAt(column + 1);
@@ -859,6 +865,7 @@ class RenderTable extends RenderBox {
         final SemanticsNode cell;
         if (!addCellWrapper) {
           cell = rawChildrens.single;
+          reusedCellIndices.add((cell, x));
         } else {
           // The rows and cell wrappers have no transform, so their rects and
           // their children stay in the coordinates of the table.
@@ -872,7 +879,9 @@ class RenderTable extends RenderBox {
           // https://github.com/flutter/flutter/issues/192848.
           cell = _cachedCells.putIfAbsent(_Index(y, x), () => SemanticsNode())
             ..updateWith(
-              config: SemanticsConfiguration()..role = SemanticsRole.cell,
+              config: SemanticsConfiguration()
+                ..indexInParent = x
+                ..role = SemanticsRole.cell,
               childrenInInversePaintOrder: rawChildrens,
             )
             ..rect = Rect.fromLTWH(
@@ -885,7 +894,6 @@ class RenderTable extends RenderBox {
             );
         }
 
-        cell.indexInParent = x;
         cells.add(cell);
       }
 
@@ -897,6 +905,10 @@ class RenderTable extends RenderBox {
           childrenInInversePaintOrder: cells,
         )
         ..rect = rowBox;
+
+      for (final (SemanticsNode cell, int columnIndex) in reusedCellIndices) {
+        cell.indexInParent = columnIndex;
+      }
 
       rows.add(newRow);
     }
