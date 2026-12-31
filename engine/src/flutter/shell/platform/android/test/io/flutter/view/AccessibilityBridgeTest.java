@@ -10,6 +10,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
@@ -27,6 +28,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.annotation.TargetApi;
+import android.app.Activity;
 import android.app.UiModeManager;
 import android.content.ContentResolver;
 import android.content.Context;
@@ -48,18 +50,34 @@ import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import androidx.annotation.Nullable;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import io.flutter.embedding.android.FlutterView;
 import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.dart.DartExecutor;
+import io.flutter.embedding.engine.mutatorsstack.FlutterMutatorView;
+import io.flutter.embedding.engine.mutatorsstack.FlutterMutatorsStack;
 import io.flutter.embedding.engine.systemchannels.AccessibilityChannel;
+import io.flutter.embedding.engine.systemchannels.PlatformViewCreationRequest;
 import io.flutter.plugin.common.BasicMessageChannel;
+import io.flutter.plugin.platform.PlatformView;
+import io.flutter.plugin.platform.PlatformViewFactory;
+import io.flutter.plugin.platform.PlatformViewWrapper;
 import io.flutter.plugin.platform.PlatformViewsAccessibilityDelegate;
+import io.flutter.plugin.platform.PlatformViewsController;
+import io.flutter.plugin.platform.PlatformViewsController2;
+import io.flutter.plugin.platform.PlatformViewsControllerDelegator;
 import io.flutter.view.AccessibilityBridge.Action;
 import io.flutter.view.AccessibilityBridge.Flag;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import org.junit.Ignore;
@@ -68,7 +86,9 @@ import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.invocation.InvocationOnMock;
+import org.robolectric.Robolectric;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 
 @RunWith(AndroidJUnit4.class)
@@ -2217,23 +2237,22 @@ public class AccessibilityBridgeTest {
     platformView.platformViewId = 1;
     root.addChild(platformView);
 
-    TestSemanticsUpdate testSemanticsRootUpdate = root.toUpdate();
-    testSemanticsRootUpdate.sendUpdateToBridge(accessibilityBridge);
-
-    TestSemanticsUpdate testSemanticsPlatformViewUpdate = platformView.toUpdate();
-    testSemanticsPlatformViewUpdate.sendUpdateToBridge(accessibilityBridge);
-
     View embeddedView = mock(View.class);
+    View wrapperView = mock(View.class);
+    // Stub getPlatformViewById to confirm the embedded view itself is never mutated.
     when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(embeddedView);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapperView);
     when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
 
-    AccessibilityNodeInfo nodeInfo = mock(AccessibilityNodeInfo.class);
-    when(embeddedView.createAccessibilityNodeInfo()).thenReturn(nodeInfo);
+    TestSemanticsUpdate testSemanticsRootUpdate = root.toUpdate();
+    testSemanticsRootUpdate.sendUpdateToBridge(accessibilityBridge);
 
     AccessibilityNodeInfo result = accessibilityBridge.createAccessibilityNodeInfo(0);
     assertNotNull(result);
     assertEquals(1, result.getChildCount());
-    verify(embeddedView).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    verify(wrapperView).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+    verify(wrapperView).setAccessibilityDelegate(any(View.AccessibilityDelegate.class));
+    verify(embeddedView, never()).setImportantForAccessibility(anyInt());
     assertEquals("android.view.View", result.getClassName());
   }
 
@@ -2263,13 +2282,17 @@ public class AccessibilityBridgeTest {
     root.addChild(platformView);
 
     View embeddedView = mock(View.class);
+    View wrapperView = mock(View.class);
     when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(embeddedView);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapperView);
     when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
 
     TestSemanticsUpdate testSemanticsRootUpdate = root.toUpdate();
     testSemanticsRootUpdate.sendUpdateToBridge(accessibilityBridge);
 
-    verify(embeddedView).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    verify(wrapperView).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+    verify(wrapperView).setAccessibilityDelegate(any(View.AccessibilityDelegate.class));
+    verify(embeddedView, never()).setImportantForAccessibility(anyInt());
   }
 
   @Test
@@ -2298,7 +2321,9 @@ public class AccessibilityBridgeTest {
     rootWithPlatformView.addChild(platformView);
 
     View embeddedView = mock(View.class);
+    View wrapperView = mock(View.class);
     when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(embeddedView);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapperView);
     when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
 
     TestSemanticsUpdate testSemanticsRootWithPlatformViewUpdate = rootWithPlatformView.toUpdate();
@@ -2310,8 +2335,2064 @@ public class AccessibilityBridgeTest {
         rootWithoutPlatformView.toUpdate();
     testSemanticsRootWithoutPlatformViewUpdate.sendUpdateToBridge(accessibilityBridge);
 
-    verify(embeddedView)
+    verify(wrapperView)
         .setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    verify(wrapperView).setAccessibilityDelegate(null);
+    verify(embeddedView, never()).setImportantForAccessibility(anyInt());
+  }
+
+  @Test
+  public void itPreservesEmbeddedPlainContainerAndExposesChildrenThroughWrapper() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    ActivityController<Activity> activityController =
+        Robolectric.buildActivity(Activity.class).setup();
+    Activity activity = activityController.get();
+    View rootAccessibilityView = new View(activity);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        spy(
+            setUpBridge(
+                rootAccessibilityView,
+                /* accessibilityChannel= */ null,
+                /* accessibilityManager= */ null,
+                /* contentResolver= */ null,
+                accessibilityViewEmbedder,
+                accessibilityDelegate));
+    try {
+
+      // Build a real FlutterMutatorView wrapping FrameLayout (AUTO) > LinearLayout (AUTO) >
+      // TextView.
+      FlutterMutatorView wrapper = new FlutterMutatorView(activity);
+      wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+      FrameLayout embeddedContainer = new FrameLayout(activity);
+      LinearLayout innerLayout = new LinearLayout(activity);
+      TextView textView = new TextView(activity);
+      textView.setText("Native text");
+      innerLayout.addView(textView);
+      embeddedContainer.addView(innerLayout);
+      wrapper.addView(embeddedContainer);
+      activity.setContentView(wrapper);
+
+      when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(embeddedContainer);
+      when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+      when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+      assertFalse(wrapper.isImportantForAccessibility());
+      assertFalse(textView.isImportantForAccessibility());
+
+      TestSemanticsNode root = new TestSemanticsNode();
+      root.id = 0;
+      TestSemanticsNode platformView = new TestSemanticsNode();
+      platformView.id = 1;
+      platformView.platformViewId = 1;
+      root.addChild(platformView);
+      root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+      AccessibilityNodeInfo mockRootInfo = mock(AccessibilityNodeInfo.class);
+      when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 0))
+          .thenReturn(mockRootInfo);
+      AccessibilityNodeInfo result = accessibilityBridge.createAccessibilityNodeInfo(0);
+      assertSame(mockRootInfo, result);
+      verify(mockRootInfo).addChild(wrapper);
+      verify(mockRootInfo, never()).addChild(embeddedContainer);
+
+      // Wrapper is important so Android resolves the virtual-to-View child link, while embedded
+      // views retain their original importance modes untouched.
+      assertTrue(wrapper.isImportantForAccessibility());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, embeddedContainer.getImportantForAccessibility());
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, textView.getImportantForAccessibility());
+      assertTrue(textView.isImportantForAccessibility());
+
+      // Real wrapper node info builds cleanly through PlatformViewWrapperAccessibilityDelegate and
+      // standard Android ViewGroup traversal flattens the AUTO containers to reach TextView.
+      AccessibilityNodeInfo realWrapperInfo = wrapper.createAccessibilityNodeInfo();
+      assertNotNull(realWrapperInfo);
+      assertTrue(realWrapperInfo.isImportantForAccessibility());
+      ArrayList<View> accessibleChildren = new ArrayList<>();
+      wrapper.addChildrenForAccessibility(accessibleChildren);
+      assertEquals(1, accessibleChildren.size());
+      assertEquals(textView, accessibleChildren.get(0));
+
+      // Wrapper's AccessibilityDelegate links its parent back to the virtual Flutter SemanticsNode.
+      AccessibilityNodeInfo mockWrapperInfo = mock(AccessibilityNodeInfo.class);
+      assertNotNull(wrapper.getAccessibilityDelegate());
+      wrapper
+          .getAccessibilityDelegate()
+          .onInitializeAccessibilityNodeInfo(wrapper, mockWrapperInfo);
+      verify(mockWrapperInfo).setParent(rootAccessibilityView, 0);
+
+      // Removing the semantics node hides the wrapper again and clears the delegate.
+      TestSemanticsNode rootWithoutPlatformView = new TestSemanticsNode();
+      rootWithoutPlatformView.id = 0;
+      rootWithoutPlatformView.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper.getImportantForAccessibility());
+      assertFalse(wrapper.isImportantForAccessibility());
+      assertFalse(textView.isImportantForAccessibility());
+      assertNull(wrapper.getAccessibilityDelegate());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, embeddedContainer.getImportantForAccessibility());
+    } finally {
+      accessibilityBridge.release();
+      activityController.close();
+    }
+  }
+
+  @Test
+  public void itPreservesStandaloneTextViewAndRespectsPluginOptOut() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    ActivityController<Activity> activityController =
+        Robolectric.buildActivity(Activity.class).setup();
+    Activity activity = activityController.get();
+    View rootAccessibilityView = new View(activity);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+    try {
+
+      LinearLayout host = new LinearLayout(activity);
+
+      // 1. Standalone TextView (constructor sets YES) — must remain YES and be reachable.
+      PlatformViewWrapper textWrapper = new PlatformViewWrapper(activity);
+      textWrapper.setImportantForAccessibility(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+      TextView standaloneText = new TextView(activity);
+      standaloneText.setText("Standalone");
+      textWrapper.addView(standaloneText);
+      host.addView(textWrapper);
+
+      // 2. Decorative TextView explicitly marked NO by the plugin — must stay NO and be skipped.
+      PlatformViewWrapper optOutNoWrapper = new PlatformViewWrapper(activity);
+      optOutNoWrapper.setImportantForAccessibility(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+      TextView decorativeText = new TextView(activity);
+      decorativeText.setText("Decorative");
+      decorativeText.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      optOutNoWrapper.addView(decorativeText);
+      host.addView(optOutNoWrapper);
+
+      // 3. Container explicitly marked NO_HIDE_DESCENDANTS by the plugin — children stay hidden.
+      PlatformViewWrapper optOutHideWrapper = new PlatformViewWrapper(activity);
+      optOutHideWrapper.setImportantForAccessibility(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+      FrameLayout hiddenContainer = new FrameLayout(activity);
+      hiddenContainer.setImportantForAccessibility(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+      TextView hiddenChild = new TextView(activity);
+      hiddenChild.setText("Hidden");
+      hiddenContainer.addView(hiddenChild);
+      optOutHideWrapper.addView(hiddenContainer);
+      host.addView(optOutHideWrapper);
+
+      activity.setContentView(host);
+
+      when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(standaloneText);
+      when(accessibilityDelegate.getPlatformViewById(2)).thenReturn(decorativeText);
+      when(accessibilityDelegate.getPlatformViewById(3)).thenReturn(hiddenContainer);
+      when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(textWrapper);
+      when(accessibilityDelegate.getPlatformViewWrapperById(2)).thenReturn(optOutNoWrapper);
+      when(accessibilityDelegate.getPlatformViewWrapperById(3)).thenReturn(optOutHideWrapper);
+      when(accessibilityDelegate.usesVirtualDisplay(anyInt())).thenReturn(false);
+
+      TestSemanticsNode root = new TestSemanticsNode();
+      root.id = 0;
+      for (int i = 1; i <= 3; i++) {
+        TestSemanticsNode pvNode = new TestSemanticsNode();
+        pvNode.id = i;
+        pvNode.platformViewId = i;
+        root.addChild(pvNode);
+      }
+      root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+      // All three wrappers are enabled with delegates; plugin opt-outs are honored natively on the
+      // unmodified embedded views.
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, textWrapper.getImportantForAccessibility());
+      assertNotNull(textWrapper.getAccessibilityDelegate());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, optOutNoWrapper.getImportantForAccessibility());
+      assertNotNull(optOutNoWrapper.getAccessibilityDelegate());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, optOutHideWrapper.getImportantForAccessibility());
+      assertNotNull(optOutHideWrapper.getAccessibilityDelegate());
+
+      ArrayList<View> children1 = new ArrayList<>();
+      textWrapper.addChildrenForAccessibility(children1);
+      assertEquals(1, children1.size());
+      assertEquals(standaloneText, children1.get(0));
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, standaloneText.getImportantForAccessibility());
+
+      ArrayList<View> children2 = new ArrayList<>();
+      optOutNoWrapper.addChildrenForAccessibility(children2);
+      assertTrue(children2.isEmpty());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO, decorativeText.getImportantForAccessibility());
+
+      ArrayList<View> children3 = new ArrayList<>();
+      optOutHideWrapper.addChildrenForAccessibility(children3);
+      assertTrue(children3.isEmpty());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          hiddenContainer.getImportantForAccessibility());
+      assertFalse(hiddenChild.isImportantForAccessibility());
+    } finally {
+      accessibilityBridge.release();
+      activityController.close();
+    }
+  }
+
+  @Test
+  public void itEnablesWrapperWhenPlatformViewAttachesAfterUpdateSemantics() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    AccessibilityManager accessibilityManager = mock(AccessibilityManager.class);
+    when(accessibilityManager.isEnabled()).thenReturn(true);
+
+    View rootAccessibilityView = mock(View.class);
+    ViewParent mockParent = mock(ViewParent.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    when(rootAccessibilityView.getContext()).thenReturn(context);
+    when(rootAccessibilityView.getParent()).thenReturn(mockParent);
+
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            accessibilityManager,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+    // Simulate HC/HCPP lazy attachment: wrapper does not exist yet during updateSemantics.
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(null);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode platformView = new TestSemanticsNode();
+    platformView.id = 1;
+    platformView.platformViewId = 1;
+    root.addChild(platformView);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    reset(mockParent);
+
+    // Wrapper is now created and attached by
+    // PlatformViewsController(2)#initializePlatformViewIfNeeded.
+    FlutterMutatorView wrapper = new FlutterMutatorView(context);
+    wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+
+    accessibilityBridge.onPlatformViewAttached(1);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    assertNotNull(wrapper.getAccessibilityDelegate());
+    ArgumentCaptor<AccessibilityEvent> eventCaptor =
+        ArgumentCaptor.forClass(AccessibilityEvent.class);
+    verify(mockParent)
+        .requestSendAccessibilityEvent(eq(rootAccessibilityView), eventCaptor.capture());
+    assertEquals(
+        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, eventCaptor.getValue().getEventType());
+    assertEquals(
+        AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE,
+        eventCaptor.getValue().getContentChangeTypes());
+  }
+
+  @Test
+  public void itDetachesWrapperOnHiddenResetAndRelease() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    FlutterMutatorView wrapper = new FlutterMutatorView(context);
+    wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+    // Attach normally.
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode platformView = new TestSemanticsNode();
+    platformView.id = 1;
+    platformView.platformViewId = 1;
+    root.addChild(platformView);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    assertNotNull(wrapper.getAccessibilityDelegate());
+
+    // Mark hidden -> wrapper must be disabled and delegate cleared.
+    platformView.addFlag(Flag.IS_HIDDEN);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+
+    // Unhide -> re-enabled.
+    platformView.flags = 0;
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    assertNotNull(wrapper.getAccessibilityDelegate());
+
+    // reset() -> detaches wrapper.
+    accessibilityBridge.reset();
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+
+    // Re-attach, then release() -> detaches wrapper.
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    accessibilityBridge.release();
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+  }
+
+  @Test
+  public void itSetsTraversalAfterForPlatformViewWrapperAndFollowingSibling() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        spy(
+            setUpBridge(
+                rootAccessibilityView,
+                /* accessibilityChannel= */ null,
+                /* accessibilityManager= */ null,
+                /* contentResolver= */ null,
+                accessibilityViewEmbedder,
+                accessibilityDelegate));
+
+    FlutterMutatorView wrapper = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode beforeNode = new TestSemanticsNode();
+    beforeNode.id = 1;
+    beforeNode.label = "Above";
+    TestSemanticsNode platformViewNode = new TestSemanticsNode();
+    platformViewNode.id = 2;
+    platformViewNode.platformViewId = 1;
+    TestSemanticsNode afterNode = new TestSemanticsNode();
+    afterNode.id = 3;
+    afterNode.label = "Below";
+    root.addChild(beforeNode);
+    root.addChild(platformViewNode);
+    root.addChild(afterNode);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    // Platform view wrapper traverses after virtual node 1 ("Above").
+    AccessibilityNodeInfo mockWrapperInfo = mock(AccessibilityNodeInfo.class);
+    assertNotNull(wrapper.getAccessibilityDelegate());
+    wrapper.getAccessibilityDelegate().onInitializeAccessibilityNodeInfo(wrapper, mockWrapperInfo);
+    verify(mockWrapperInfo).setParent(rootAccessibilityView, 0);
+    verify(mockWrapperInfo).setTraversalAfter(rootAccessibilityView, 1);
+
+    // Following Flutter sibling (id 3, "Below") traverses after the real wrapper view.
+    AccessibilityNodeInfo mockAfterInfo = mock(AccessibilityNodeInfo.class);
+    when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 3))
+        .thenReturn(mockAfterInfo);
+    accessibilityBridge.createAccessibilityNodeInfo(3);
+    verify(mockAfterInfo).setTraversalAfter(wrapper);
+  }
+
+  @Test
+  public void itDoesNotDetachPlatformViewIdZeroWhenAddingNewSemanticsNodes() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    View wrapper0 = mock(View.class);
+    when(accessibilityDelegate.getPlatformViewWrapperById(0)).thenReturn(wrapper0);
+    when(accessibilityDelegate.usesVirtualDisplay(0)).thenReturn(false);
+
+    // First update: platform view with id 0 (the first ID allocated by PlatformViewsRegistry).
+    TestSemanticsNode root1 = new TestSemanticsNode();
+    root1.id = 0;
+    TestSemanticsNode pvNode = new TestSemanticsNode();
+    pvNode.id = 1;
+    pvNode.platformViewId = 0;
+    root1.addChild(pvNode);
+    root1.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    verify(wrapper0, times(1)).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+    verify(wrapper0, times(1)).setAccessibilityDelegate(any(View.AccessibilityDelegate.class));
+
+    // Second update: add an unrelated new Flutter SemanticsNode (id 2, platformViewId = -1) and an
+    // un-updated phantom child reference (id 99, created without updateWith()). An uninitialized
+    // SemanticsNode.platformViewId (default 0) would misidentify node 99 as platform view 0.
+    TestSemanticsNode root2 = new TestSemanticsNode();
+    root2.id = 0;
+    TestSemanticsNode pvNode2 = new TestSemanticsNode();
+    pvNode2.id = 1;
+    pvNode2.platformViewId = 0;
+    TestSemanticsNode unrelatedNode = new TestSemanticsNode();
+    unrelatedNode.id = 2;
+    unrelatedNode.label = "New widget";
+    root2.addChild(pvNode2);
+    root2.addChild(unrelatedNode);
+    root2.phantomChildIds.add(99);
+    root2.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    verify(wrapper0, never())
+        .setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    verify(wrapper0, never()).setAccessibilityDelegate(null);
+    // Delegate is preserved without reallocation.
+    verify(wrapper0, times(1)).setAccessibilityDelegate(any(View.AccessibilityDelegate.class));
+
+    // Third update: remove pvNode (id 1) while keeping phantom child 99. If platformViewId had
+    // defaulted to 0 instead of -1, phantom child 99 would falsely keep wrapper0 attached.
+    TestSemanticsNode root3 = new TestSemanticsNode();
+    root3.id = 0;
+    root3.phantomChildIds.add(99);
+    root3.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    verify(wrapper0, times(1))
+        .setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    verify(wrapper0, times(1)).setAccessibilityDelegate(null);
+  }
+
+  @Test
+  public void itKeepsWrapperEnabledWhenSemanticsNodeIdChangesForSamePlatformView() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    FlutterMutatorView wrapper = spy(new FlutterMutatorView(context));
+    wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    when(accessibilityDelegate.getPlatformViewWrapperById(7)).thenReturn(wrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(7)).thenReturn(false);
+
+    // Update 1: root(0) -> node(1, pv=7).
+    TestSemanticsNode root1 = new TestSemanticsNode();
+    root1.id = 0;
+    TestSemanticsNode oldPvNode = new TestSemanticsNode();
+    oldPvNode.id = 1;
+    oldPvNode.platformViewId = 7;
+    root1.addChild(oldPvNode);
+    root1.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    View.AccessibilityDelegate initialDelegate = wrapper.getAccessibilityDelegate();
+    assertNotNull(initialDelegate);
+
+    // Update 2: root(0) -> container(3) -> node(2, pv=7); node(1) is removed in the same batch.
+    reset(wrapper);
+    TestSemanticsNode root2 = new TestSemanticsNode();
+    root2.id = 0;
+    TestSemanticsNode newParent = new TestSemanticsNode();
+    newParent.id = 3;
+    TestSemanticsNode newPvNode = new TestSemanticsNode();
+    newPvNode.id = 2;
+    newPvNode.platformViewId = 7;
+    newParent.addChild(newPvNode);
+    root2.addChild(newParent);
+    root2.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    // Wrapper must remain YES with zero redundant importance writes and updated parent linkage.
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    verify(wrapper, never()).setImportantForAccessibility(anyInt());
+    assertSame(initialDelegate, wrapper.getAccessibilityDelegate());
+    AccessibilityNodeInfo mockInfo = mock(AccessibilityNodeInfo.class);
+    wrapper.getAccessibilityDelegate().onInitializeAccessibilityNodeInfo(wrapper, mockInfo);
+    verify(mockInfo).setParent(rootAccessibilityView, 3);
+  }
+
+  @Test
+  public void itKeepsWrapperEnabledWhenPlatformViewIdMovesBetweenExistingNodesInOneUpdate() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    FlutterMutatorView wrapper = spy(new FlutterMutatorView(context));
+    wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    when(accessibilityDelegate.getPlatformViewWrapperById(7)).thenReturn(wrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(7)).thenReturn(false);
+
+    // Update 1: node 1 holds pv=7, node 2 is plain.
+    TestSemanticsNode root1 = new TestSemanticsNode();
+    root1.id = 0;
+    TestSemanticsNode node1 = new TestSemanticsNode();
+    node1.id = 1;
+    node1.platformViewId = 7;
+    TestSemanticsNode node2 = new TestSemanticsNode();
+    node2.id = 2;
+    root1.addChild(node1);
+    root1.addChild(node2);
+    root1.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    reset(wrapper);
+
+    // Update 2: node 1 drops pv=7 and node 2 adopts pv=7 in the same batch.
+    TestSemanticsNode root2 = new TestSemanticsNode();
+    root2.id = 0;
+    TestSemanticsNode node1Updated = new TestSemanticsNode();
+    node1Updated.id = 1;
+    node1Updated.platformViewId = -1;
+    TestSemanticsNode node2Updated = new TestSemanticsNode();
+    node2Updated.id = 2;
+    node2Updated.platformViewId = 7;
+    root2.addChild(node1Updated);
+    root2.addChild(node2Updated);
+    root2.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    verify(wrapper, never())
+        .setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    verify(wrapper, never()).setAccessibilityDelegate(null);
+  }
+
+  @Test
+  public void itDetachesWrapperWhenPlatformViewIdChangesOnSameNode() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    FlutterMutatorView wrapper1 = new FlutterMutatorView(context);
+    FlutterMutatorView wrapper2 = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper1);
+    when(accessibilityDelegate.getPlatformViewWrapperById(2)).thenReturn(wrapper2);
+    when(accessibilityDelegate.usesVirtualDisplay(anyInt())).thenReturn(false);
+
+    TestSemanticsNode root1 = new TestSemanticsNode();
+    root1.id = 0;
+    TestSemanticsNode node = new TestSemanticsNode();
+    node.id = 1;
+    node.platformViewId = 1;
+    root1.addChild(node);
+    root1.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper1.getImportantForAccessibility());
+    assertNotNull(wrapper1.getAccessibilityDelegate());
+
+    // Same SemanticsNode (id=1) now references platformViewId=2.
+    TestSemanticsNode root2 = new TestSemanticsNode();
+    root2.id = 0;
+    TestSemanticsNode nodeUpdated = new TestSemanticsNode();
+    nodeUpdated.id = 1;
+    nodeUpdated.platformViewId = 2;
+    root2.addChild(nodeUpdated);
+    root2.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper1.getImportantForAccessibility());
+    assertNull(wrapper1.getAccessibilityDelegate());
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper2.getImportantForAccessibility());
+    assertNotNull(wrapper2.getAccessibilityDelegate());
+  }
+
+  @Test
+  public void itReplacesWrapperAndCleansUpPreviousInstanceForSamePlatformViewId() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    FlutterMutatorView oldWrapper = new FlutterMutatorView(context);
+    FlutterMutatorView newWrapper = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(oldWrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode pvNode = new TestSemanticsNode();
+    pvNode.id = 1;
+    pvNode.platformViewId = 1;
+    root.addChild(pvNode);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, oldWrapper.getImportantForAccessibility());
+    assertNotNull(oldWrapper.getAccessibilityDelegate());
+
+    // Controller now returns a new wrapper instance for the same platformViewId.
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(newWrapper);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        oldWrapper.getImportantForAccessibility());
+    assertNull(oldWrapper.getAccessibilityDelegate());
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, newWrapper.getImportantForAccessibility());
+    assertNotNull(newWrapper.getAccessibilityDelegate());
+  }
+
+  @Test
+  public void itPreservesWrapperVisibilityUnderScrollContainer() {
+    Context context = ApplicationProvider.getApplicationContext();
+    FrameLayout hostContainer = new FrameLayout(context);
+    View rootAccessibilityView = new View(context);
+    hostContainer.addView(rootAccessibilityView);
+
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    AccessibilityManager accessibilityManager = mock(AccessibilityManager.class);
+    when(accessibilityManager.isEnabled()).thenReturn(true);
+    when(accessibilityManager.isTouchExplorationEnabled()).thenReturn(true);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            accessibilityManager,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            accessibilityDelegate);
+
+    FlutterMutatorView scrollChildWrapper = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(scrollChildWrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode scrollContainer = new TestSemanticsNode();
+    scrollContainer.id = 1;
+    scrollContainer.addAction(Action.SCROLL_DOWN);
+    scrollContainer.scrollChildren = 2;
+    TestSemanticsNode scrollPv = new TestSemanticsNode();
+    scrollPv.id = 2;
+    scrollPv.platformViewId = 1;
+    scrollContainer.addChild(scrollPv);
+    root.addChild(scrollContainer);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityNodeInfo wrapperInfo = mock(AccessibilityNodeInfo.class);
+    scrollChildWrapper
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(scrollChildWrapper, wrapperInfo);
+    verify(wrapperInfo).setParent(rootAccessibilityView, 1);
+    verify(wrapperInfo, never()).setVisibleToUser(false);
+  }
+
+  @Test
+  public void itUpdatesTraversalAfterDynamicallyAcrossOutOfOrderLazyPlatformViewAttachments() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    when(accessibilityDelegate.usesVirtualDisplay(anyInt())).thenReturn(false);
+    // Neither wrapper exists yet when updateSemantics arrives.
+    when(accessibilityDelegate.getPlatformViewWrapperById(0)).thenReturn(null);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(null);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode pv1 = new TestSemanticsNode();
+    pv1.id = 1;
+    pv1.platformViewId = 0;
+    TestSemanticsNode pv2 = new TestSemanticsNode();
+    pv2.id = 2;
+    pv2.platformViewId = 1;
+    root.addChild(pv1);
+    root.addChild(pv2);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    // Second platform view attaches BEFORE the first.
+    FlutterMutatorView wrapper2 = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper2);
+    accessibilityBridge.onPlatformViewAttached(1);
+
+    AccessibilityNodeInfo infoBeforePv1Attaches = mock(AccessibilityNodeInfo.class);
+    wrapper2
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(wrapper2, infoBeforePv1Attaches);
+    verify(infoBeforePv1Attaches).setTraversalAfter(rootAccessibilityView, 1);
+
+    // First platform view now attaches lazily; without another updateSemantics, wrapper2's
+    // delegate must dynamically resolve traversalAfter to wrapper1.
+    FlutterMutatorView wrapper1 = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(0)).thenReturn(wrapper1);
+    accessibilityBridge.onPlatformViewAttached(0);
+
+    AccessibilityNodeInfo infoAfterPv1Attaches = mock(AccessibilityNodeInfo.class);
+    wrapper2
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(wrapper2, infoAfterPv1Attaches);
+    verify(infoAfterPv1Attaches).setTraversalAfter(wrapper1);
+
+    // If pv1 becomes hidden and was the only preceding sibling, wrapper2 must not set
+    // traversalAfter to the hidden node or wrapper.
+    pv1.addFlag(Flag.IS_HIDDEN);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityNodeInfo infoAfterPv1Hidden = mock(AccessibilityNodeInfo.class);
+    wrapper2
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(wrapper2, infoAfterPv1Hidden);
+    verify(infoAfterPv1Hidden, never()).setTraversalAfter(any(View.class));
+    verify(infoAfterPv1Hidden, never()).setTraversalAfter(any(View.class), anyInt());
+  }
+
+  @Test
+  public void itSkipsHiddenSiblingsInTraversalAfterChainAndRestoresOnUnhide() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityBridge accessibilityBridge =
+        spy(
+            setUpBridge(
+                rootAccessibilityView,
+                /* accessibilityChannel= */ null,
+                /* accessibilityManager= */ null,
+                /* contentResolver= */ null,
+                mock(AccessibilityViewEmbedder.class),
+                accessibilityDelegate));
+
+    FlutterMutatorView hiddenPvWrapper = new FlutterMutatorView(context);
+    FlutterMutatorView visiblePvWrapper = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(hiddenPvWrapper);
+    when(accessibilityDelegate.getPlatformViewWrapperById(2)).thenReturn(visiblePvWrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(anyInt())).thenReturn(false);
+
+    // [Above (1), hidden PV (2), visible PV (3), hidden Flutter child (4), Below (5)].
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode above = new TestSemanticsNode();
+    above.id = 1;
+    above.label = "Above";
+    TestSemanticsNode hiddenPv = new TestSemanticsNode();
+    hiddenPv.id = 2;
+    hiddenPv.platformViewId = 1;
+    hiddenPv.addFlag(Flag.IS_HIDDEN);
+    TestSemanticsNode visiblePv = new TestSemanticsNode();
+    visiblePv.id = 3;
+    visiblePv.platformViewId = 2;
+    TestSemanticsNode hiddenFlutter = new TestSemanticsNode();
+    hiddenFlutter.id = 4;
+    hiddenFlutter.label = "Hidden";
+    hiddenFlutter.addFlag(Flag.IS_HIDDEN);
+    TestSemanticsNode below = new TestSemanticsNode();
+    below.id = 5;
+    below.label = "Below";
+    root.addChild(above);
+    root.addChild(hiddenPv);
+    root.addChild(visiblePv);
+    root.addChild(hiddenFlutter);
+    root.addChild(below);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityNodeInfo visiblePvInfo = mock(AccessibilityNodeInfo.class);
+    visiblePvWrapper
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(visiblePvWrapper, visiblePvInfo);
+    verify(visiblePvInfo).setTraversalAfter(rootAccessibilityView, 1);
+
+    AccessibilityNodeInfo belowInfo = mock(AccessibilityNodeInfo.class);
+    when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 5))
+        .thenReturn(belowInfo);
+    accessibilityBridge.createAccessibilityNodeInfo(5);
+    verify(belowInfo).setTraversalAfter(visiblePvWrapper);
+
+    // Hide Above as well: visible PV is now preceded only by hidden siblings -> no traversalAfter.
+    above.addFlag(Flag.IS_HIDDEN);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityNodeInfo firstVisibleInfo = mock(AccessibilityNodeInfo.class);
+    visiblePvWrapper
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(visiblePvWrapper, firstVisibleInfo);
+    verify(firstVisibleInfo, never()).setTraversalAfter(any(View.class));
+    verify(firstVisibleInfo, never()).setTraversalAfter(any(View.class), anyInt());
+
+    // Unhide all siblings: full chain Above -> hiddenPvWrapper -> visiblePvWrapper -> 4 -> Below.
+    above.flags = 0;
+    hiddenPv.flags = 0;
+    hiddenFlutter.flags = 0;
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityNodeInfo unhiddenPv1Info = mock(AccessibilityNodeInfo.class);
+    hiddenPvWrapper
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(hiddenPvWrapper, unhiddenPv1Info);
+    verify(unhiddenPv1Info).setTraversalAfter(rootAccessibilityView, 1);
+
+    AccessibilityNodeInfo unhiddenPv2Info = mock(AccessibilityNodeInfo.class);
+    visiblePvWrapper
+        .getAccessibilityDelegate()
+        .onInitializeAccessibilityNodeInfo(visiblePvWrapper, unhiddenPv2Info);
+    verify(unhiddenPv2Info).setTraversalAfter(hiddenPvWrapper);
+
+    AccessibilityNodeInfo unhiddenBelowInfo = mock(AccessibilityNodeInfo.class);
+    when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 5))
+        .thenReturn(unhiddenBelowInfo);
+    accessibilityBridge.createAccessibilityNodeInfo(5);
+    verify(unhiddenBelowInfo).setTraversalAfter(rootAccessibilityView, 4);
+
+    // Visible platform view awaiting lazy attachment still preserves the placeholder fallback.
+    when(accessibilityDelegate.getPlatformViewWrapperById(2)).thenReturn(null);
+    TestSemanticsNode lazyRoot = new TestSemanticsNode();
+    lazyRoot.id = 0;
+    TestSemanticsNode lazyAbove = new TestSemanticsNode();
+    lazyAbove.id = 1;
+    lazyAbove.label = "Above";
+    TestSemanticsNode lazyPv = new TestSemanticsNode();
+    lazyPv.id = 3;
+    lazyPv.platformViewId = 2;
+    TestSemanticsNode lazyBelow = new TestSemanticsNode();
+    lazyBelow.id = 5;
+    lazyBelow.label = "Below";
+    lazyRoot.addChild(lazyAbove);
+    lazyRoot.addChild(lazyPv);
+    lazyRoot.addChild(lazyBelow);
+    lazyRoot.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    AccessibilityNodeInfo lazyBelowInfo = mock(AccessibilityNodeInfo.class);
+    when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 5))
+        .thenReturn(lazyBelowInfo);
+    accessibilityBridge.createAccessibilityNodeInfo(5);
+    verify(lazyBelowInfo).setTraversalAfter(rootAccessibilityView, 3);
+    accessibilityBridge.release();
+  }
+
+  @Test
+  public void itDetachesWrapperUnderHiddenAncestorAndKeepsCreateAccessibilityNodeInfoReadOnly() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        spy(
+            setUpBridge(
+                rootAccessibilityView,
+                /* accessibilityChannel= */ null,
+                /* accessibilityManager= */ null,
+                /* contentResolver= */ null,
+                accessibilityViewEmbedder,
+                accessibilityDelegate));
+
+    FlutterMutatorView wrapper = new FlutterMutatorView(context);
+    wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+    // Attach root(0) -> ancestor(1) -> pv(2, pvId=1).
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode ancestor = new TestSemanticsNode();
+    ancestor.id = 1;
+    TestSemanticsNode pvNode = new TestSemanticsNode();
+    pvNode.id = 2;
+    pvNode.platformViewId = 1;
+    ancestor.addChild(pvNode);
+    root.addChild(ancestor);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    assertNotNull(wrapper.getAccessibilityDelegate());
+
+    // Hiding the ancestor detaches the descendant wrapper.
+    ancestor.addFlag(Flag.IS_HIDDEN);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+
+    // Querying createAccessibilityNodeInfo on the hidden ancestor must remain read-only and must
+    // not re-enable the wrapper or attach it as a child.
+    AccessibilityNodeInfo mockAncestorInfo = mock(AccessibilityNodeInfo.class);
+    when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 1))
+        .thenReturn(mockAncestorInfo);
+    accessibilityBridge.createAccessibilityNodeInfo(1);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+    verify(mockAncestorInfo, never()).addChild(wrapper);
+
+    // Unhide, then release(): createAccessibilityNodeInfo after release() must not re-attach.
+    ancestor.flags = 0;
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+
+    accessibilityBridge.release();
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+
+    AccessibilityNodeInfo mockPostReleaseInfo = mock(AccessibilityNodeInfo.class);
+    when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 1))
+        .thenReturn(mockPostReleaseInfo);
+    accessibilityBridge.createAccessibilityNodeInfo(1);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+    verify(mockPostReleaseInfo, never()).addChild(wrapper);
+  }
+
+  @Test
+  public void itIgnoresOnPlatformViewAttachedWhenHiddenAbsentVirtualDisplayOrReleased() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    FlutterMutatorView hiddenNodeWrapper = new FlutterMutatorView(context);
+    hiddenNodeWrapper.setImportantForAccessibility(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    FlutterMutatorView hiddenAncestorWrapper = new FlutterMutatorView(context);
+    hiddenAncestorWrapper.setImportantForAccessibility(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    FlutterMutatorView absentNodeWrapper = new FlutterMutatorView(context);
+    absentNodeWrapper.setImportantForAccessibility(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    FlutterMutatorView vdWrapper = new FlutterMutatorView(context);
+    vdWrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    FlutterMutatorView visibleWrapper = new FlutterMutatorView(context);
+    visibleWrapper.setImportantForAccessibility(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+
+    when(accessibilityDelegate.usesVirtualDisplay(anyInt())).thenReturn(false);
+    when(accessibilityDelegate.usesVirtualDisplay(4)).thenReturn(true);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+
+    TestSemanticsNode hiddenPv = new TestSemanticsNode();
+    hiddenPv.id = 1;
+    hiddenPv.platformViewId = 1;
+    hiddenPv.addFlag(Flag.IS_HIDDEN);
+    root.addChild(hiddenPv);
+
+    TestSemanticsNode hiddenAncestor = new TestSemanticsNode();
+    hiddenAncestor.id = 2;
+    hiddenAncestor.addFlag(Flag.IS_HIDDEN);
+    TestSemanticsNode childOfHiddenAncestor = new TestSemanticsNode();
+    childOfHiddenAncestor.id = 3;
+    childOfHiddenAncestor.platformViewId = 2;
+    hiddenAncestor.addChild(childOfHiddenAncestor);
+    root.addChild(hiddenAncestor);
+
+    TestSemanticsNode vdPv = new TestSemanticsNode();
+    vdPv.id = 4;
+    vdPv.platformViewId = 4;
+    root.addChild(vdPv);
+
+    TestSemanticsNode visiblePv = new TestSemanticsNode();
+    visiblePv.id = 5;
+    visiblePv.platformViewId = 5;
+    root.addChild(visiblePv);
+
+    // Semantics arrive while wrappers are still null.
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(hiddenNodeWrapper);
+    when(accessibilityDelegate.getPlatformViewWrapperById(2)).thenReturn(hiddenAncestorWrapper);
+    when(accessibilityDelegate.getPlatformViewWrapperById(3)).thenReturn(absentNodeWrapper);
+    when(accessibilityDelegate.getPlatformViewWrapperById(4)).thenReturn(vdWrapper);
+    when(accessibilityDelegate.getPlatformViewWrapperById(5)).thenReturn(visibleWrapper);
+
+    // 1. Node itself hidden.
+    accessibilityBridge.onPlatformViewAttached(1);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        hiddenNodeWrapper.getImportantForAccessibility());
+    assertNull(hiddenNodeWrapper.getAccessibilityDelegate());
+
+    // 2. Ancestor hidden.
+    accessibilityBridge.onPlatformViewAttached(2);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        hiddenAncestorWrapper.getImportantForAccessibility());
+    assertNull(hiddenAncestorWrapper.getAccessibilityDelegate());
+
+    // 3. Absent from semantics tree (e.g. ExcludeSemantics).
+    accessibilityBridge.onPlatformViewAttached(3);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        absentNodeWrapper.getImportantForAccessibility());
+    assertNull(absentNodeWrapper.getAccessibilityDelegate());
+
+    // 4. Virtual display platform view.
+    accessibilityBridge.onPlatformViewAttached(4);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        vdWrapper.getImportantForAccessibility());
+    assertNull(vdWrapper.getAccessibilityDelegate());
+
+    // 5. Bridge released before attach arrives.
+    accessibilityBridge.release();
+    accessibilityBridge.onPlatformViewAttached(5);
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        visibleWrapper.getImportantForAccessibility());
+    assertNull(visibleWrapper.getAccessibilityDelegate());
+  }
+
+  @Test
+  public void itDetachesWrapperOnPlatformViewDetached() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        spy(
+            setUpBridge(
+                rootAccessibilityView,
+                /* accessibilityChannel= */ null,
+                /* accessibilityManager= */ null,
+                /* contentResolver= */ null,
+                accessibilityViewEmbedder,
+                accessibilityDelegate));
+
+    FlutterMutatorView wrapper = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode pvNode = new TestSemanticsNode();
+    pvNode.id = 1;
+    pvNode.platformViewId = 1;
+    root.addChild(pvNode);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+    assertNotNull(wrapper.getAccessibilityDelegate());
+
+    accessibilityBridge.onPlatformViewDetached(1, wrapper);
+
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        wrapper.getImportantForAccessibility());
+    assertNull(wrapper.getAccessibilityDelegate());
+
+    // Detached wrapper is no longer linked as a child from createAccessibilityNodeInfo.
+    AccessibilityNodeInfo mockRootInfo = mock(AccessibilityNodeInfo.class);
+    when(accessibilityBridge.obtainAccessibilityNodeInfo(rootAccessibilityView, 0))
+        .thenReturn(mockRootInfo);
+    accessibilityBridge.createAccessibilityNodeInfo(0);
+    verify(mockRootInfo, never()).addChild(wrapper);
+  }
+
+  @Test
+  public void itDoesNotClearNewerBridgeDelegateWhenOlderBridgeReleases() {
+    ActivityController<Activity> activityController =
+        Robolectric.buildActivity(Activity.class).setup();
+    Activity activity = activityController.get();
+    PlatformViewsController pvc = new PlatformViewsController();
+    PlatformViewsController2 pvc2 = new PlatformViewsController2();
+    PlatformViewsControllerDelegator delegator = new PlatformViewsControllerDelegator(pvc, pvc2);
+    FlutterJNI mockJni = mock(FlutterJNI.class);
+    when(mockJni.IsSurfaceControlEnabled()).thenReturn(false);
+    pvc.setFlutterJNI(mockJni);
+    delegator.synchronizeToNativeViewHierarchy(false);
+    pvc.attach(activity, mock(TextureRegistry.class), mock(DartExecutor.class));
+    FlutterView flutterView = new FlutterView(activity);
+    activity.setContentView(flutterView);
+    pvc.attachToView(flutterView);
+
+    pvc.getRegistry()
+        .registerViewFactory(
+            "testType",
+            new PlatformViewFactory(null) {
+              @Override
+              public PlatformView create(Context ctx, int viewId, Object args) {
+                FrameLayout embedded = new FrameLayout(ctx);
+                return new PlatformView() {
+                  @Override
+                  public View getView() {
+                    return embedded;
+                  }
+
+                  @Override
+                  public void dispose() {}
+                };
+              }
+            });
+
+    AccessibilityChannel sharedChannel = mock(AccessibilityChannel.class);
+    View rootView1 = new View(activity);
+    View rootView2 = new View(activity);
+
+    HashMap<Integer, AccessibilityNodeInfo> bridge1NodeInfos = new HashMap<>();
+    AccessibilityBridge bridge1 =
+        setUpBridgeWithNodeInfoOverrides(
+            rootView1, sharedChannel, null, delegator, bridge1NodeInfos);
+    AccessibilityBridge bridge2 = null;
+    try {
+      // Create and attach platform view 0 while Bridge 1 is active.
+      delegator.createForPlatformViewLayer(
+          PlatformViewCreationRequest.createHybridCompositionRequest(
+              0, "testType", View.LAYOUT_DIRECTION_LTR, null));
+      pvc.onDisplayPlatformView(0, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+      View wrapper0 = delegator.getPlatformViewWrapperById(0);
+      assertNotNull(wrapper0);
+
+      TestSemanticsNode root = new TestSemanticsNode();
+      root.id = 0;
+      TestSemanticsNode pvNode0 = new TestSemanticsNode();
+      pvNode0.id = 1;
+      pvNode0.platformViewId = 0;
+      TestSemanticsNode followingNode = new TestSemanticsNode();
+      followingNode.id = 2;
+      followingNode.label = "After";
+      root.addChild(pvNode0);
+      root.addChild(followingNode);
+      root.toUpdate().sendUpdateToBridge(bridge1);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper0.getImportantForAccessibility());
+      View.AccessibilityDelegate bridge1Delegate = wrapper0.getAccessibilityDelegate();
+      assertNotNull(bridge1Delegate);
+
+      // Bridge 2 replaces Bridge 1 on the same shared channel and delegator before Bridge 1 is
+      // released or manually detached.
+      bridge2 =
+          setUpBridge(
+              rootView2,
+              sharedChannel,
+              /* accessibilityManager= */ null,
+              /* contentResolver= */ null,
+              mock(AccessibilityViewEmbedder.class),
+              delegator);
+
+      // Even for an unclaimed wrapper (pv 2) not yet seen by Bridge 2, superseded Bridge 1 must
+      // reject late updateSemantics and onPlatformViewAttached writes.
+      delegator.createForPlatformViewLayer(
+          PlatformViewCreationRequest.createHybridCompositionRequest(
+              2, "testType", View.LAYOUT_DIRECTION_LTR, null));
+      pvc.onDisplayPlatformView(2, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+      View wrapper2 = delegator.getPlatformViewWrapperById(2);
+      assertNotNull(wrapper2);
+      TestSemanticsNode rootWithPv2 = new TestSemanticsNode();
+      rootWithPv2.id = 0;
+      TestSemanticsNode pvNode2 = new TestSemanticsNode();
+      pvNode2.id = 4;
+      pvNode2.platformViewId = 2;
+      rootWithPv2.addChild(pvNode2);
+      rootWithPv2.toUpdate().sendUpdateToBridge(bridge1);
+      bridge1.onPlatformViewAttached(2);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper2.getImportantForAccessibility());
+      assertNull(wrapper2.getAccessibilityDelegate());
+      delegator.dispose(2);
+
+      // Restore root with pv0 + followingNode on Bridge 2 so Bridge 2 claims wrapper0.
+      root.toUpdate().sendUpdateToBridge(bridge2);
+      View.AccessibilityDelegate bridge2Delegate = wrapper0.getAccessibilityDelegate();
+      assertNotNull(bridge2Delegate);
+      assertNotEquals(bridge1Delegate, bridge2Delegate);
+
+      // Late callbacks on superseded Bridge 1 must not overwrite Bridge 2's delegate or ownership.
+      bridge1.onPlatformViewAttached(0);
+      root.toUpdate().sendUpdateToBridge(bridge1);
+      assertSame(bridge2Delegate, wrapper0.getAccessibilityDelegate());
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper0.getImportantForAccessibility());
+
+      // Stale Bridge 1 must neither link wrapper0 as a child nor resolve traversalAfter to it.
+      AccessibilityNodeInfo mockBridge1Root = mock(AccessibilityNodeInfo.class);
+      bridge1NodeInfos.put(0, mockBridge1Root);
+      bridge1.createAccessibilityNodeInfo(0);
+      verify(mockBridge1Root, never()).addChild(wrapper0);
+
+      AccessibilityNodeInfo mockBridge1After = mock(AccessibilityNodeInfo.class);
+      bridge1NodeInfos.put(2, mockBridge1After);
+      bridge1.createAccessibilityNodeInfo(2);
+      verify(mockBridge1After, never()).setTraversalAfter(wrapper0);
+
+      // Direct bridge1.release() (without manually detaching first) must not clear sharedChannel's
+      // handler, detach Bridge 2 from the real controller, or hide wrapper0.
+      bridge1.release();
+      bridge1 = null;
+      verify(sharedChannel, never()).setAccessibilityMessageHandler(null);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper0.getImportantForAccessibility());
+      assertSame(bridge2Delegate, wrapper0.getAccessibilityDelegate());
+
+      // Bridge 2 continues receiving lazy attach and dispose callbacks through the real controller.
+      delegator.createForPlatformViewLayer(
+          PlatformViewCreationRequest.createHybridCompositionRequest(
+              1, "testType", View.LAYOUT_DIRECTION_LTR, null));
+      TestSemanticsNode rootWithPv1 = new TestSemanticsNode();
+      rootWithPv1.id = 0;
+      TestSemanticsNode pvNode0Copy = new TestSemanticsNode();
+      pvNode0Copy.id = 1;
+      pvNode0Copy.platformViewId = 0;
+      TestSemanticsNode pvNode1 = new TestSemanticsNode();
+      pvNode1.id = 3;
+      pvNode1.platformViewId = 1;
+      rootWithPv1.addChild(pvNode0Copy);
+      rootWithPv1.addChild(pvNode1);
+      rootWithPv1.toUpdate().sendUpdateToBridge(bridge2);
+
+      pvc.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+      View wrapper1 = delegator.getPlatformViewWrapperById(1);
+      assertNotNull(wrapper1);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper1.getImportantForAccessibility());
+      assertNotNull(wrapper1.getAccessibilityDelegate());
+
+      delegator.dispose(1);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper1.getImportantForAccessibility());
+      assertNull(wrapper1.getAccessibilityDelegate());
+
+      // Once Bridge 2 releases, cleanup proceeds normally and clears the channel handler.
+      bridge2.release();
+      bridge2 = null;
+      verify(sharedChannel, times(1)).setAccessibilityMessageHandler(null);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper0.getImportantForAccessibility());
+      assertNull(wrapper0.getAccessibilityDelegate());
+    } finally {
+      if (bridge1 != null) {
+        bridge1.release();
+      }
+      if (bridge2 != null) {
+        bridge2.release();
+      }
+      pvc.detachFromView();
+      pvc.detach();
+      activityController.close();
+    }
+  }
+
+  @Test
+  public void itRetiresSupersededBridgeWrappersWhenReplacementHidesOrOmitsPlatformView() {
+    ActivityController<Activity> activityController =
+        Robolectric.buildActivity(Activity.class).setup();
+    Activity activity = activityController.get();
+    FlutterView flutterView = new FlutterView(activity);
+    activity.setContentView(flutterView);
+
+    PlatformViewsController pvc = new PlatformViewsController();
+    PlatformViewsController2 pvc2 = new PlatformViewsController2();
+    PlatformViewsControllerDelegator delegator = new PlatformViewsControllerDelegator(pvc, pvc2);
+    FlutterJNI mockJni = mock(FlutterJNI.class);
+    when(mockJni.IsSurfaceControlEnabled()).thenReturn(false);
+    pvc.setFlutterJNI(mockJni);
+    delegator.synchronizeToNativeViewHierarchy(false);
+    pvc.attach(activity, mock(TextureRegistry.class), mock(DartExecutor.class));
+    pvc.attachToView(flutterView);
+
+    FrameLayout embeddedContainer = new FrameLayout(activity);
+    TextView nativeText = new TextView(activity);
+    nativeText.setText("Native child");
+    embeddedContainer.addView(nativeText);
+    pvc.getRegistry()
+        .registerViewFactory(
+            "retireType",
+            new PlatformViewFactory(null) {
+              @Override
+              public PlatformView create(Context ctx, int viewId, Object args) {
+                return new PlatformView() {
+                  @Override
+                  public View getView() {
+                    return embeddedContainer;
+                  }
+
+                  @Override
+                  public void dispose() {}
+                };
+              }
+            });
+
+    AccessibilityChannel sharedChannel = mock(AccessibilityChannel.class);
+    AccessibilityBridge bridgeA =
+        setUpBridge(
+            new View(activity),
+            sharedChannel,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            delegator);
+    AccessibilityBridge bridgeB = null;
+    AccessibilityBridge bridgeC = null;
+    try {
+      delegator.createForPlatformViewLayer(
+          PlatformViewCreationRequest.createHybridCompositionRequest(
+              0, "retireType", View.LAYOUT_DIRECTION_LTR, null));
+      pvc.onDisplayPlatformView(0, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+      View wrapper = delegator.getPlatformViewWrapperById(0);
+      assertNotNull(wrapper);
+
+      TestSemanticsNode visibleRoot = new TestSemanticsNode();
+      visibleRoot.id = 0;
+      TestSemanticsNode visiblePv = new TestSemanticsNode();
+      visiblePv.id = 1;
+      visiblePv.platformViewId = 0;
+      visibleRoot.addChild(visiblePv);
+
+      // Bridge A exposes wrapper.
+      visibleRoot.toUpdate().sendUpdateToBridge(bridgeA);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      assertNotNull(wrapper.getAccessibilityDelegate());
+      assertTrue(nativeText.isImportantForAccessibility());
+
+      // Case 1: Bridge B replaces Bridge A before bridgeA.release(), and B's first tree marks PV 0
+      // IS_HIDDEN. Wrapper must be retired immediately (not left YES with A's delegate).
+      bridgeB =
+          setUpBridge(
+              new View(activity),
+              sharedChannel,
+              /* accessibilityManager= */ null,
+              /* contentResolver= */ null,
+              mock(AccessibilityViewEmbedder.class),
+              delegator);
+      TestSemanticsNode hiddenRoot = new TestSemanticsNode();
+      hiddenRoot.id = 0;
+      TestSemanticsNode hiddenPv = new TestSemanticsNode();
+      hiddenPv.id = 1;
+      hiddenPv.platformViewId = 0;
+      hiddenPv.addFlag(Flag.IS_HIDDEN);
+      hiddenRoot.addChild(hiddenPv);
+      hiddenRoot.toUpdate().sendUpdateToBridge(bridgeB);
+
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper.getImportantForAccessibility());
+      assertNull(wrapper.getAccessibilityDelegate());
+      assertFalse(nativeText.isImportantForAccessibility());
+
+      // Bridge B then exposes wrapper; delayed bridgeA.release() must not undo B's attachment.
+      visibleRoot.toUpdate().sendUpdateToBridge(bridgeB);
+      View.AccessibilityDelegate bridgeBDelegate = wrapper.getAccessibilityDelegate();
+      assertNotNull(bridgeBDelegate);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      assertTrue(nativeText.isImportantForAccessibility());
+
+      bridgeA.release();
+      bridgeA = null;
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      assertSame(bridgeBDelegate, wrapper.getAccessibilityDelegate());
+      assertTrue(nativeText.isImportantForAccessibility());
+
+      // Case 2: Bridge C replaces Bridge B before bridgeB.release(), and C's first tree omits PV 0
+      // entirely. Wrapper must be retired immediately.
+      bridgeC =
+          setUpBridge(
+              new View(activity),
+              sharedChannel,
+              /* accessibilityManager= */ null,
+              /* contentResolver= */ null,
+              mock(AccessibilityViewEmbedder.class),
+              delegator);
+      TestSemanticsNode emptyRoot = new TestSemanticsNode();
+      emptyRoot.id = 0;
+      emptyRoot.toUpdate().sendUpdateToBridge(bridgeC);
+
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper.getImportantForAccessibility());
+      assertNull(wrapper.getAccessibilityDelegate());
+      assertFalse(nativeText.isImportantForAccessibility());
+
+      // Bridge C then exposes wrapper; delayed bridgeB.release() must not undo C's attachment.
+      visibleRoot.toUpdate().sendUpdateToBridge(bridgeC);
+      View.AccessibilityDelegate bridgeCDelegate = wrapper.getAccessibilityDelegate();
+      assertNotNull(bridgeCDelegate);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      assertTrue(nativeText.isImportantForAccessibility());
+
+      bridgeB.release();
+      bridgeB = null;
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      assertSame(bridgeCDelegate, wrapper.getAccessibilityDelegate());
+      assertTrue(nativeText.isImportantForAccessibility());
+
+      // Releasing active Bridge C retires wrapper cleanly.
+      bridgeC.release();
+      bridgeC = null;
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper.getImportantForAccessibility());
+      assertNull(wrapper.getAccessibilityDelegate());
+      assertFalse(nativeText.isImportantForAccessibility());
+    } finally {
+      if (bridgeA != null) {
+        bridgeA.release();
+      }
+      if (bridgeB != null) {
+        bridgeB.release();
+      }
+      if (bridgeC != null) {
+        bridgeC.release();
+      }
+      pvc.detachFromView();
+      pvc.detach();
+      activityController.close();
+    }
+  }
+
+  @Test
+  public void itPreventsOlderBridgeFromReclaimingWrapperAcrossDistinctDelegates() {
+    Context context = ApplicationProvider.getApplicationContext();
+    PlatformViewsAccessibilityDelegate delegate1 = mock(PlatformViewsAccessibilityDelegate.class);
+    PlatformViewsAccessibilityDelegate delegate2 = mock(PlatformViewsAccessibilityDelegate.class);
+    FlutterMutatorView sharedWrapper = new FlutterMutatorView(context);
+    sharedWrapper.setImportantForAccessibility(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    when(delegate1.getPlatformViewWrapperById(1)).thenReturn(sharedWrapper);
+    when(delegate2.getPlatformViewWrapperById(1)).thenReturn(sharedWrapper);
+    when(delegate1.usesVirtualDisplay(1)).thenReturn(false);
+    when(delegate2.usesVirtualDisplay(1)).thenReturn(false);
+
+    AccessibilityBridge bridge1 =
+        setUpBridge(
+            new View(context),
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            delegate1);
+    AccessibilityBridge bridge2 =
+        setUpBridge(
+            new View(context),
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            delegate2);
+    try {
+      TestSemanticsNode root = new TestSemanticsNode();
+      root.id = 0;
+      TestSemanticsNode pvNode = new TestSemanticsNode();
+      pvNode.id = 1;
+      pvNode.platformViewId = 1;
+      root.addChild(pvNode);
+
+      root.toUpdate().sendUpdateToBridge(bridge1);
+      root.toUpdate().sendUpdateToBridge(bridge2);
+      View.AccessibilityDelegate bridge2Delegate = sharedWrapper.getAccessibilityDelegate();
+      assertNotNull(bridge2Delegate);
+
+      // Older bridge1 must not reclaim sharedWrapper via late updateSemantics or attach.
+      root.toUpdate().sendUpdateToBridge(bridge1);
+      bridge1.onPlatformViewAttached(1);
+      assertSame(bridge2Delegate, sharedWrapper.getAccessibilityDelegate());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, sharedWrapper.getImportantForAccessibility());
+
+      // Even after bridge2 releases, older bridge1 must not resurrect sharedWrapper.
+      bridge2.release();
+      bridge2 = null;
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          sharedWrapper.getImportantForAccessibility());
+      assertNull(sharedWrapper.getAccessibilityDelegate());
+
+      root.toUpdate().sendUpdateToBridge(bridge1);
+      bridge1.onPlatformViewAttached(1);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          sharedWrapper.getImportantForAccessibility());
+      assertNull(sharedWrapper.getAccessibilityDelegate());
+    } finally {
+      bridge1.release();
+      if (bridge2 != null) {
+        bridge2.release();
+      }
+    }
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  public void itUsesTraversalParentNotHitTestParentForOverlayPortalPlatformView() {
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    HashMap<Integer, AccessibilityNodeInfo> nodeInfoOverrides = new HashMap<>();
+    AccessibilityBridge accessibilityBridge =
+        setUpBridgeWithNodeInfoOverrides(
+            rootAccessibilityView, null, null, accessibilityDelegate, nodeInfoOverrides);
+    try {
+      FlutterMutatorView wrapper = new FlutterMutatorView(context);
+      wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+      when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+      when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+      // Case A: T (visible traversal parent, id 1) serialized before H (hidden hit-test parent,
+      // id 2) with dissimilar bounds so boundsInParent distinguishes T from H.
+      TestSemanticsNode rootA = new TestSemanticsNode();
+      rootA.id = 0;
+      TestSemanticsNode traversalParent = new TestSemanticsNode();
+      traversalParent.id = 1;
+      traversalParent.left = 10;
+      traversalParent.top = 20;
+      traversalParent.right = 210;
+      traversalParent.bottom = 220;
+      TestSemanticsNode pvNode = new TestSemanticsNode();
+      pvNode.id = 3;
+      pvNode.platformViewId = 1;
+      TestSemanticsNode graftedVirtual = new TestSemanticsNode();
+      graftedVirtual.id = 4;
+      graftedVirtual.label = "Grafted";
+      graftedVirtual.left = 50;
+      graftedVirtual.top = 80;
+      graftedVirtual.right = 150;
+      graftedVirtual.bottom = 140;
+      traversalParent.addChild(pvNode);
+      traversalParent.addChild(graftedVirtual);
+      traversalParent.traversalChildIdsOverride = Arrays.asList(3, 4);
+      traversalParent.hitTestChildIdsOverride = Collections.emptyList();
+
+      TestSemanticsNode hitTestParent = new TestSemanticsNode();
+      hitTestParent.id = 2;
+      hitTestParent.left = 300;
+      hitTestParent.top = 400;
+      hitTestParent.right = 500;
+      hitTestParent.bottom = 600;
+      hitTestParent.addFlag(Flag.IS_HIDDEN);
+      hitTestParent.traversalChildIdsOverride = Collections.emptyList();
+      hitTestParent.hitTestChildIdsOverride = Arrays.asList(3, 4);
+
+      rootA.addChild(traversalParent);
+      rootA.addChild(hitTestParent);
+      rootA.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      assertNotNull(wrapper.getAccessibilityDelegate());
+      AccessibilityNodeInfo infoA = mock(AccessibilityNodeInfo.class);
+      wrapper.getAccessibilityDelegate().onInitializeAccessibilityNodeInfo(wrapper, infoA);
+      verify(infoA).setParent(rootAccessibilityView, 1);
+
+      AccessibilityNodeInfo virtualInfoA = mock(AccessibilityNodeInfo.class);
+      nodeInfoOverrides.put(4, virtualInfoA);
+      accessibilityBridge.createAccessibilityNodeInfo(4);
+      verify(virtualInfoA).setParent(rootAccessibilityView, 1);
+      verify(virtualInfoA).setBoundsInParent(new Rect(40, 60, 140, 120));
+
+      // Case B: H-only delta refreshes hitTestParent (overwriting parent to H) without touching T.
+      // Both wrapper and grafted virtual node must stay parented to T with T-relative bounds.
+      TestSemanticsNode hitTestDelta = new TestSemanticsNode();
+      hitTestDelta.id = 2;
+      hitTestDelta.left = 300;
+      hitTestDelta.top = 400;
+      hitTestDelta.right = 500;
+      hitTestDelta.bottom = 600;
+      hitTestDelta.addFlag(Flag.IS_HIDDEN);
+      hitTestDelta.traversalChildIdsOverride = Collections.emptyList();
+      hitTestDelta.hitTestChildIdsOverride = Arrays.asList(3, 4);
+      hitTestDelta.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      AccessibilityNodeInfo infoB = mock(AccessibilityNodeInfo.class);
+      wrapper.getAccessibilityDelegate().onInitializeAccessibilityNodeInfo(wrapper, infoB);
+      verify(infoB).setParent(rootAccessibilityView, 1);
+
+      AccessibilityNodeInfo virtualInfoB = mock(AccessibilityNodeInfo.class);
+      nodeInfoOverrides.put(4, virtualInfoB);
+      accessibilityBridge.createAccessibilityNodeInfo(4);
+      verify(virtualInfoB).setParent(rootAccessibilityView, 1);
+      verify(virtualInfoB).setBoundsInParent(new Rect(40, 60, 140, 120));
+
+      // Case C: H listed before T in root's traversal order and buffer.
+      TestSemanticsNode rootC = new TestSemanticsNode();
+      rootC.id = 0;
+      rootC.addChild(hitTestParent);
+      rootC.addChild(traversalParent);
+      rootC.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      AccessibilityNodeInfo infoC = mock(AccessibilityNodeInfo.class);
+      wrapper.getAccessibilityDelegate().onInitializeAccessibilityNodeInfo(wrapper, infoC);
+      verify(infoC).setParent(rootAccessibilityView, 1);
+
+      // Case D: T hidden while H is visible -> wrapper detaches because traversal path is hidden.
+      traversalParent.addFlag(Flag.IS_HIDDEN);
+      hitTestParent.flags = 0;
+      rootC.toUpdate().sendUpdateToBridge(accessibilityBridge);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper.getImportantForAccessibility());
+      assertNull(wrapper.getAccessibilityDelegate());
+
+      // Case E: Unhide T, then drop pv from T's traversal children while keeping it hit-test-only
+      // under H -> wrapper must detach.
+      traversalParent.flags = 0;
+      rootC.toUpdate().sendUpdateToBridge(accessibilityBridge);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+
+      TestSemanticsNode tWithoutPv = new TestSemanticsNode();
+      tWithoutPv.id = 1;
+      tWithoutPv.traversalChildIdsOverride = Collections.emptyList();
+      tWithoutPv.hitTestChildIdsOverride = Collections.emptyList();
+      tWithoutPv.toUpdate().sendUpdateToBridge(accessibilityBridge);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper.getImportantForAccessibility());
+      assertNull(wrapper.getAccessibilityDelegate());
+    } finally {
+      accessibilityBridge.release();
+    }
+  }
+
+  @Test
+  public void itDetachesRemovedIdBeforeAttachingReusedWrapperToNewId() {
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            accessibilityDelegate);
+    try {
+      FlutterMutatorView reusedWrapper = new FlutterMutatorView(context);
+      when(accessibilityDelegate.usesVirtualDisplay(anyInt())).thenReturn(false);
+      when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(reusedWrapper);
+
+      TestSemanticsNode root1 = new TestSemanticsNode();
+      root1.id = 0;
+      TestSemanticsNode parent1 = new TestSemanticsNode();
+      parent1.id = 10;
+      TestSemanticsNode pv1 = new TestSemanticsNode();
+      pv1.id = 1;
+      pv1.platformViewId = 1;
+      parent1.addChild(pv1);
+      root1.addChild(parent1);
+      root1.toUpdate().sendUpdateToBridge(accessibilityBridge);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, reusedWrapper.getImportantForAccessibility());
+
+      // In one update, remove pvId 1 and add pvId 2 reusing the exact same wrapper instance.
+      when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(null);
+      when(accessibilityDelegate.getPlatformViewWrapperById(2)).thenReturn(reusedWrapper);
+      TestSemanticsNode root2 = new TestSemanticsNode();
+      root2.id = 0;
+      TestSemanticsNode parent2 = new TestSemanticsNode();
+      parent2.id = 20;
+      TestSemanticsNode pv2 = new TestSemanticsNode();
+      pv2.id = 2;
+      pv2.platformViewId = 2;
+      parent2.addChild(pv2);
+      root2.addChild(parent2);
+      root2.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, reusedWrapper.getImportantForAccessibility());
+      View.AccessibilityDelegate id2Delegate = reusedWrapper.getAccessibilityDelegate();
+      assertNotNull(id2Delegate);
+      AccessibilityNodeInfo info = mock(AccessibilityNodeInfo.class);
+      id2Delegate.onInitializeAccessibilityNodeInfo(reusedWrapper, info);
+      verify(info).setParent(rootAccessibilityView, 20);
+
+      // A delayed detach for removed ID 1 must not hide or clear the wrapper now owned by ID 2.
+      accessibilityBridge.onPlatformViewDetached(1, reusedWrapper);
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_YES, reusedWrapper.getImportantForAccessibility());
+      assertSame(id2Delegate, reusedWrapper.getAccessibilityDelegate());
+    } finally {
+      accessibilityBridge.release();
+    }
+  }
+
+  @Test
+  public void itManagesHybridCompositionWrapperEndToEndWithRealPlatformViewsController() {
+    ActivityController<Activity> activityController =
+        Robolectric.buildActivity(Activity.class).setup();
+    Activity activity = activityController.get();
+    FlutterView flutterView = new FlutterView(activity);
+    activity.setContentView(flutterView);
+
+    PlatformViewsController pvc = new PlatformViewsController();
+    PlatformViewsController2 pvc2 = new PlatformViewsController2();
+    PlatformViewsControllerDelegator delegator = new PlatformViewsControllerDelegator(pvc, pvc2);
+    FlutterJNI mockJni = mock(FlutterJNI.class);
+    when(mockJni.IsSurfaceControlEnabled()).thenReturn(false);
+    pvc.setFlutterJNI(mockJni);
+    delegator.synchronizeToNativeViewHierarchy(false);
+    pvc.attach(activity, mock(TextureRegistry.class), mock(DartExecutor.class));
+    pvc.attachToView(flutterView);
+
+    FrameLayout embeddedContainer = new FrameLayout(activity);
+    LinearLayout innerLayout = new LinearLayout(activity);
+    TextView textView = new TextView(activity);
+    textView.setText("Native end-to-end");
+    innerLayout.addView(textView);
+    embeddedContainer.addView(innerLayout);
+
+    pvc.getRegistry()
+        .registerViewFactory(
+            "e2eType",
+            new PlatformViewFactory(null) {
+              @Override
+              public PlatformView create(Context ctx, int viewId, Object args) {
+                return new PlatformView() {
+                  @Override
+                  public View getView() {
+                    return embeddedContainer;
+                  }
+
+                  @Override
+                  public void dispose() {}
+                };
+              }
+            });
+
+    HashMap<Integer, AccessibilityNodeInfo> nodeInfoOverrides = new HashMap<>();
+    AccessibilityBridge bridge =
+        setUpBridgeWithNodeInfoOverrides(flutterView, null, null, delegator, nodeInfoOverrides);
+    try {
+      // 1. Create HC platform view (wrapper is lazily initialized on first display).
+      delegator.createForPlatformViewLayer(
+          PlatformViewCreationRequest.createHybridCompositionRequest(
+              0, "e2eType", View.LAYOUT_DIRECTION_LTR, null));
+      assertNull(delegator.getPlatformViewWrapperById(0));
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, embeddedContainer.getImportantForAccessibility());
+
+      // 2. Send semantics before the first frame displays the HC platform view.
+      TestSemanticsNode root = new TestSemanticsNode();
+      root.id = 0;
+      TestSemanticsNode pvNode = new TestSemanticsNode();
+      pvNode.id = 1;
+      pvNode.platformViewId = 0;
+      root.addChild(pvNode);
+      root.toUpdate().sendUpdateToBridge(bridge);
+
+      // 3. First display lazily initializes FlutterMutatorView and notifies the bridge.
+      pvc.onDisplayPlatformView(0, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+      View wrapper = delegator.getPlatformViewWrapperById(0);
+      assertNotNull(wrapper);
+      assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, wrapper.getImportantForAccessibility());
+      assertTrue(wrapper.isImportantForAccessibility());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, embeddedContainer.getImportantForAccessibility());
+      assertTrue(textView.isImportantForAccessibility());
+
+      ArrayList<View> accessibleChildren = new ArrayList<>();
+      wrapper.addChildrenForAccessibility(accessibleChildren);
+      assertEquals(Collections.singletonList(textView), accessibleChildren);
+
+      AccessibilityNodeInfo rootInfo = mock(AccessibilityNodeInfo.class);
+      nodeInfoOverrides.put(0, rootInfo);
+      bridge.createAccessibilityNodeInfo(0);
+      verify(rootInfo).addChild(wrapper);
+      verify(rootInfo, never()).addChild(embeddedContainer);
+
+      AccessibilityNodeInfo wrapperInfo = mock(AccessibilityNodeInfo.class);
+      wrapper.getAccessibilityDelegate().onInitializeAccessibilityNodeInfo(wrapper, wrapperInfo);
+      verify(wrapperInfo).setParent(flutterView, 0);
+
+      // 4. Dispose detaches wrapper and clears delegate without mutating embeddedContainer.
+      delegator.dispose(0);
+      assertNull(delegator.getPlatformViewWrapperById(0));
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+          wrapper.getImportantForAccessibility());
+      assertNull(wrapper.getAccessibilityDelegate());
+      assertEquals(
+          View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, embeddedContainer.getImportantForAccessibility());
+    } finally {
+      bridge.release();
+      pvc.detachFromView();
+      pvc.detach();
+      activityController.close();
+    }
+  }
+
+  @Test
+  public void itDetachesOnlyMatchingWrapperEvenAfterPlatformViewLookupIsCleared() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            accessibilityDelegate);
+
+    FlutterMutatorView liveWrapper = new FlutterMutatorView(context);
+    FlutterMutatorView unrelatedWrapper = new FlutterMutatorView(context);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(liveWrapper);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode pvNode = new TestSemanticsNode();
+    pvNode.id = 1;
+    pvNode.platformViewId = 1;
+    root.addChild(pvNode);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    // Detaching a different wrapper instance for the same ID leaves the live wrapper attached.
+    accessibilityBridge.onPlatformViewDetached(1, unrelatedWrapper);
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, liveWrapper.getImportantForAccessibility());
+    assertNotNull(liveWrapper.getAccessibilityDelegate());
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        unrelatedWrapper.getImportantForAccessibility());
+
+    // Simulate PlatformViewsController2#dispose having already removed platformViews(1), so a
+    // delegator fallback returns null for getPlatformViewById(1) and true for
+    // usesVirtualDisplay(1). Passing liveWrapper still releases it cleanly.
+    when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(null);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(true);
+    accessibilityBridge.onPlatformViewDetached(1, liveWrapper);
+
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        liveWrapper.getImportantForAccessibility());
+    assertNull(liveWrapper.getAccessibilityDelegate());
+  }
+
+  @Test
+  public void itIgnoresDuplicateOnPlatformViewAttachedAndRedundantImportanceWrites() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    AccessibilityManager accessibilityManager = mock(AccessibilityManager.class);
+    when(accessibilityManager.isEnabled()).thenReturn(true);
+
+    View rootAccessibilityView = mock(View.class);
+    ViewParent mockParent = mock(ViewParent.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    when(rootAccessibilityView.getContext()).thenReturn(context);
+    when(rootAccessibilityView.getParent()).thenReturn(mockParent);
+
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            accessibilityManager,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            accessibilityDelegate);
+
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(null);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode pvNode = new TestSemanticsNode();
+    pvNode.id = 1;
+    pvNode.platformViewId = 1;
+    root.addChild(pvNode);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    reset(mockParent);
+
+    FlutterMutatorView wrapper = spy(new FlutterMutatorView(context));
+    wrapper.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(wrapper);
+    reset(wrapper);
+
+    // First attach enables the wrapper and sends one subtree content-changed event.
+    accessibilityBridge.onPlatformViewAttached(1);
+    verify(wrapper, times(1)).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+    verify(mockParent, times(1))
+        .requestSendAccessibilityEvent(eq(rootAccessibilityView), any(AccessibilityEvent.class));
+
+    // Duplicate attach is a no-op (no extra importance write or subtree event).
+    accessibilityBridge.onPlatformViewAttached(1);
+    verify(wrapper, times(1)).setImportantForAccessibility(anyInt());
+    verify(mockParent, times(1))
+        .requestSendAccessibilityEvent(eq(rootAccessibilityView), any(AccessibilityEvent.class));
+
+    // Subsequent identical updateSemantics does not redundantly rewrite importance.
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+    verify(wrapper, times(1)).setImportantForAccessibility(anyInt());
+  }
+
+  @Test
+  public void itPreservesPluginDelegateWhenDefaultWrapperFallbackReturnsEmbeddedView() {
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    FrameLayout embeddedView = new FrameLayout(context);
+    View.AccessibilityDelegate pluginDelegate = new View.AccessibilityDelegate();
+    embeddedView.setAccessibilityDelegate(pluginDelegate);
+
+    // Custom implementer that relies on the interface default getPlatformViewWrapperById()
+    // returning getPlatformViewById().
+    PlatformViewsAccessibilityDelegate customDelegate =
+        new PlatformViewsAccessibilityDelegate() {
+          @Override
+          public View getPlatformViewById(int viewId) {
+            return viewId == 1 ? embeddedView : null;
+          }
+
+          @Override
+          public boolean usesVirtualDisplay(int id) {
+            return false;
+          }
+
+          @Override
+          public void attachAccessibilityBridge(AccessibilityBridge accessibilityBridge) {}
+
+          @Override
+          public void detachAccessibilityBridge() {}
+        };
+
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            mock(AccessibilityViewEmbedder.class),
+            customDelegate);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode pvNode = new TestSemanticsNode();
+    pvNode.id = 1;
+    pvNode.platformViewId = 1;
+    root.addChild(pvNode);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, embeddedView.getImportantForAccessibility());
+    assertSame(pluginDelegate, embeddedView.getAccessibilityDelegate());
+
+    // Removing the node disables importance without clobbering the plugin's delegate.
+    TestSemanticsNode emptyRoot = new TestSemanticsNode();
+    emptyRoot.id = 0;
+    emptyRoot.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    assertEquals(
+        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+        embeddedView.getImportantForAccessibility());
+    assertSame(pluginDelegate, embeddedView.getAccessibilityDelegate());
+  }
+
+  @Test
+  public void itDoesNotMutateVirtualDisplayEmbeddedViewOnAttachOrRemoval() {
+    PlatformViewsAccessibilityDelegate accessibilityDelegate =
+        mock(PlatformViewsAccessibilityDelegate.class);
+    Context context = ApplicationProvider.getApplicationContext();
+    View rootAccessibilityView = new View(context);
+    AccessibilityViewEmbedder accessibilityViewEmbedder = mock(AccessibilityViewEmbedder.class);
+    AccessibilityBridge accessibilityBridge =
+        setUpBridge(
+            rootAccessibilityView,
+            /* accessibilityChannel= */ null,
+            /* accessibilityManager= */ null,
+            /* contentResolver= */ null,
+            accessibilityViewEmbedder,
+            accessibilityDelegate);
+
+    View vdEmbeddedView = mock(View.class);
+    when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(vdEmbeddedView);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(null);
+    when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(true);
+
+    TestSemanticsNode root = new TestSemanticsNode();
+    root.id = 0;
+    TestSemanticsNode vdNode = new TestSemanticsNode();
+    vdNode.id = 1;
+    vdNode.platformViewId = 1;
+    root.addChild(vdNode);
+    root.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    TestSemanticsNode emptyRoot = new TestSemanticsNode();
+    emptyRoot.id = 0;
+    emptyRoot.toUpdate().sendUpdateToBridge(accessibilityBridge);
+
+    accessibilityBridge.reset();
+    accessibilityBridge.release();
+
+    verify(vdEmbeddedView, never()).setImportantForAccessibility(anyInt());
+    verify(vdEmbeddedView, never()).setAccessibilityDelegate(any());
   }
 
   @Test
@@ -2366,6 +4447,7 @@ public class AccessibilityBridgeTest {
 
     when(accessibilityDelegate.usesVirtualDisplay(1)).thenReturn(false);
     when(accessibilityDelegate.getPlatformViewById(1)).thenReturn(null);
+    when(accessibilityDelegate.getPlatformViewWrapperById(1)).thenReturn(null);
 
     TestSemanticsUpdate testSemanticsUpdate = root.toUpdate();
     testSemanticsUpdate.sendUpdateToBridge(accessibilityBridge);
@@ -3415,6 +5497,29 @@ public class AccessibilityBridgeTest {
         platformViewsAccessibilityDelegate);
   }
 
+  AccessibilityBridge setUpBridgeWithNodeInfoOverrides(
+      View rootAccessibilityView,
+      @Nullable AccessibilityChannel accessibilityChannel,
+      @Nullable AccessibilityManager accessibilityManager,
+      PlatformViewsAccessibilityDelegate platformViewsAccessibilityDelegate,
+      HashMap<Integer, AccessibilityNodeInfo> nodeInfoOverrides) {
+    return new AccessibilityBridge(
+        rootAccessibilityView,
+        accessibilityChannel != null ? accessibilityChannel : mock(AccessibilityChannel.class),
+        accessibilityManager != null ? accessibilityManager : mock(AccessibilityManager.class),
+        mock(ContentResolver.class),
+        mock(AccessibilityViewEmbedder.class),
+        platformViewsAccessibilityDelegate) {
+      @Override
+      public AccessibilityNodeInfo obtainAccessibilityNodeInfo(View rootView, int virtualViewId) {
+        AccessibilityNodeInfo override = nodeInfoOverrides.get(virtualViewId);
+        return override != null
+            ? override
+            : super.obtainAccessibilityNodeInfo(rootView, virtualViewId);
+      }
+    };
+  }
+
   @Config(sdk = API_LEVELS.API_36)
   @TargetApi(API_LEVELS.API_36)
   @SuppressWarnings("deprecation")
@@ -3586,6 +5691,8 @@ public class AccessibilityBridgeTest {
 
     final List<TestSemanticsNode> children = new ArrayList<TestSemanticsNode>();
     final List<Integer> phantomChildIds = new ArrayList<Integer>();
+    @Nullable List<Integer> traversalChildIdsOverride;
+    @Nullable List<Integer> hitTestChildIdsOverride;
 
     public void addChild(TestSemanticsNode child) {
       children.add(child);
@@ -3594,7 +5701,7 @@ public class AccessibilityBridgeTest {
 
     TestSemanticsUpdate toUpdate() {
       ArrayList<String> strings = new ArrayList<String>();
-      ByteBuffer bytes = ByteBuffer.allocate(1000);
+      ByteBuffer bytes = ByteBuffer.allocate(4096);
       ArrayList<ByteBuffer> stringAttributeArgs = new ArrayList<ByteBuffer>();
       addToBuffer(bytes, strings, stringAttributeArgs);
       bytes.flip();
@@ -3677,20 +5784,34 @@ public class AccessibilityBridgeTest {
         bytes.putFloat(hitTestTransform[i]);
       }
       // children in traversal order.
-      bytes.putInt(children.size() + phantomChildIds.size());
-      for (TestSemanticsNode node : children) {
-        bytes.putInt(node.id);
-      }
-      for (int phantomId : phantomChildIds) {
-        bytes.putInt(phantomId);
+      if (traversalChildIdsOverride != null) {
+        bytes.putInt(traversalChildIdsOverride.size());
+        for (int childId : traversalChildIdsOverride) {
+          bytes.putInt(childId);
+        }
+      } else {
+        bytes.putInt(children.size() + phantomChildIds.size());
+        for (TestSemanticsNode node : children) {
+          bytes.putInt(node.id);
+        }
+        for (int phantomId : phantomChildIds) {
+          bytes.putInt(phantomId);
+        }
       }
       // children in hit test order.
-      bytes.putInt(children.size() + phantomChildIds.size());
-      for (TestSemanticsNode node : children) {
-        bytes.putInt(node.id);
-      }
-      for (int phantomId : phantomChildIds) {
-        bytes.putInt(phantomId);
+      if (hitTestChildIdsOverride != null) {
+        bytes.putInt(hitTestChildIdsOverride.size());
+        for (int childId : hitTestChildIdsOverride) {
+          bytes.putInt(childId);
+        }
+      } else {
+        bytes.putInt(children.size() + phantomChildIds.size());
+        for (TestSemanticsNode node : children) {
+          bytes.putInt(node.id);
+        }
+        for (int phantomId : phantomChildIds) {
+          bytes.putInt(phantomId);
+        }
       }
       // custom actions
       bytes.putInt(0);
