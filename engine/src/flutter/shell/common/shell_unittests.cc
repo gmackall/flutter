@@ -5,6 +5,7 @@
 #define FML_USED_ON_EMBEDDER
 
 #include <algorithm>
+#include <cstdlib>
 #include <ctime>
 #include <future>
 #include <memory>
@@ -29,10 +30,12 @@
 #include "flutter/flow/layers/transform_layer.h"
 #include "flutter/fml/backtrace.h"
 #include "flutter/fml/command_line.h"
+#include "flutter/fml/make_copyable.h"
 #include "flutter/fml/message_loop.h"
 #include "flutter/fml/message_loop_impl.h"
 #include "flutter/fml/synchronization/count_down_latch.h"
 #include "flutter/fml/synchronization/waitable_event.h"
+#include "flutter/runtime/dart_service_isolate.h"
 #include "flutter/runtime/dart_vm.h"
 #include "flutter/shell/common/platform_view.h"
 #include "flutter/shell/common/rasterizer.h"
@@ -51,6 +54,7 @@
 #include "impeller/renderer/pipeline_library.h"
 #include "impeller/renderer/testing/mocks.h"
 #include "lib/ui/semantics/semantics_node.h"
+#include "third_party/dart/runtime/include/dart_tools_api.h"
 #include "third_party/rapidjson/include/rapidjson/writer.h"
 #include "third_party/skia/include/codec/SkCodecAnimation.h"
 #include "third_party/skia/include/gpu/ganesh/mock/GrMockTypes.h"
@@ -5446,9 +5450,9 @@ class ObservingTaskRunner final : public fml::TaskRunner {
     fml::closure callback;
     {
       std::scoped_lock lock(mutex_);
-      if (on_post_ && source_runner_ &&
-          source_runner_->RunsTasksOnCurrentThread()) {
-        callback = std::move(on_post_);
+      if (on_post_ &&
+          (!source_runner_ || source_runner_->RunsTasksOnCurrentThread())) {
+        callback = std::exchange(on_post_, nullptr);
       }
     }
     if (callback) {
@@ -6297,6 +6301,765 @@ TEST_F(ShellTest, VulkanContextReleasedWhileChildIsolateOutlivesShell) {
   EXPECT_EQ(called->size(), calls_after_shell_destroy);
 }
 #endif  // IMPELLER_SUPPORTS_RENDERING && IMPELLER_ENABLE_VULKAN
+
+namespace {
+
+struct FreeDeleter {
+  void operator()(void* ptr) const { std::free(ptr); }
+};
+
+bool InvokeVmServiceMethod(std::string request, rapidjson::Document* response) {
+  uint8_t* raw_response_json = nullptr;
+  intptr_t response_json_length = 0;
+  char* raw_error = nullptr;
+  const bool ok = Dart_InvokeVMServiceMethod(
+      reinterpret_cast<uint8_t*>(request.data()), request.size(),
+      &raw_response_json, &response_json_length, &raw_error);
+  std::unique_ptr<uint8_t, FreeDeleter> response_json(raw_response_json);
+  std::unique_ptr<char, FreeDeleter> error(raw_error);
+  if (!ok || !response_json) {
+    return false;
+  }
+  response->Parse(reinterpret_cast<const char*>(response_json.get()),
+                  response_json_length);
+  return !response->HasParseError() && response->IsObject();
+}
+
+std::string FindServiceIsolateId() {
+  rapidjson::Document vm_response;
+  if (!InvokeVmServiceMethod(R"({"jsonrpc":"2.0","id":"1","method":"getVM"})",
+                             &vm_response) ||
+      !vm_response.HasMember("result") || !vm_response["result"].IsObject()) {
+    return "";
+  }
+  const auto& vm_result = vm_response["result"];
+  if (!vm_result.HasMember("systemIsolates") ||
+      !vm_result["systemIsolates"].IsArray()) {
+    return "";
+  }
+  for (const auto& isolate_ref : vm_result["systemIsolates"].GetArray()) {
+    if (isolate_ref.IsObject() && isolate_ref.HasMember("name") &&
+        isolate_ref["name"].IsString() &&
+        std::string_view(isolate_ref["name"].GetString()) ==
+            DART_VM_SERVICE_ISOLATE_NAME &&
+        isolate_ref.HasMember("id") && isolate_ref["id"].IsString()) {
+      return isolate_ref["id"].GetString();
+    }
+  }
+  return "";
+}
+
+bool WaitUntilHasActivePlatformWaiter(const TaskRunners& task_runners) {
+  const auto& preemptor = task_runners.GetPlatformWaitPreemptor();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!preemptor->HasActiveWaiters()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+// Heap-owned state shared by value across platform/raster/service worker
+// lambdas so even a double-timeout failure cannot unwind stack locals while
+// fixture threads are still running.
+struct ShellPreemptionTestState {
+  explicit ShellPreemptionTestState(TaskRunners runners)
+      : task_runners(std::move(runners)) {}
+
+  TaskRunners task_runners;
+  fml::AutoResetWaitableEvent platform_occupied;
+  fml::AutoResetWaitableEvent platform_done;
+  fml::AutoResetWaitableEvent raster_done;
+  std::atomic<bool> platform_task_ran{false};
+  std::atomic<PlatformWaitResult> wait_result{PlatformWaitResult::kCompleted};
+  std::unique_ptr<Shell> shell;
+  std::unique_ptr<Shell> extra_shell;
+};
+
+struct PreemptionWaitOutcome {
+  bool platform_completed = false;
+  bool raster_completed = false;
+};
+
+PreemptionWaitOutcome WaitForPlatformAndRasterPreemption(
+    const std::shared_ptr<ShellPreemptionTestState>& state,
+    const char* failure_message) {
+  PreemptionWaitOutcome outcome;
+  const auto preemptor = state->task_runners.GetPlatformWaitPreemptor();
+  ScopedPlatformBlockingWait rescue;
+  outcome.platform_completed =
+      !state->platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  if (!outcome.platform_completed) {
+    ADD_FAILURE() << failure_message;
+    rescue = preemptor->EnterBlockingWait();
+    outcome.platform_completed =
+        !state->platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+    EXPECT_TRUE(outcome.platform_completed);
+  }
+  outcome.raster_completed =
+      !state->raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  if (!outcome.raster_completed && !rescue.IsActive()) {
+    ADD_FAILURE() << "Raster task did not complete before timeout.";
+    rescue = preemptor->EnterBlockingWait();
+    outcome.raster_completed =
+        !state->raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  }
+  EXPECT_TRUE(outcome.raster_completed);
+  if (outcome.raster_completed) {
+    EXPECT_EQ(state->wait_result.load(std::memory_order_acquire),
+              PlatformWaitResult::kPreempted);
+    EXPECT_FALSE(state->platform_task_ran.load(std::memory_order_acquire));
+  }
+  return outcome;
+}
+
+struct ServiceProtocolPreemptionState {
+  ServiceProtocolPreemptionState(
+      TaskRunners runners,
+      fml::RefPtr<ObservingTaskRunner> observing_raster_in)
+      : task_runners(std::move(runners)),
+        observing_raster(std::move(observing_raster_in)) {}
+
+  TaskRunners task_runners;
+  fml::RefPtr<ObservingTaskRunner> observing_raster;
+  fml::AutoResetWaitableEvent platform_ready;
+  fml::AutoResetWaitableEvent service_holding_mutex;
+  fml::AutoResetWaitableEvent platform_done;
+  fml::AutoResetWaitableEvent service_done;
+  fml::AutoResetWaitableEvent raster_done;
+  std::atomic<bool> platform_task_ran{false};
+  std::atomic<PlatformWaitResult> wait_result{PlatformWaitResult::kCompleted};
+  rapidjson::Document service_response;
+  std::unique_ptr<Shell> shell1;
+  std::unique_ptr<Shell> shell2;
+};
+
+}  // namespace
+
+TEST_F(ShellTest, OnPlatformViewDestroyedPreemptsRasterToPlatformWait) {
+  Settings settings = CreateSettingsForFixture();
+  TaskRunners task_runners = GetTaskRunnersForFixture();
+  auto state = std::make_shared<ShellPreemptionTestState>(task_runners);
+  state->shell = CreateShell(settings, task_runners);
+  ASSERT_NE(state->shell, nullptr);
+  PlatformViewNotifyCreated(state->shell.get());
+
+  task_runners.GetPlatformTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_occupied.Signal();
+    EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(state->task_runners));
+    state->shell->GetPlatformView()->NotifyDestroyed();
+  });
+  EXPECT_FALSE(
+      state->platform_occupied.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+
+  const auto outcome = WaitForPlatformAndRasterPreemption(
+      state,
+      "Deadlock: Shell::OnPlatformViewDestroyed did not preempt "
+      "raster-to-platform wait.");
+  if (outcome.platform_completed && outcome.raster_completed) {
+    DestroyShell(std::move(state->shell), task_runners);
+  }
+}
+
+TEST_F(ShellTest, ScreenshotPreemptsRasterToPlatformWait) {
+  Settings settings = CreateSettingsForFixture();
+  TaskRunners task_runners = GetTaskRunnersForFixture();
+  auto state = std::make_shared<ShellPreemptionTestState>(task_runners);
+  state->shell = CreateShell(settings, task_runners);
+  ASSERT_NE(state->shell, nullptr);
+  PlatformViewNotifyCreated(state->shell.get());
+
+  task_runners.GetPlatformTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_occupied.Signal();
+    EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(state->task_runners));
+    (void)state->shell->Screenshot(
+        Rasterizer::ScreenshotType::UncompressedImage, false);
+  });
+  EXPECT_FALSE(
+      state->platform_occupied.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+
+  const auto outcome = WaitForPlatformAndRasterPreemption(
+      state,
+      "Deadlock: Shell::Screenshot did not preempt raster-to-platform wait.");
+  if (outcome.platform_completed && outcome.raster_completed) {
+    DestroyShell(std::move(state->shell), task_runners);
+  }
+}
+
+TEST_F(ShellTest, DestroyShellPreemptsRasterToPlatformWait) {
+  Settings settings = CreateSettingsForFixture();
+  TaskRunners task_runners = GetTaskRunnersForFixture();
+  auto state = std::make_shared<ShellPreemptionTestState>(task_runners);
+  state->shell = CreateShell(settings, task_runners);
+  ASSERT_NE(state->shell, nullptr);
+
+  task_runners.GetPlatformTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_occupied.Signal();
+    EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(state->task_runners));
+    state->shell.reset();
+  });
+  EXPECT_FALSE(
+      state->platform_occupied.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+
+  (void)WaitForPlatformAndRasterPreemption(
+      state,
+      "Deadlock: Shell::~Shell did not preempt raster-to-platform wait.");
+}
+
+TEST_F(ShellTest, SetGpuAvailabilityPreemptsRasterHoldingSyncSwitch) {
+  Settings settings = CreateSettingsForFixture();
+  TaskRunners task_runners = GetTaskRunnersForFixture();
+  auto state = std::make_shared<ShellPreemptionTestState>(task_runners);
+  state->shell = CreateShell(settings, task_runners);
+  ASSERT_NE(state->shell, nullptr);
+  PlatformViewNotifyCreated(state->shell.get());
+
+  task_runners.GetPlatformTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_occupied.Signal();
+    EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(state->task_runners));
+    // Acquires the SyncSwitch write lock while the raster thread holds the
+    // read lock and waits on the platform thread.
+    state->shell->SetGpuAvailability(GpuAvailability::kUnavailable);
+  });
+  EXPECT_FALSE(
+      state->platform_occupied.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  auto gpu_switch = state->shell->GetIsGpuDisabledSyncSwitch();
+  task_runners.GetRasterTaskRunner()->PostTask([state, gpu_switch]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    gpu_switch->Execute(fml::SyncSwitch::Handlers().SetIfFalse([state]() {
+      state->wait_result.store(
+          state->task_runners.RunOnPlatformThreadWithPreemption(
+              [state]() {
+                state->platform_task_ran.store(true, std::memory_order_release);
+              },
+              PlatformWaitPreemptionAction::kCancelTask),
+          std::memory_order_release);
+    }));
+  });
+
+  const auto outcome = WaitForPlatformAndRasterPreemption(
+      state,
+      "Deadlock: Shell::SetGpuAvailability did not preempt raster-to-platform "
+      "wait.");
+  if (outcome.platform_completed && outcome.raster_completed) {
+    PostSync(task_runners.GetPlatformTaskRunner(), [state]() {
+      state->shell->SetGpuAvailability(GpuAvailability::kAvailable);
+    });
+    DestroyShell(std::move(state->shell), task_runners);
+  }
+}
+
+TEST_F(ShellTest, SpawnPreemptsParentRasterToPlatformWait) {
+  Settings settings = CreateSettingsForFixture();
+  TaskRunners task_runners = GetTaskRunnersForFixture();
+  auto state = std::make_shared<ShellPreemptionTestState>(task_runners);
+  state->shell = CreateShell(settings, task_runners);
+  ASSERT_NE(state->shell, nullptr);
+
+  auto configuration = RunConfiguration::InferFromSettings(settings);
+  configuration.SetEntrypoint("emptyMain");
+  RunEngine(state->shell.get(), std::move(configuration));
+
+  task_runners.GetPlatformTaskRunner()->PostTask([state, settings]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_occupied.Signal();
+    EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(state->task_runners));
+    auto spawn_config = RunConfiguration::InferFromSettings(settings);
+    spawn_config.SetEntrypoint("emptyMain");
+    state->extra_shell = state->shell->Spawn(
+        std::move(spawn_config), "",
+        [](Shell& s) {
+          return std::make_unique<PlatformView>(s, s.GetTaskRunners());
+        },
+        [](Shell& s) { return std::make_unique<Rasterizer>(s); });
+  });
+  EXPECT_FALSE(
+      state->platform_occupied.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+
+  const auto outcome = WaitForPlatformAndRasterPreemption(
+      state,
+      "Deadlock: Shell::Spawn did not preempt parent raster-to-platform wait.");
+  if (outcome.platform_completed && outcome.raster_completed) {
+    EXPECT_NE(state->extra_shell, nullptr);
+    if (state->extra_shell) {
+      DestroyShell(std::move(state->extra_shell), task_runners);
+    }
+    DestroyShell(std::move(state->shell), task_runners);
+  }
+}
+
+TEST_F(ShellTest,
+       ServiceProtocolRemoveHandlerPreemptsThreeThreadCycleWithRaster) {
+  FLUTTER_GTEST_SKIP_RELEASE();
+#if defined(OS_FUCHSIA)
+  GTEST_SKIP() << "VM service snapshot dill is not bundled on Fuchsia.";
+#endif
+  fml::AutoResetWaitableEvent server_ready_latch;
+  std::atomic<bool> notified{false};
+  auto callback_handle =
+      DartServiceIsolate::AddServerStatusCallback([&](const std::string& uri) {
+        if (!uri.empty() && !notified.exchange(true)) {
+          server_ready_latch.Signal();
+        }
+      });
+  ASSERT_NE(callback_handle, 0);
+  fml::ScopedCleanupClosure remove_callback([callback_handle]() {
+    EXPECT_TRUE(
+        DartServiceIsolate::RemoveServerStatusCallback(callback_handle));
+  });
+
+  Settings settings = CreateSettingsForFixture();
+  settings.enable_vm_service = true;
+  settings.vm_service_port = 0;
+  settings.vm_service_host = "127.0.0.1";
+  settings.enable_service_port_fallback = true;
+  // Keep DartVM alive until service_thread joins cleanly.
+  DartVMRef vm_ref = DartVMRef::Create(settings);
+  ASSERT_TRUE(vm_ref);
+  ASSERT_FALSE(
+      server_ready_latch.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  const std::string service_isolate_id = FindServiceIsolateId();
+  ASSERT_FALSE(service_isolate_id.empty());
+
+  TaskRunners base_runners = GetTaskRunnersForFixture();
+  auto observing_raster =
+      ObservingTaskRunner::Create(base_runners.GetRasterTaskRunner());
+  TaskRunners task_runners("service_protocol_remove",
+                           base_runners.GetPlatformTaskRunner(),
+                           observing_raster, base_runners.GetUITaskRunner(),
+                           base_runners.GetIOTaskRunner());
+
+  auto state = std::make_shared<ServiceProtocolPreemptionState>(
+      task_runners, observing_raster);
+  state->shell1 = CreateShell({
+      .settings = settings,
+      .task_runners = task_runners,
+      .platform_view_create_callback =
+          [](Shell& s) {
+            return std::make_unique<PlatformView>(s, s.GetTaskRunners());
+          },
+  });
+  ASSERT_NE(state->shell1, nullptr);
+  auto preemptor = task_runners.GetPlatformWaitPreemptor();
+
+  auto configuration = RunConfiguration::InferFromSettings(settings);
+  configuration.SetEntrypoint("emptyMain");
+  RunEngine(state->shell1.get(), std::move(configuration));
+  // Ensure OnRootIsolateCreated's AddHandler task has completed on platform.
+  PostSync(task_runners.GetPlatformTaskRunner(), []() {});
+
+  fml::Thread service_thread("service_protocol");
+  fml::ScopedCleanupClosure cleanup([state]() {
+    state->observing_raster->SetOnPostFromSourceRunner(nullptr, nullptr);
+    state->service_holding_mutex.Signal();
+  });
+
+  task_runners.GetPlatformTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_ready.Signal();
+    EXPECT_FALSE(state->service_holding_mutex.WaitWithTimeout(
+        fml::TimeDelta::FromSeconds(5)));
+    // Shell::~Shell() acquires ServiceProtocol::handlers_mutex_ exclusively in
+    // RemoveHandler(this) before waiting on any thread latches.
+    state->shell1.reset();
+  });
+  EXPECT_FALSE(
+      state->platform_ready.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+  EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(task_runners));
+
+  // Signal the exact instant ServiceProtocol::HandleMessage posts
+  // _flutter.screenshot to the raster runner while holding handlers_mutex_
+  // shared.
+  observing_raster->SetOnPostFromSourceRunner(
+      nullptr, [state]() { state->service_holding_mutex.Signal(); });
+
+  const std::string screenshot_request =
+      R"({"jsonrpc":"2.0","id":"2","method":"_flutter.screenshot","params":{"isolateId":")" +
+      service_isolate_id + R"("}})";
+  service_thread.GetTaskRunner()->PostTask([state, screenshot_request]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->service_done.Signal(); });
+    (void)InvokeVmServiceMethod(screenshot_request, &state->service_response);
+  });
+
+  ScopedPlatformBlockingWait rescue;
+  bool platform_completed =
+      !state->platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  if (!platform_completed) {
+    ADD_FAILURE() << "Deadlock: Shell::~Shell RemoveHandler did not preempt "
+                     "3-thread ServiceProtocol <-> Raster <-> Platform cycle.";
+    rescue = preemptor->EnterBlockingWait();
+    platform_completed =
+        !state->platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+    EXPECT_TRUE(platform_completed);
+  }
+  bool service_completed =
+      !state->service_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  if (!service_completed && !rescue.IsActive()) {
+    ADD_FAILURE() << "Service protocol call did not finish before timeout.";
+    rescue = preemptor->EnterBlockingWait();
+    service_completed =
+        !state->service_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  }
+  EXPECT_TRUE(service_completed);
+  const bool raster_completed =
+      !state->raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  EXPECT_TRUE(raster_completed);
+  if (raster_completed) {
+    EXPECT_EQ(state->wait_result.load(std::memory_order_acquire),
+              PlatformWaitResult::kPreempted);
+    EXPECT_FALSE(state->platform_task_ran.load(std::memory_order_acquire));
+  }
+}
+
+TEST_F(ShellTest, ServiceProtocolAddHandlerPreemptsThreeThreadCycleWithRaster) {
+  FLUTTER_GTEST_SKIP_RELEASE();
+#if defined(OS_FUCHSIA)
+  GTEST_SKIP() << "VM service snapshot dill is not bundled on Fuchsia.";
+#endif
+  fml::AutoResetWaitableEvent server_ready_latch;
+  std::atomic<bool> notified{false};
+  auto callback_handle =
+      DartServiceIsolate::AddServerStatusCallback([&](const std::string& uri) {
+        if (!uri.empty() && !notified.exchange(true)) {
+          server_ready_latch.Signal();
+        }
+      });
+  ASSERT_NE(callback_handle, 0);
+  fml::ScopedCleanupClosure remove_callback([callback_handle]() {
+    EXPECT_TRUE(
+        DartServiceIsolate::RemoveServerStatusCallback(callback_handle));
+  });
+
+  Settings settings = CreateSettingsForFixture();
+  settings.enable_vm_service = true;
+  settings.vm_service_port = 0;
+  settings.vm_service_host = "127.0.0.1";
+  settings.enable_service_port_fallback = true;
+  DartVMRef vm_ref = DartVMRef::Create(settings);
+  ASSERT_TRUE(vm_ref);
+  ASSERT_FALSE(
+      server_ready_latch.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  const std::string service_isolate_id = FindServiceIsolateId();
+  ASSERT_FALSE(service_isolate_id.empty());
+
+  TaskRunners base_runners = GetTaskRunnersForFixture();
+  auto observing_raster =
+      ObservingTaskRunner::Create(base_runners.GetRasterTaskRunner());
+  TaskRunners task_runners("service_protocol_add",
+                           base_runners.GetPlatformTaskRunner(),
+                           observing_raster, base_runners.GetUITaskRunner(),
+                           base_runners.GetIOTaskRunner());
+
+  auto state = std::make_shared<ServiceProtocolPreemptionState>(
+      task_runners, observing_raster);
+  auto make_platform_view = [](Shell& s) {
+    return std::make_unique<PlatformView>(s, s.GetTaskRunners());
+  };
+  state->shell1 = CreateShell({
+      .settings = settings,
+      .task_runners = task_runners,
+      .platform_view_create_callback = make_platform_view,
+  });
+  state->shell2 = CreateShell({
+      .settings = settings,
+      .task_runners = task_runners,
+      .platform_view_create_callback = make_platform_view,
+  });
+  ASSERT_NE(state->shell1, nullptr);
+  ASSERT_NE(state->shell2, nullptr);
+  auto preemptor = task_runners.GetPlatformWaitPreemptor();
+
+  auto config1 = RunConfiguration::InferFromSettings(settings);
+  config1.SetEntrypoint("emptyMain");
+  RunEngine(state->shell1.get(), std::move(config1));
+  PostSync(task_runners.GetPlatformTaskRunner(), []() {});
+
+  fml::Thread service_thread("service_protocol_add");
+  fml::ScopedCleanupClosure cleanup([state]() {
+    state->observing_raster->SetOnPostFromSourceRunner(nullptr, nullptr);
+    state->service_holding_mutex.Signal();
+  });
+
+  auto config2 = RunConfiguration::InferFromSettings(settings);
+  config2.SetEntrypoint("emptyMain");
+
+  // Task 0 on platform: start shell2 on the UI thread and wait until UI has
+  // queued shell2's OnRootIsolateCreated -> AddHandler task (Task 1) onto the
+  // platform queue, then pause until service_thread holds handlers_mutex_.
+  task_runners.GetPlatformTaskRunner()->PostTask(
+      fml::MakeCopyable([state, config2 = std::move(config2)]() mutable {
+        fml::ScopedCleanupClosure signal_done(
+            [state]() { state->platform_done.Signal(); });
+        state->shell2->RunEngine(std::move(config2));
+        // Wait for UI thread to run engine->Run() and enqueue Task 1
+        // (AddHandler) onto the platform runner.
+        PostSync(state->task_runners.GetUITaskRunner(), []() {});
+        state->platform_ready.Signal();
+        EXPECT_FALSE(state->service_holding_mutex.WaitWithTimeout(
+            fml::TimeDelta::FromSeconds(5)));
+      }));
+  EXPECT_FALSE(
+      state->platform_ready.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  // Enqueue Task 2 (raster->platform wait) strictly behind Task 1 (AddHandler).
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+  EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(task_runners));
+
+  // Acquire handlers_mutex_ shared and post _flutter.screenshot behind the
+  // parked raster task; ObservingTaskRunner releases Task 0 so platform pops
+  // Task 1 (AddHandler) while handlers_mutex_ is held shared.
+  observing_raster->SetOnPostFromSourceRunner(
+      nullptr, [state]() { state->service_holding_mutex.Signal(); });
+
+  const std::string screenshot_request =
+      R"({"jsonrpc":"2.0","id":"2","method":"_flutter.screenshot","params":{"isolateId":")" +
+      service_isolate_id + R"("}})";
+  service_thread.GetTaskRunner()->PostTask([state, screenshot_request]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->service_done.Signal(); });
+    (void)InvokeVmServiceMethod(screenshot_request, &state->service_response);
+  });
+
+  const bool platform_resumed =
+      !state->platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  EXPECT_TRUE(platform_resumed);
+
+  ScopedPlatformBlockingWait rescue;
+  bool service_completed =
+      !state->service_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  if (!service_completed) {
+    ADD_FAILURE() << "Deadlock: Shell::OnRootIsolateCreated AddHandler did not "
+                     "preempt 3-thread ServiceProtocol <-> Raster <-> Platform "
+                     "cycle.";
+    rescue = preemptor->EnterBlockingWait();
+    service_completed =
+        !state->service_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+    EXPECT_TRUE(service_completed);
+  }
+  const bool raster_completed =
+      !state->raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  EXPECT_TRUE(raster_completed);
+  if (raster_completed) {
+    EXPECT_EQ(state->wait_result.load(std::memory_order_acquire),
+              PlatformWaitResult::kPreempted);
+    EXPECT_FALSE(state->platform_task_ran.load(std::memory_order_acquire));
+  }
+
+  if (platform_resumed && service_completed && raster_completed) {
+    DestroyShell(std::move(state->shell2), task_runners);
+    DestroyShell(std::move(state->shell1), task_runners);
+  }
+}
+
+TEST_F(ShellTest, MergedPlatformUIThreadPreemptsRasterToPlatformWait) {
+  Settings settings = CreateSettingsForFixture();
+  settings.merged_platform_ui_thread =
+      Settings::MergedPlatformUIThread::kEnabled;
+  TaskRunners base_runners = GetTaskRunnersForFixture();
+  // Mirror Android's merged platform/UI thread configuration (UI == Platform).
+  TaskRunners task_runners(
+      "merged_platform_ui", base_runners.GetPlatformTaskRunner(),
+      base_runners.GetRasterTaskRunner(), base_runners.GetPlatformTaskRunner(),
+      base_runners.GetIOTaskRunner());
+
+  auto state = std::make_shared<ShellPreemptionTestState>(task_runners);
+  state->shell = CreateShell(settings, task_runners);
+  ASSERT_NE(state->shell, nullptr);
+
+  auto configuration = RunConfiguration::InferFromSettings(settings);
+  configuration.SetEntrypoint("emptyMain");
+  RunEngine(state->shell.get(), std::move(configuration));
+
+  // Spawn runs ShellSetupUISubsystem inline on the platform thread, blocking
+  // on snapshot_delegate_future.get() from the raster thread while the parent
+  // raster thread is waiting on the platform thread.
+  task_runners.GetPlatformTaskRunner()->PostTask([state, settings]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_occupied.Signal();
+    EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(state->task_runners));
+    auto spawn_config = RunConfiguration::InferFromSettings(settings);
+    spawn_config.SetEntrypoint("emptyMain");
+    state->extra_shell = state->shell->Spawn(
+        std::move(spawn_config), "",
+        [](Shell& s) {
+          return std::make_unique<PlatformView>(s, s.GetTaskRunners());
+        },
+        [](Shell& s) { return std::make_unique<Rasterizer>(s); });
+  });
+  EXPECT_FALSE(
+      state->platform_occupied.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+
+  const auto outcome = WaitForPlatformAndRasterPreemption(
+      state,
+      "Deadlock: Merged-UI Shell::Spawn did not preempt raster-to-platform "
+      "wait.");
+  if (outcome.platform_completed && outcome.raster_completed) {
+    EXPECT_NE(state->extra_shell, nullptr);
+    if (state->extra_shell) {
+      DestroyShell(std::move(state->extra_shell), task_runners);
+    }
+    DestroyShell(std::move(state->shell), task_runners);
+  }
+}
+
+TEST_F(ShellTest, PlatformSharingIOThreadCreatePreemptsRasterToPlatformWait) {
+  Settings settings = CreateSettingsForFixture();
+  // Pre-create the Dart VM so startup overhead does not consume the wait
+  // budget below.
+  DartVMRef vm_ref = DartVMRef::Create(settings);
+  ASSERT_TRUE(vm_ref);
+
+  TaskRunners base_runners = GetTaskRunnersForFixture();
+  // Configure IO == Platform so Shell::Create runs ShellSetupIOSubsystem inline
+  // on the platform thread with a fresh ShellIOManager and blocks in
+  // io_manager->GetImpellerContext() waiting on the raster thread's
+  // CreateImpellerContext task before reaching ShellSetupUISubsystem or the
+  // outer subsystem futures.
+  TaskRunners task_runners(
+      "io_on_platform", base_runners.GetPlatformTaskRunner(),
+      base_runners.GetRasterTaskRunner(), base_runners.GetUITaskRunner(),
+      base_runners.GetPlatformTaskRunner());
+  auto state = std::make_shared<ShellPreemptionTestState>(task_runners);
+
+  task_runners.GetPlatformTaskRunner()->PostTask([state, settings]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->platform_done.Signal(); });
+    state->platform_occupied.Signal();
+    EXPECT_TRUE(WaitUntilHasActivePlatformWaiter(state->task_runners));
+    state->extra_shell = Shell::Create(
+        PlatformData(), state->task_runners, settings,
+        [](Shell& s) {
+          return std::make_unique<PlatformView>(s, s.GetTaskRunners());
+        },
+        [](Shell& s) { return std::make_unique<Rasterizer>(s); });
+  });
+  EXPECT_FALSE(
+      state->platform_occupied.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  task_runners.GetRasterTaskRunner()->PostTask([state]() {
+    fml::ScopedCleanupClosure signal_done(
+        [state]() { state->raster_done.Signal(); });
+    state->wait_result.store(
+        state->task_runners.RunOnPlatformThreadWithPreemption(
+            [state]() {
+              state->platform_task_ran.store(true, std::memory_order_release);
+            },
+            PlatformWaitPreemptionAction::kCancelTask),
+        std::memory_order_release);
+  });
+
+  const auto outcome = WaitForPlatformAndRasterPreemption(
+      state,
+      "Deadlock: Platform==IO Shell::Create did not preempt "
+      "raster-to-platform wait in GetImpellerContext().");
+  if (outcome.platform_completed && outcome.raster_completed) {
+    EXPECT_NE(state->extra_shell, nullptr);
+    if (state->extra_shell) {
+      DestroyShell(std::move(state->extra_shell), task_runners);
+    }
+  }
+}
 
 }  // namespace testing
 }  // namespace flutter

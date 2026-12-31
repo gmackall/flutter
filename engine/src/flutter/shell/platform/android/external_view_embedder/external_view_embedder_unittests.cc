@@ -8,16 +8,23 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
+#include <vector>
 
 #include "flutter/shell/platform/android/external_view_embedder/external_view_embedder.h"
 #include "flutter/shell/platform/android/external_view_embedder/external_view_embedder_2.h"
 
 #include "flutter/flow/embedded_views.h"
 #include "flutter/flow/surface.h"
+#include "flutter/fml/closure.h"
 #include "flutter/fml/make_copyable.h"
+#include "flutter/fml/message_loop.h"
+#include "flutter/fml/message_loop_impl.h"
 #include "flutter/fml/raster_thread_merger.h"
 #include "flutter/fml/synchronization/waitable_event.h"
+#include "flutter/fml/task_runner.h"
 #include "flutter/fml/thread.h"
 #include "flutter/shell/common/thread_host.h"
 #include "flutter/shell/platform/android/jni/jni_mock.h"
@@ -3010,6 +3017,1243 @@ TEST(AndroidExternalViewEmbedder2,
   PostTaskSync(task_runners.GetPlatformTaskRunner(),
                [&]() { embedder->Teardown(); });
   embedder.reset();
+}
+
+TEST(AndroidExternalViewEmbedder,
+     TeardownOffPlatformPreemptsWhenPlatformBlockedOnRaster) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([frame_size, make_frame]() {
+        auto surface = std::make_unique<SurfaceMock>();
+        EXPECT_CALL(*surface, AcquireFrame(frame_size))
+            .WillRepeatedly(make_frame);
+        auto android_surface = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface, IsValid()).WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, SetNativeWindow(_, _))
+            .WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, CreateGPUSurface(_))
+            .WillOnce(Return(ByMove(std::move(surface))));
+        return android_surface;
+      });
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent unblock_platform;
+  fml::AutoResetWaitableEvent platform_done;
+  fml::AutoResetWaitableEvent teardown_returned;
+  const int64_t view_id = 7;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder> embedder;
+
+  ThreadHost thread_host("io.flutter.test." + GetCurrentTestName() + ".",
+                         ThreadHost::Type::kPlatform | ThreadHost::Type::kIo |
+                             ThreadHost::Type::kUi | ThreadHost::Type::kRaster);
+  TaskRunners task_runners(
+      "test",
+      thread_host.platform_thread->GetTaskRunner(),  // platform
+      thread_host.raster_thread->GetTaskRunner(),    // raster
+      thread_host.ui_thread->GetTaskRunner(),        // ui
+      thread_host.io_thread->GetTaskRunner()         // io
+  );
+  fml::ScopedCleanupClosure cleanup([&]() { unblock_platform.Signal(); });
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  EXPECT_CALL(*jni_mock, FlutterViewOnDisplayPlatformView(view_id, 0, 0, 50, 50,
+                                                          50, 50, mutators));
+  EXPECT_CALL(*jni_mock, FlutterViewCreateOverlaySurface())
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, FlutterViewDisplayOverlaySurface(0, 0, 0, 50, 50));
+
+  // Create an overlay layer on the platform thread (simulating an earlier
+  // merged hybrid composition frame).
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  });
+  // Drain the async MaybeResizeSurfaceView task posted by PrepareFlutterView.
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Platform enters a blocking wait on the raster thread while the raster
+  // thread calls Teardown(). Without preemption this deadlocks.
+  task_runners.GetPlatformTaskRunner()->PostTask([&, task_runners]() {
+    fml::ScopedCleanupClosure signal_done([&]() { platform_done.Signal(); });
+    auto preemption = task_runners.EnterPlatformBlockingWait();
+    platform_blocked.Signal();
+    (void)unblock_platform.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  });
+  ASSERT_FALSE(
+      platform_blocked.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  EXPECT_CALL(*jni_mock, FlutterViewDestroyOverlaySurfaces()).Times(1);
+
+  task_runners.GetRasterTaskRunner()->PostTask([&]() {
+    fml::ScopedCleanupClosure signal_done([&]() {
+      unblock_platform.Signal();
+      teardown_returned.Signal();
+    });
+    embedder->Teardown();
+    // Destroying the embedder immediately after preempted Teardown must also
+    // remain safe when the queued cleanup task later runs on the platform
+    // thread.
+    embedder.reset();
+  });
+
+  const bool timed_out =
+      teardown_returned.WaitWithTimeout(fml::TimeDelta::FromSeconds(2));
+  if (timed_out) {
+    unblock_platform.Signal();
+    ASSERT_FALSE(
+        teardown_returned.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  }
+  EXPECT_FALSE(timed_out)
+      << "Deadlock: AndroidExternalViewEmbedder::Teardown blocked waiting on "
+         "a platform thread blocked on raster.";
+
+  ASSERT_FALSE(platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+}
+
+TEST(AndroidExternalViewEmbedder2,
+     TeardownOffPlatformPreemptsAndSkipsNewOverlayUntilAsyncDestroyCompletes) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([frame_size, make_frame]() {
+        auto surface = std::make_unique<SurfaceMock>();
+        EXPECT_CALL(*surface, AcquireFrame(frame_size))
+            .WillRepeatedly(make_frame);
+        auto android_surface = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface, IsValid()).WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, SetNativeWindow(_, _))
+            .WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, CreateGPUSurface(_))
+            .WillOnce(Return(ByMove(std::move(surface))));
+        EXPECT_CALL(*android_surface, OnScreenSurfaceResize(frame_size))
+            .WillRepeatedly(Return(true));
+        return android_surface;
+      });
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent unblock_platform;
+  fml::AutoResetWaitableEvent platform_done;
+  fml::AutoResetWaitableEvent raster_done;
+  const int64_t view_id = 42;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder2> embedder;
+  auto draw_overlay_frame = [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  };
+
+  ThreadHost thread_host("io.flutter.test." + GetCurrentTestName() + ".",
+                         ThreadHost::Type::kPlatform | ThreadHost::Type::kIo |
+                             ThreadHost::Type::kUi | ThreadHost::Type::kRaster);
+  TaskRunners task_runners(
+      "test",
+      thread_host.platform_thread->GetTaskRunner(),  // platform
+      thread_host.raster_thread->GetTaskRunner(),    // raster
+      thread_host.ui_thread->GetTaskRunner(),        // ui
+      thread_host.io_thread->GetTaskRunner()         // io
+  );
+  fml::ScopedCleanupClosure cleanup([&]() { unblock_platform.Signal(); });
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder2>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  // Frame 1 creates an overlay surface on the raster thread.
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+  EXPECT_CALL(*jni_mock,
+              onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50, mutators));
+  EXPECT_CALL(*jni_mock, swapTransaction());
+  EXPECT_CALL(*jni_mock, onEndFrame2());
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), draw_overlay_frame);
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Platform blocks waiting on raster.
+  task_runners.GetPlatformTaskRunner()->PostTask([&, task_runners]() {
+    fml::ScopedCleanupClosure signal_done([&]() { platform_done.Signal(); });
+    auto preemption = task_runners.EnterPlatformBlockingWait();
+    platform_blocked.Signal();
+    (void)unblock_platform.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  });
+  ASSERT_FALSE(
+      platform_blocked.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  // Raster calls Teardown() twice (both preempted!) and then draws Frame 2
+  // while the queued destroy tasks have not yet run on the platform thread.
+  // Frame 2 must skip creating a new overlay while teardown is pending, and
+  // the repeated preempted teardown must invoke destroyOverlaySurface2() once.
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(_, _)).Times(0);
+  EXPECT_CALL(*jni_mock, sealFrameTransactions()).Times(1);
+  {
+    InSequence sequence;
+    EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+    EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(0);
+    EXPECT_CALL(*jni_mock, hideOverlaySurface2()).Times(0);
+    EXPECT_CALL(*jni_mock, onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50,
+                                                  mutators));
+    EXPECT_CALL(*jni_mock, swapTransaction());
+    EXPECT_CALL(*jni_mock, onEndFrame2());
+  }
+  task_runners.GetRasterTaskRunner()->PostTask([&]() {
+    fml::ScopedCleanupClosure signal_done([&]() {
+      unblock_platform.Signal();
+      raster_done.Signal();
+    });
+    embedder->Teardown();
+    embedder->Teardown();
+    draw_overlay_frame();
+  });
+
+  const bool timed_out =
+      raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(2));
+  if (timed_out) {
+    unblock_platform.Signal();
+    ASSERT_FALSE(raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  }
+  EXPECT_FALSE(timed_out)
+      << "Deadlock: AndroidExternalViewEmbedder2::Teardown blocked waiting on "
+         "a platform thread blocked on raster.";
+
+  ASSERT_FALSE(platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Once the async destroy finishes, Frame 3 creates a fresh overlay and shows
+  // it cleanly.
+  {
+    InSequence sequence;
+    EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+        .WillOnce(Return(
+            ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+                1, fml::MakeRefCounted<AndroidNativeWindow>(
+                       nullptr, /*is_fake_window=*/true)))));
+    EXPECT_CALL(*jni_mock, sealFrameTransactions());
+    EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+    EXPECT_CALL(*jni_mock, onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50,
+                                                  mutators));
+    EXPECT_CALL(*jni_mock, swapTransaction());
+    EXPECT_CALL(*jni_mock, onEndFrame2());
+  }
+  PostTaskSync(task_runners.GetRasterTaskRunner(), draw_overlay_frame);
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+  PostTaskSync(task_runners.GetPlatformTaskRunner(),
+               [&]() { embedder->Teardown(); });
+  embedder.reset();
+}
+
+TEST(AndroidExternalViewEmbedder2,
+     InlineTeardownOvertakingPreemptedTeardownPreventsStaleShowHideAndClobber) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([frame_size, make_frame]() {
+        auto surface = std::make_unique<SurfaceMock>();
+        EXPECT_CALL(*surface, AcquireFrame(frame_size))
+            .WillRepeatedly(make_frame);
+        auto android_surface = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface, IsValid()).WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, SetNativeWindow(_, _))
+            .WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, CreateGPUSurface(_))
+            .WillOnce(Return(ByMove(std::move(surface))));
+        EXPECT_CALL(*android_surface, OnScreenSurfaceResize(frame_size))
+            .WillRepeatedly(Return(true));
+        return android_surface;
+      });
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent raster_phase1_done;
+  fml::AutoResetWaitableEvent inline_teardown_done;
+  fml::AutoResetWaitableEvent frame3_submitted;
+  fml::AutoResetWaitableEvent platform_done;
+  const int64_t view_id = 42;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder2> embedder;
+  auto draw_overlay_frame = [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  };
+  auto draw_empty_frame = [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  };
+
+  ThreadHost thread_host("io.flutter.test." + GetCurrentTestName() + ".",
+                         ThreadHost::Type::kPlatform | ThreadHost::Type::kIo |
+                             ThreadHost::Type::kUi | ThreadHost::Type::kRaster);
+  TaskRunners task_runners(
+      "test",
+      thread_host.platform_thread->GetTaskRunner(),  // platform
+      thread_host.raster_thread->GetTaskRunner(),    // raster
+      thread_host.ui_thread->GetTaskRunner(),        // ui
+      thread_host.io_thread->GetTaskRunner()         // io
+  );
+  fml::ScopedCleanupClosure cleanup([&]() {
+    raster_phase1_done.Signal();
+    frame3_submitted.Signal();
+  });
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder2>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  // Hold the platform thread in a blocking wait so Frame 1 (show), Frame 2
+  // (no-PV hide), and the preempted Teardown task all stay queued behind it;
+  // then run an inline Teardown() on the platform thread before any queued
+  // task drains.
+  task_runners.GetPlatformTaskRunner()->PostTask([&, task_runners]() {
+    fml::ScopedCleanupClosure signal_done([&]() {
+      inline_teardown_done.Signal();
+      platform_done.Signal();
+    });
+    bool phase1_ok = false;
+    {
+      auto preemption = task_runners.EnterPlatformBlockingWait();
+      platform_blocked.Signal();
+      phase1_ok =
+          !raster_phase1_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+      EXPECT_TRUE(phase1_ok);
+    }
+    if (!phase1_ok) {
+      return;
+    }
+    // Inline Teardown overtakes Frame 1's queued showOverlaySurface2, Frame
+    // 2's queued hideOverlaySurface2, and the queued preempted Teardown task.
+    embedder->Teardown();
+    inline_teardown_done.Signal();
+    // Wait until Frame 3 creates a brand-new overlay on the raster thread
+    // before letting the stale queued tasks drain on the platform thread.
+    EXPECT_FALSE(
+        frame3_submitted.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  });
+  ASSERT_FALSE(
+      platform_blocked.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  {
+    InSequence sequence;
+    // Frame 1 creates overlay #0.
+    EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+        .WillOnce(Return(
+            ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+                0, fml::MakeRefCounted<AndroidNativeWindow>(
+                       nullptr, /*is_fake_window=*/true)))));
+    EXPECT_CALL(*jni_mock, sealFrameTransactions());
+    // Frame 2 has no platform views (enqueues HideOverlayLayerIfNeeded).
+    EXPECT_CALL(*jni_mock, sealFrameTransactions());
+    // Inline Teardown destroys overlay #0.
+    EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+    // Frame 3 creates overlay #1 after inline Teardown completed.
+    EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+        .WillOnce(Return(
+            ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+                1, fml::MakeRefCounted<AndroidNativeWindow>(
+                       nullptr, /*is_fake_window=*/true)))));
+    EXPECT_CALL(*jni_mock, sealFrameTransactions());
+    // Now queued tasks drain on the platform thread:
+    // 1) Stale Frame 1 platform task must NOT call showOverlaySurface2().
+    EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(0);
+    EXPECT_CALL(*jni_mock, onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50,
+                                                  mutators));
+    EXPECT_CALL(*jni_mock, swapTransaction());
+    EXPECT_CALL(*jni_mock, onEndFrame2());
+    // 2) Stale Frame 2 platform task must NOT call hideOverlaySurface2().
+    EXPECT_CALL(*jni_mock, hideOverlaySurface2()).Times(0);
+    EXPECT_CALL(*jni_mock, hidePlatformView2(view_id));
+    EXPECT_CALL(*jni_mock, swapTransaction());
+    EXPECT_CALL(*jni_mock, onEndFrame2());
+    // 3) Stale preempted Teardown task must NOT call destroyOverlaySurface2()
+    //    and clobber overlay #1!
+    EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(0);
+    // 4) Frame 3 platform task MUST call showOverlaySurface2() for overlay #1!
+    EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+    EXPECT_CALL(*jni_mock, onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50,
+                                                  mutators));
+    EXPECT_CALL(*jni_mock, swapTransaction());
+    EXPECT_CALL(*jni_mock, onEndFrame2());
+  }
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), [&]() {
+    draw_overlay_frame();
+    draw_empty_frame();
+    embedder->Teardown();
+  });
+  raster_phase1_done.Signal();
+  ASSERT_FALSE(
+      inline_teardown_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), draw_overlay_frame);
+  frame3_submitted.Signal();
+  ASSERT_FALSE(platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Final cleanup destroys overlay #1 cleanly.
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+  PostTaskSync(task_runners.GetPlatformTaskRunner(),
+               [&]() { embedder->Teardown(); });
+  embedder.reset();
+}
+
+namespace {
+
+// Minimal platform runner whose tasks can be executed in a controlled order on
+// the test thread (acting as the platform thread) to verify epoch guards on
+// stale hide tasks against an already-shown newer overlay.
+class ManualPlatformTaskRunner final : public fml::TaskRunner {
+ public:
+  explicit ManualPlatformTaskRunner(std::thread::id platform_thread_id)
+      : fml::TaskRunner(nullptr), platform_thread_id_(platform_thread_id) {}
+
+  void PostTask(const fml::closure& task) override {
+    std::lock_guard lock(mutex_);
+    tasks_.push_back(task);
+  }
+
+  bool RunsTasksOnCurrentThread() override {
+    return std::this_thread::get_id() == platform_thread_id_;
+  }
+
+  size_t TaskCount() {
+    std::lock_guard lock(mutex_);
+    return tasks_.size();
+  }
+
+  void RunTaskAt(size_t index) {
+    fml::closure task;
+    {
+      std::lock_guard lock(mutex_);
+      ASSERT_LT(index, tasks_.size());
+      task = std::exchange(tasks_[index], nullptr);
+    }
+    if (task) {
+      task();
+    }
+  }
+
+  void RunAllPending() {
+    while (true) {
+      fml::closure task;
+      {
+        std::lock_guard lock(mutex_);
+        for (auto& slot : tasks_) {
+          if (slot) {
+            task = std::exchange(slot, nullptr);
+            break;
+          }
+        }
+      }
+      if (!task) {
+        return;
+      }
+      task();
+    }
+  }
+
+ private:
+  const std::thread::id platform_thread_id_;
+  std::mutex mutex_;
+  std::vector<fml::closure> tasks_;
+};
+
+// Forwards PostTask to a real FML TaskRunner, switching to a long delay once
+// armed so MessageLoopImpl::DoRun()'s DisposeTasks() deterministically discards
+// the queued task while holding real fml::MessageLoopTaskQueues::queue_mutex_.
+class DelayingPlatformTaskRunner final : public fml::TaskRunner {
+ public:
+  explicit DelayingPlatformTaskRunner(fml::RefPtr<fml::TaskRunner> delegate)
+      : fml::TaskRunner(nullptr), delegate_(std::move(delegate)) {}
+
+  void SetDelayPosts(bool delay) {
+    delay_posts_.store(delay, std::memory_order_release);
+  }
+
+  void PostTask(const fml::closure& task) override {
+    if (delay_posts_.load(std::memory_order_acquire)) {
+      delegate_->PostDelayedTask(task, fml::TimeDelta::FromSeconds(3600));
+    } else {
+      delegate_->PostTask(task);
+    }
+  }
+
+  void PostTaskForTime(const fml::closure& task,
+                       fml::TimePoint target_time) override {
+    delegate_->PostTaskForTime(task, target_time);
+  }
+
+  void PostDelayedTask(const fml::closure& task,
+                       fml::TimeDelta delay) override {
+    delegate_->PostDelayedTask(task, delay);
+  }
+
+  bool RunsTasksOnCurrentThread() override {
+    return delegate_->RunsTasksOnCurrentThread();
+  }
+
+  fml::TaskQueueId GetTaskQueueId() override {
+    return delegate_->GetTaskQueueId();
+  }
+
+ private:
+  fml::RefPtr<fml::TaskRunner> delegate_;
+  std::atomic<bool> delay_posts_{false};
+};
+
+// AndroidSurface subclass that retains an fml::TaskRunner (modeling
+// AndroidSurfaceDynamicImpeller -> AndroidContextDynamicImpeller ->
+// ConditionalBasicTaskRunner -> IO MessageLoopImpl) and records destruction.
+class RunnerOwningAndroidSurface final : public AndroidSurface {
+ public:
+  RunnerOwningAndroidSurface(fml::RefPtr<fml::TaskRunner> retained_runner,
+                             std::unique_ptr<Surface> gpu_surface,
+                             std::atomic<bool>* destroyed,
+                             std::atomic<std::thread::id>* destroy_thread)
+      : retained_runner_(std::move(retained_runner)),
+        gpu_surface_(std::move(gpu_surface)),
+        destroyed_(destroyed),
+        destroy_thread_(destroy_thread) {}
+
+  ~RunnerOwningAndroidSurface() override {
+    // Release the retained runner before marking destroyed so the test observes
+    // whether MessageLoopImpl::~MessageLoopImpl() ran safely outside
+    // queue_mutex_.
+    retained_runner_ = nullptr;
+    if (destroy_thread_ != nullptr) {
+      destroy_thread_->store(std::this_thread::get_id(),
+                             std::memory_order_release);
+    }
+    if (destroyed_ != nullptr) {
+      destroyed_->store(true, std::memory_order_release);
+    }
+  }
+
+  bool IsValid() const override { return true; }
+  void TeardownOnScreenContext() override {}
+  bool OnScreenSurfaceResize(const DlISize& size) override { return true; }
+  bool ResourceContextMakeCurrent() override { return true; }
+  bool ResourceContextClearCurrent() override { return true; }
+  bool SetNativeWindow(
+      fml::RefPtr<AndroidNativeWindow> window,
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) override {
+    return true;
+  }
+  std::unique_ptr<Surface> CreateGPUSurface(
+      GrDirectContext* gr_context) override {
+    return std::move(gpu_surface_);
+  }
+
+ private:
+  fml::RefPtr<fml::TaskRunner> retained_runner_;
+  std::unique_ptr<Surface> gpu_surface_;
+  std::atomic<bool>* destroyed_;
+  std::atomic<std::thread::id>* destroy_thread_;
+};
+
+}  // namespace
+
+TEST(AndroidExternalViewEmbedder2,
+     StaleHideAfterInlineTeardownDoesNotHideNewShownOverlay) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([frame_size, make_frame]() {
+        auto surface = std::make_unique<SurfaceMock>();
+        EXPECT_CALL(*surface, AcquireFrame(frame_size))
+            .WillRepeatedly(make_frame);
+        auto android_surface = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface, IsValid()).WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, SetNativeWindow(_, _))
+            .WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, CreateGPUSurface(_))
+            .WillOnce(Return(ByMove(std::move(surface))));
+        EXPECT_CALL(*android_surface, OnScreenSurfaceResize(frame_size))
+            .WillRepeatedly(Return(true));
+        return android_surface;
+      });
+  const int64_t view_id = 42;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder2> embedder;
+  auto draw_overlay_frame = [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  };
+  auto draw_empty_frame = [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  };
+
+  auto platform_runner =
+      fml::MakeRefCounted<ManualPlatformTaskRunner>(std::this_thread::get_id());
+  fml::Thread raster_thread("raster");
+  TaskRunners task_runners("test", platform_runner,
+                           raster_thread.GetTaskRunner(), platform_runner,
+                           raster_thread.GetTaskRunner());
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder2>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  // Frame 0 creates and shows overlay #0 (epoch 0 -> kShown).
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+  EXPECT_CALL(*jni_mock,
+              onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50, mutators));
+  EXPECT_CALL(*jni_mock, swapTransaction());
+  EXPECT_CALL(*jni_mock, onEndFrame2());
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), draw_overlay_frame);
+  platform_runner->RunAllPending();
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Frame 1 (empty, epoch 0) queues HideOverlayLayerIfNeeded(..., epoch 0).
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  const size_t stale_hide_index = platform_runner->TaskCount();
+  PostTaskSync(task_runners.GetRasterTaskRunner(), draw_empty_frame);
+  ASSERT_EQ(platform_runner->TaskCount(), stale_hide_index + 1);
+
+  // Inline Teardown on the platform thread destroys overlay #0 and advances
+  // destroyed_through_epoch to 1 (kHidden).
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+  embedder->Teardown();
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Frame 2 (epoch 1) creates overlay #1 and queues ShowOverlayLayerIfNeeded.
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              1, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  const size_t new_show_index = platform_runner->TaskCount();
+  PostTaskSync(task_runners.GetRasterTaskRunner(), draw_overlay_frame);
+  ASSERT_EQ(platform_runner->TaskCount(), new_show_index + 1);
+
+  // Run Frame 2's platform task first so overlay #1 is genuinely kShown.
+  {
+    InSequence sequence;
+    EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+    EXPECT_CALL(*jni_mock, onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50,
+                                                  mutators));
+    EXPECT_CALL(*jni_mock, swapTransaction());
+    EXPECT_CALL(*jni_mock, onEndFrame2());
+  }
+  platform_runner->RunTaskAt(new_show_index);
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Now run stale Frame 1's HideOverlayLayerIfNeeded(epoch 0) while overlay #1
+  // is kShown: the epoch guard must prevent calling hideOverlaySurface2().
+  EXPECT_CALL(*jni_mock, hideOverlaySurface2()).Times(0);
+  EXPECT_CALL(*jni_mock, hidePlatformView2(view_id));
+  EXPECT_CALL(*jni_mock, swapTransaction());
+  EXPECT_CALL(*jni_mock, onEndFrame2());
+  platform_runner->RunTaskAt(stale_hide_index);
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+  embedder->Teardown();
+  embedder.reset();
+}
+
+TEST(AndroidExternalViewEmbedder2,
+     PreemptedTeardownReleasesNativeOverlayBeforePlatformShutdownDrop) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+
+  // Start a dedicated IO thread whose runner will be retained exclusively by
+  // the OverlayLayer's AndroidSurface (mirroring AndroidSurfaceDynamicImpeller
+  // -> AndroidContextDynamicImpeller -> ConditionalBasicTaskRunner -> IO
+  // MessageLoopImpl).
+  auto io_thread = std::make_unique<fml::Thread>("io_retained");
+  fml::RefPtr<fml::TaskRunner> retained_io_runner = io_thread->GetTaskRunner();
+
+  std::atomic<bool> surface_destroyed{false};
+  std::atomic<std::thread::id> surface_destroy_thread;
+  std::atomic<bool> destroyed_before_teardown_return{false};
+  std::thread::id raster_thread_id;
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent unblock_platform;
+  fml::AutoResetWaitableEvent platform_done;
+  fml::AutoResetWaitableEvent raster_done;
+  const int64_t view_id = 42;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder2> embedder;
+
+  auto surface_factory = std::make_shared<TestAndroidSurfaceFactory>(
+      [frame_size, make_frame, &retained_io_runner, &surface_destroyed,
+       &surface_destroy_thread]() -> std::unique_ptr<AndroidSurface> {
+        auto surface = std::make_unique<SurfaceMock>();
+        EXPECT_CALL(*surface, AcquireFrame(frame_size))
+            .WillRepeatedly(make_frame);
+        return std::make_unique<RunnerOwningAndroidSurface>(
+            std::move(retained_io_runner), std::move(surface),
+            &surface_destroyed, &surface_destroy_thread);
+      });
+
+  auto platform_thread = std::make_unique<fml::Thread>("platform_shutdown");
+  auto delaying_platform_runner =
+      fml::MakeRefCounted<DelayingPlatformTaskRunner>(
+          platform_thread->GetTaskRunner());
+  fml::Thread raster_thread("raster");
+  TaskRunners task_runners(
+      "test", delaying_platform_runner, raster_thread.GetTaskRunner(),
+      raster_thread.GetTaskRunner(), raster_thread.GetTaskRunner());
+  fml::ScopedCleanupClosure cleanup([&]() { unblock_platform.Signal(); });
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder2>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+  EXPECT_CALL(*jni_mock,
+              onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50, mutators));
+  EXPECT_CALL(*jni_mock, swapTransaction());
+  EXPECT_CALL(*jni_mock, onEndFrame2());
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  });
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Stop the IO thread so the OverlayLayer inside SurfacePool holds the LAST
+  // reference to the stopped IO MessageLoopImpl. If SurfacePool still owned
+  // that OverlayLayer when platform_thread's DisposeTasks() later discarded the
+  // queued kRunAsynchronously teardown lambda under non-recursive queue_mutex_,
+  // ~MessageLoopImpl() -> Dispose() would deadlock on queue_mutex_.
+  retained_io_runner = nullptr;
+  io_thread.reset();
+  EXPECT_FALSE(surface_destroyed.load(std::memory_order_acquire));
+
+  // Platform blocks, switches subsequent platform posts to delayed tasks so
+  // RunExpiredTasksNow() skips the queued teardown lambda, and then terminates
+  // its loop so DisposeTasks() deterministically discards the queued teardown
+  // lambda while holding real non-recursive
+  // MessageLoopTaskQueues::queue_mutex_.
+  platform_thread->GetTaskRunner()->PostTask([&, task_runners,
+                                              delaying_platform_runner]() {
+    fml::ScopedCleanupClosure signal_done([&]() { platform_done.Signal(); });
+    {
+      auto preemption = task_runners.EnterPlatformBlockingWait();
+      delaying_platform_runner->SetDelayPosts(true);
+      platform_blocked.Signal();
+      (void)unblock_platform.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+    }
+    fml::MessageLoop::GetCurrent().Terminate();
+  });
+  ASSERT_FALSE(
+      platform_blocked.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  // Preempted Teardown queues Java destruction (never executed because the
+  // platform loop terminates first), so destroyOverlaySurface2() is not called.
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(0);
+
+  raster_thread.GetTaskRunner()->PostTask([&]() {
+    fml::ScopedCleanupClosure signal_done([&]() {
+      unblock_platform.Signal();
+      raster_done.Signal();
+    });
+    raster_thread_id = std::this_thread::get_id();
+    embedder->Teardown();
+    destroyed_before_teardown_return.store(
+        surface_destroyed.load(std::memory_order_acquire),
+        std::memory_order_release);
+    embedder.reset();
+  });
+
+  ASSERT_FALSE(raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  ASSERT_FALSE(platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  // Join platform_thread to ensure DisposeTasks() completes without deadlocking
+  // on MessageLoopTaskQueues::queue_mutex_.
+  platform_thread.reset();
+
+  EXPECT_TRUE(destroyed_before_teardown_return.load(std::memory_order_acquire));
+  EXPECT_EQ(surface_destroy_thread.load(std::memory_order_acquire),
+            raster_thread_id);
+}
+
+TEST(AndroidExternalViewEmbedder2,
+     StaleQueuedTeardownDoesNotRetainSecondGenerationNativeOverlay) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+
+  auto io_thread = std::make_unique<fml::Thread>("io_gen2");
+  fml::RefPtr<fml::TaskRunner> retained_io_runner = io_thread->GetTaskRunner();
+
+  std::atomic<int> create_surface_count{0};
+  std::atomic<bool> overlay_b_destroyed{false};
+  std::atomic<std::thread::id> overlay_b_destroy_thread;
+  std::thread::id raster_thread_id;
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent raster_teardown1_done;
+  fml::AutoResetWaitableEvent inline_teardown2_done;
+  fml::AutoResetWaitableEvent allow_platform_terminate;
+  fml::AutoResetWaitableEvent platform_done;
+  const int64_t view_id = 42;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder2> embedder;
+
+  auto surface_factory = std::make_shared<TestAndroidSurfaceFactory>(
+      [frame_size, make_frame, &create_surface_count, &retained_io_runner,
+       &overlay_b_destroyed,
+       &overlay_b_destroy_thread]() -> std::unique_ptr<AndroidSurface> {
+        auto surface = std::make_unique<SurfaceMock>();
+        EXPECT_CALL(*surface, AcquireFrame(frame_size))
+            .WillRepeatedly(make_frame);
+        const int gen =
+            create_surface_count.fetch_add(1, std::memory_order_acq_rel);
+        if (gen == 0) {
+          // Generation 1 (overlay A).
+          return std::make_unique<RunnerOwningAndroidSurface>(
+              nullptr, std::move(surface), nullptr, nullptr);
+        }
+        // Generation 2 (overlay B) retains the IO runner.
+        return std::make_unique<RunnerOwningAndroidSurface>(
+            std::move(retained_io_runner), std::move(surface),
+            &overlay_b_destroyed, &overlay_b_destroy_thread);
+      });
+
+  auto draw_overlay_frame = [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  };
+
+  auto platform_thread = std::make_unique<fml::Thread>("platform_gen2");
+  auto delaying_platform_runner =
+      fml::MakeRefCounted<DelayingPlatformTaskRunner>(
+          platform_thread->GetTaskRunner());
+  fml::Thread raster_thread("raster");
+  TaskRunners task_runners(
+      "test", delaying_platform_runner, raster_thread.GetTaskRunner(),
+      raster_thread.GetTaskRunner(), raster_thread.GetTaskRunner());
+  fml::ScopedCleanupClosure cleanup([&]() {
+    raster_teardown1_done.Signal();
+    allow_platform_terminate.Signal();
+  });
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder2>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  // Step 1: Frame 1 draws Generation 1 overlay A.
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+  EXPECT_CALL(*jni_mock,
+              onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50, mutators));
+  EXPECT_CALL(*jni_mock, swapTransaction());
+  EXPECT_CALL(*jni_mock, onEndFrame2());
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), draw_overlay_frame);
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  // Step 2: Platform enters a blocking wait and delays subsequent platform
+  // posts so preempted cleanup #1 stays queued in the real FML task queue.
+  // After raster completes preempted Teardown #1, platform overtakes it with
+  // inline Teardown #2, then waits to terminate so DisposeTasks() discards
+  // stale cleanup #1 under real queue_mutex_.
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+  platform_thread->GetTaskRunner()->PostTask(
+      [&, task_runners, delaying_platform_runner]() {
+        fml::ScopedCleanupClosure signal_done([&]() {
+          inline_teardown2_done.Signal();
+          platform_done.Signal();
+        });
+        bool teardown1_ok = false;
+        {
+          auto preemption = task_runners.EnterPlatformBlockingWait();
+          delaying_platform_runner->SetDelayPosts(true);
+          platform_blocked.Signal();
+          teardown1_ok = !raster_teardown1_done.WaitWithTimeout(
+              fml::TimeDelta::FromSeconds(5));
+          EXPECT_TRUE(teardown1_ok);
+        }
+        if (teardown1_ok) {
+          embedder->Teardown();
+          inline_teardown2_done.Signal();
+          (void)allow_platform_terminate.WaitWithTimeout(
+              fml::TimeDelta::FromSeconds(5));
+        }
+        fml::MessageLoop::GetCurrent().Terminate();
+      });
+  ASSERT_FALSE(
+      platform_blocked.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  // Step 3: Raster runs preempted Teardown #1 (queues stale cleanup #1).
+  PostTaskSync(task_runners.GetRasterTaskRunner(),
+               [&]() { embedder->Teardown(); });
+  raster_teardown1_done.Signal();
+  ASSERT_FALSE(
+      inline_teardown2_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  // Step 4: Frame 2 draws Generation 2 overlay B into the same SurfacePool,
+  // then the embedder is destroyed on the raster thread WITHOUT a final
+  // Teardown() (mirroring Rasterizer::~Rasterizer).
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              1, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), [&]() {
+    raster_thread_id = std::this_thread::get_id();
+    draw_overlay_frame();
+    embedder.reset();
+  });
+
+  // Overlay B MUST already be destroyed synchronously with embedder.reset()
+  // rather than retained by stale queued cleanup #1!
+  const bool b_destroyed_with_embedder =
+      overlay_b_destroyed.load(std::memory_order_acquire);
+  EXPECT_TRUE(b_destroyed_with_embedder);
+  if (b_destroyed_with_embedder) {
+    EXPECT_EQ(overlay_b_destroy_thread.load(std::memory_order_acquire),
+              raster_thread_id);
+  }
+
+  // Drop our local IO runner ref. Only stop io_thread before platform shutdown
+  // when overlay B was already destroyed, so a regression fails cleanly on the
+  // assertion above instead of hanging inside DisposeTasks().
+  retained_io_runner = nullptr;
+  if (b_destroyed_with_embedder) {
+    io_thread.reset();
+  }
+
+  allow_platform_terminate.Signal();
+  ASSERT_FALSE(platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  platform_thread.reset();
+  io_thread.reset();
+}
+
+TEST(AndroidExternalViewEmbedder2,
+     TeardownAfterPartialOverlayCreationFailureStillDestroysJavaOverlay) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+  // Native GPU surface creation fails AFTER createOverlaySurface2() returned a
+  // valid native window, leaving HasLayers() == false and HasJavaOverlay() ==
+  // true.
+  auto surface_factory = std::make_shared<TestAndroidSurfaceFactory>([]() {
+    auto android_surface = std::make_unique<AndroidSurfaceMock>();
+    EXPECT_CALL(*android_surface, IsValid()).WillRepeatedly(Return(true));
+    EXPECT_CALL(*android_surface, SetNativeWindow(_, _))
+        .WillRepeatedly(Return(true));
+    EXPECT_CALL(*android_surface, CreateGPUSurface(_))
+        .WillOnce(Return(ByMove(std::unique_ptr<Surface>())));
+    return android_surface;
+  });
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent unblock_platform;
+  fml::AutoResetWaitableEvent platform_done;
+  fml::AutoResetWaitableEvent raster_done;
+  const int64_t view_id = 42;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder2> embedder;
+
+  ThreadHost thread_host("io.flutter.test." + GetCurrentTestName() + ".",
+                         ThreadHost::Type::kPlatform | ThreadHost::Type::kIo |
+                             ThreadHost::Type::kUi | ThreadHost::Type::kRaster);
+  TaskRunners task_runners("test", thread_host.platform_thread->GetTaskRunner(),
+                           thread_host.raster_thread->GetTaskRunner(),
+                           thread_host.ui_thread->GetTaskRunner(),
+                           thread_host.io_thread->GetTaskRunner());
+  fml::ScopedCleanupClosure cleanup([&]() { unblock_platform.Signal(); });
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder2>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(0);
+  EXPECT_CALL(*jni_mock,
+              onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50, mutators));
+  EXPECT_CALL(*jni_mock, swapTransaction());
+  EXPECT_CALL(*jni_mock, onEndFrame2());
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  });
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  task_runners.GetPlatformTaskRunner()->PostTask([&, task_runners]() {
+    fml::ScopedCleanupClosure signal_done([&]() { platform_done.Signal(); });
+    auto preemption = task_runners.EnterPlatformBlockingWait();
+    platform_blocked.Signal();
+    (void)unblock_platform.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  });
+  ASSERT_FALSE(
+      platform_blocked.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  // Teardown must still mark the Java overlay as pending destroy and call
+  // destroyOverlaySurface2() once the platform thread unblocks.
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+
+  task_runners.GetRasterTaskRunner()->PostTask([&]() {
+    fml::ScopedCleanupClosure signal_done([&]() {
+      unblock_platform.Signal();
+      raster_done.Signal();
+    });
+    embedder->Teardown();
+    embedder.reset();
+  });
+
+  ASSERT_FALSE(raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  ASSERT_FALSE(platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+}
+
+TEST(AndroidExternalViewEmbedder2,
+     PreemptedTeardownSafeAfterEmbedderDestroyed) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto android_context =
+      std::make_shared<AndroidContext>(AndroidRenderingAPI::kSoftware);
+  const DlISize frame_size(100, 100);
+  auto make_frame = [frame_size]() {
+    return std::make_unique<SurfaceFrame>(
+        SkSurfaces::Null(frame_size.width, frame_size.height),
+        SurfaceFrame::FramebufferInfo{},
+        [](const SurfaceFrame&, DlCanvas*) { return true; },
+        [](const SurfaceFrame&) { return true; }, frame_size);
+  };
+  auto surface_factory =
+      std::make_shared<TestAndroidSurfaceFactory>([frame_size, make_frame]() {
+        auto surface = std::make_unique<SurfaceMock>();
+        EXPECT_CALL(*surface, AcquireFrame(frame_size))
+            .WillRepeatedly(make_frame);
+        auto android_surface = std::make_unique<AndroidSurfaceMock>();
+        EXPECT_CALL(*android_surface, IsValid()).WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, SetNativeWindow(_, _))
+            .WillRepeatedly(Return(true));
+        EXPECT_CALL(*android_surface, CreateGPUSurface(_))
+            .WillOnce(Return(ByMove(std::move(surface))));
+        EXPECT_CALL(*android_surface, OnScreenSurfaceResize(frame_size))
+            .WillRepeatedly(Return(true));
+        return android_surface;
+      });
+  fml::AutoResetWaitableEvent platform_blocked;
+  fml::AutoResetWaitableEvent unblock_platform;
+  fml::AutoResetWaitableEvent platform_done;
+  fml::AutoResetWaitableEvent raster_done;
+  const int64_t view_id = 42;
+  const MutatorsStack mutators;
+  std::unique_ptr<AndroidExternalViewEmbedder2> embedder;
+
+  ThreadHost thread_host("io.flutter.test." + GetCurrentTestName() + ".",
+                         ThreadHost::Type::kPlatform | ThreadHost::Type::kIo |
+                             ThreadHost::Type::kUi | ThreadHost::Type::kRaster);
+  TaskRunners task_runners(
+      "test",
+      thread_host.platform_thread->GetTaskRunner(),  // platform
+      thread_host.raster_thread->GetTaskRunner(),    // raster
+      thread_host.ui_thread->GetTaskRunner(),        // ui
+      thread_host.io_thread->GetTaskRunner()         // io
+  );
+  fml::ScopedCleanupClosure cleanup([&]() { unblock_platform.Signal(); });
+
+  embedder = std::make_unique<AndroidExternalViewEmbedder2>(
+      *android_context, jni_mock, surface_factory, task_runners);
+
+  EXPECT_CALL(*jni_mock, MaybeResizeSurfaceView(100, 100));
+  EXPECT_CALL(*jni_mock, createOverlaySurface2(100, 100))
+      .WillOnce(Return(
+          ByMove(std::make_unique<PlatformViewAndroidJNI::OverlayMetadata>(
+              0, fml::MakeRefCounted<AndroidNativeWindow>(
+                     nullptr, /*is_fake_window=*/true)))));
+  EXPECT_CALL(*jni_mock, sealFrameTransactions());
+  EXPECT_CALL(*jni_mock, showOverlaySurface2()).Times(1);
+  EXPECT_CALL(*jni_mock,
+              onDisplayPlatformView2(view_id, 0, 0, 50, 50, 50, 50, mutators));
+  EXPECT_CALL(*jni_mock, swapTransaction());
+  EXPECT_CALL(*jni_mock, onEndFrame2());
+
+  PostTaskSync(task_runners.GetRasterTaskRunner(), [&]() {
+    embedder->PrepareFlutterView(frame_size, 1.0);
+    embedder->PrerollCompositeEmbeddedView(
+        view_id, std::make_unique<EmbeddedViewParams>(
+                     DlMatrix(), DlSize(50, 50), mutators));
+    embedder->CompositeEmbeddedView(view_id)->DrawRect(
+        DlRect::MakeXYWH(0, 0, 50, 50), DlPaint());
+    embedder->SubmitFlutterView(kImplicitViewId, nullptr, nullptr,
+                                make_frame());
+  });
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
+  ::testing::Mock::VerifyAndClearExpectations(jni_mock.get());
+
+  task_runners.GetPlatformTaskRunner()->PostTask([&, task_runners]() {
+    fml::ScopedCleanupClosure signal_done([&]() { platform_done.Signal(); });
+    auto preemption = task_runners.EnterPlatformBlockingWait();
+    platform_blocked.Signal();
+    (void)unblock_platform.WaitWithTimeout(fml::TimeDelta::FromSeconds(5));
+  });
+  ASSERT_FALSE(
+      platform_blocked.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+
+  EXPECT_CALL(*jni_mock, destroyOverlaySurface2()).Times(1);
+
+  task_runners.GetRasterTaskRunner()->PostTask([&]() {
+    fml::ScopedCleanupClosure signal_done([&]() {
+      unblock_platform.Signal();
+      raster_done.Signal();
+    });
+    embedder->Teardown();
+    embedder.reset();
+  });
+
+  const bool timed_out =
+      raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(2));
+  if (timed_out) {
+    unblock_platform.Signal();
+    ASSERT_FALSE(raster_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  }
+  EXPECT_FALSE(timed_out);
+
+  ASSERT_FALSE(platform_done.WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  PostTaskSync(task_runners.GetPlatformTaskRunner(), []() {});
 }
 
 }  // namespace testing

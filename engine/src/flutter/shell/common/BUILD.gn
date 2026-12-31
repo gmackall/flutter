@@ -325,6 +325,7 @@ if (enable_unittests) {
       "engine_unittests.cc",
       "persistent_cache_unittests.cc",
       "pipeline_unittests.cc",
+      "platform_wait_preemptor_unittests.cc",
       "rasterizer_unittests.cc",
       "resource_cache_limit_calculator_unittests.cc",
       "shell_unittests.cc",
@@ -377,6 +378,13 @@ if (enable_unittests) {
         "//flutter/third_party/angle:libGLESv2_static",
         "//flutter/third_party/swiftshader",
       ]
+    }
+
+    if (!is_fuchsia && !is_qnx) {
+      data_deps = [ "//flutter/shell/vmservice:vmservice_snapshot_dill" ]
+      if (flutter_runtime_mode == "profile") {
+        data_deps += [ "//flutter/shell/vmservice:vmservice_snapshot" ]
+      }
     }
   }
 }
