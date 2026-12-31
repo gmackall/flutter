@@ -12,6 +12,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -22,6 +23,9 @@ import android.content.pm.PackageManager.NameNotFoundException;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.os.LocaleList;
+import android.view.View;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import io.flutter.FlutterInjector;
@@ -32,6 +36,10 @@ import io.flutter.embedding.engine.FlutterJNI;
 import io.flutter.embedding.engine.loader.FlutterLoader;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.PluginRegistry;
+import io.flutter.embedding.engine.systemchannels.PlatformViewCreationRequest;
+import io.flutter.plugin.common.StandardMessageCodec;
+import io.flutter.plugin.platform.PlatformView;
+import io.flutter.plugin.platform.PlatformViewFactory;
 import io.flutter.plugin.platform.PlatformViewsController;
 import io.flutter.plugins.GeneratedPluginRegistrant;
 import java.util.List;
@@ -254,6 +262,92 @@ public class FlutterEngineTest {
 
     engine.destroy();
     verify(platformViewsController, times(1)).onDetachedFromJNI();
+  }
+
+  @Test
+  public void itConfiguresFlutterJNIOnBothPlatformViewsControllers() {
+    FlutterJNI mockFlutterJNI = mock(FlutterJNI.class);
+    when(mockFlutterJNI.isAttached()).thenReturn(true);
+    when(mockFlutterJNI.IsSurfaceControlEnabled()).thenReturn(true);
+
+    PlatformViewsController platformViewsController = spy(new PlatformViewsController());
+    FlutterEngine engine =
+        new FlutterEngine(
+            ctx,
+            mock(FlutterLoader.class),
+            mockFlutterJNI,
+            platformViewsController,
+            /*dartVmArgs=*/ new String[] {},
+            /*automaticallyRegisterPlugins=*/ false);
+
+    verify(platformViewsController, times(1)).setFlutterJNI(mockFlutterJNI);
+    assertTrue(engine.getPlatformViewsController2().isHcppEnabled());
+    assertTrue(engine.getPlatformViewsControllerDelegator().isHcppEnabled());
+  }
+
+  @Test
+  public void itNotifiesBothPlatformViewsControllersOnPreEngineRestartAndDestroy() {
+    FlutterJNI mockFlutterJNI = mock(FlutterJNI.class);
+    when(mockFlutterJNI.isAttached()).thenReturn(true);
+
+    PlatformViewsController platformViewsController = spy(new PlatformViewsController());
+    ArgumentCaptor<FlutterEngine.EngineLifecycleListener> engineLifecycleListenerArgumentCaptor =
+        ArgumentCaptor.forClass(FlutterEngine.EngineLifecycleListener.class);
+
+    FlutterEngine engine =
+        new FlutterEngine(
+            ctx,
+            mock(FlutterLoader.class),
+            mockFlutterJNI,
+            platformViewsController,
+            /*dartVmArgs=*/ new String[] {},
+            /*automaticallyRegisterPlugins=*/ false);
+
+    PlatformView firstHcppView = mock(PlatformView.class);
+    when(firstHcppView.getView()).thenReturn(new View(ctx));
+    PlatformView secondHcppView = mock(PlatformView.class);
+    when(secondHcppView.getView()).thenReturn(new View(ctx));
+
+    engine
+        .getPlatformViewsController()
+        .getRegistry()
+        .registerViewFactory(
+            "test-view",
+            new PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+              @NonNull
+              @Override
+              public PlatformView create(Context context, int viewId, @Nullable Object args) {
+                return viewId == 1 ? firstHcppView : secondHcppView;
+              }
+            });
+
+    engine
+        .getPlatformViewsController2()
+        .createFlutterPlatformView(
+            PlatformViewCreationRequest.createHCPPRequest(
+                1, "test-view", View.LAYOUT_DIRECTION_LTR, null));
+    assertNotNull(engine.getPlatformViewsController2().getPlatformViewById(1));
+
+    verify(mockFlutterJNI)
+        .addEngineLifecycleListener(engineLifecycleListenerArgumentCaptor.capture());
+    engineLifecycleListenerArgumentCaptor.getValue().onPreEngineRestart();
+
+    verify(platformViewsController, times(1)).onPreEngineRestart();
+    verify(firstHcppView, times(1)).dispose();
+    assertNull(engine.getPlatformViewsController2().getPlatformViewById(1));
+
+    engine
+        .getPlatformViewsController2()
+        .createFlutterPlatformView(
+            PlatformViewCreationRequest.createHCPPRequest(
+                2, "test-view", View.LAYOUT_DIRECTION_LTR, null));
+    assertNotNull(engine.getPlatformViewsController2().getPlatformViewById(2));
+
+    engine.destroy();
+
+    verify(platformViewsController, times(1)).onDetachedFromJNI();
+    verify(secondHcppView, times(1)).dispose();
+    assertNull(engine.getPlatformViewsController2().getPlatformViewById(2));
   }
 
   @Test

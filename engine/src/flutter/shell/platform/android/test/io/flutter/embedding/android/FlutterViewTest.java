@@ -16,6 +16,7 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -68,6 +69,7 @@ import io.flutter.embedding.engine.systemchannels.SettingsChannel;
 import io.flutter.embedding.engine.systemchannels.TextInputChannel;
 import io.flutter.plugin.platform.PlatformViewsController;
 import io.flutter.plugin.platform.PlatformViewsController2;
+import io.flutter.plugin.platform.PlatformViewsControllerDelegator;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
@@ -112,13 +114,30 @@ public class FlutterViewTest {
   public void attachToFlutterEngine_alertsPlatformViews() {
     FlutterView flutterView = new FlutterView(ctx);
     FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
-    when(flutterEngine.getPlatformViewsController()).thenReturn(platformViewsController);
-    when(flutterEngine.getPlatformViewsController2()).thenReturn(platformViewsController2);
+    PlatformViewsControllerDelegator platformViewsControllerDelegator =
+        spy(
+            new PlatformViewsControllerDelegator(
+                platformViewsController, platformViewsController2));
+    when(flutterEngine.getPlatformViewsControllerDelegator())
+        .thenReturn(platformViewsControllerDelegator);
 
     flutterView.attachToFlutterEngine(flutterEngine);
 
+    verify(platformViewsControllerDelegator, times(1)).attachToView(flutterView);
+    verify(platformViewsControllerDelegator, times(1))
+        .attachToFlutterRenderer(flutterEngine.getRenderer());
+    verify(platformViewsControllerDelegator, times(1)).attachTextInputPlugin(any());
+    verify(platformViewsControllerDelegator, times(1)).attachAccessibilityBridge(any());
     verify(platformViewsController, times(1)).attachToView(flutterView);
     verify(platformViewsController2, times(1)).attachToView(flutterView);
+    verify(platformViewsController, times(1)).attachToFlutterRenderer(flutterEngine.getRenderer());
+    verify(platformViewsController2, times(1)).attachToFlutterRenderer(flutterEngine.getRenderer());
+    verify(platformViewsController, times(1)).attachTextInputPlugin(any());
+    verify(platformViewsController2, times(1)).attachTextInputPlugin(any());
+    verify(platformViewsController, times(1)).attachAccessibilityBridge(any());
+    verify(platformViewsController2, times(1)).attachAccessibilityBridge(any());
+    verify(flutterEngine, never()).getPlatformViewsController();
+    verify(flutterEngine, never()).getPlatformViewsController2();
   }
 
   @Test
@@ -175,14 +194,27 @@ public class FlutterViewTest {
   public void detachFromFlutterEngine_alertsPlatformViews() {
     FlutterView flutterView = new FlutterView(ctx);
     FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
-    when(flutterEngine.getPlatformViewsController()).thenReturn(platformViewsController);
-    when(flutterEngine.getPlatformViewsController2()).thenReturn(platformViewsController2);
+    PlatformViewsControllerDelegator platformViewsControllerDelegator =
+        spy(
+            new PlatformViewsControllerDelegator(
+                platformViewsController, platformViewsController2));
+    when(flutterEngine.getPlatformViewsControllerDelegator())
+        .thenReturn(platformViewsControllerDelegator);
 
     flutterView.attachToFlutterEngine(flutterEngine);
     flutterView.detachFromFlutterEngine();
 
+    verify(platformViewsControllerDelegator, times(1)).detachFromView();
+    verify(platformViewsControllerDelegator, times(1)).detachAccessibilityBridge();
+    verify(platformViewsControllerDelegator, times(1)).detachTextInputPlugin();
     verify(platformViewsController, times(1)).detachFromView();
     verify(platformViewsController2, times(1)).detachFromView();
+    verify(platformViewsController, times(1)).detachAccessibilityBridge();
+    verify(platformViewsController2, times(1)).detachAccessibilityBridge();
+    verify(platformViewsController, times(1)).detachTextInputPlugin();
+    verify(platformViewsController2, times(1)).detachTextInputPlugin();
+    verify(flutterEngine, never()).getPlatformViewsController();
+    verify(flutterEngine, never()).getPlatformViewsController2();
   }
 
   @Test

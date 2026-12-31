@@ -66,6 +66,7 @@ import io.flutter.plugin.common.JSONMethodCodec;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.platform.PlatformViewsController;
 import io.flutter.plugin.platform.PlatformViewsController2;
+import io.flutter.plugin.platform.PlatformViewsControllerDelegator;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -3280,6 +3281,81 @@ public class TextInputPluginTest {
     assertEquals(
         InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD,
         editorInfo.inputType);
+  }
+
+  @Test
+  public void textInputPlugin_delegatesLifecycleAndInputConnectionThroughDelegator() {
+    View testView = new View(ctx);
+    TextInputChannel textInputChannel = mock(TextInputChannel.class);
+    ScribeChannel scribeChannel = mock(ScribeChannel.class);
+    PlatformViewsControllerDelegator delegator = mock(PlatformViewsControllerDelegator.class);
+
+    TextInputPlugin textInputPlugin =
+        new TextInputPlugin(testView, textInputChannel, scribeChannel, delegator);
+
+    verify(delegator, times(1)).attachTextInputPlugin(textInputPlugin);
+
+    ArgumentCaptor<TextInputChannel.TextInputMethodHandler> handlerCaptor =
+        ArgumentCaptor.forClass(TextInputChannel.TextInputMethodHandler.class);
+    verify(textInputChannel).setTextInputMethodHandler(handlerCaptor.capture());
+
+    View platformView = mock(View.class);
+    InputConnection expectedConnection = mock(InputConnection.class);
+    EditorInfo outAttrs = new EditorInfo();
+    when(delegator.getPlatformViewById(42)).thenReturn(platformView);
+    when(platformView.onCreateInputConnection(outAttrs)).thenReturn(expectedConnection);
+
+    handlerCaptor.getValue().setPlatformViewClient(42, /* usesVirtualDisplay= */ true);
+    InputConnection actualConnection =
+        textInputPlugin.createInputConnection(testView, mock(KeyboardManager.class), outAttrs);
+
+    assertEquals(expectedConnection, actualConnection);
+    verify(delegator, times(1)).getPlatformViewById(42);
+
+    textInputPlugin.destroy();
+    verify(delegator, times(1)).detachTextInputPlugin();
+  }
+
+  @Test
+  public void textInputPlugin_fiveArgConstructorDelegatesToBothControllers() {
+    View testView = new View(ctx);
+    TextInputChannel textInputChannel = mock(TextInputChannel.class);
+    ScribeChannel scribeChannel = mock(ScribeChannel.class);
+    PlatformViewsController platformViewsController = mock(PlatformViewsController.class);
+    PlatformViewsController2 platformViewsController2 = mock(PlatformViewsController2.class);
+
+    TextInputPlugin textInputPlugin =
+        new TextInputPlugin(
+            testView,
+            textInputChannel,
+            scribeChannel,
+            platformViewsController,
+            platformViewsController2);
+
+    verify(platformViewsController, times(1)).attachTextInputPlugin(textInputPlugin);
+    verify(platformViewsController2, times(1)).attachTextInputPlugin(textInputPlugin);
+
+    ArgumentCaptor<TextInputChannel.TextInputMethodHandler> handlerCaptor =
+        ArgumentCaptor.forClass(TextInputChannel.TextInputMethodHandler.class);
+    verify(textInputChannel).setTextInputMethodHandler(handlerCaptor.capture());
+
+    View platformView = mock(View.class);
+    InputConnection expectedConnection = mock(InputConnection.class);
+    EditorInfo outAttrs = new EditorInfo();
+    when(platformViewsController2.getPlatformViewById(42)).thenReturn(null);
+    when(platformViewsController.getPlatformViewById(42)).thenReturn(platformView);
+    when(platformView.onCreateInputConnection(outAttrs)).thenReturn(expectedConnection);
+
+    handlerCaptor.getValue().setPlatformViewClient(42, /* usesVirtualDisplay= */ true);
+    InputConnection actualConnection =
+        textInputPlugin.createInputConnection(testView, mock(KeyboardManager.class), outAttrs);
+
+    assertEquals(expectedConnection, actualConnection);
+    verify(platformViewsController, times(1)).getPlatformViewById(42);
+
+    textInputPlugin.destroy();
+    verify(platformViewsController, times(1)).detachTextInputPlugin();
+    verify(platformViewsController2, times(1)).detachTextInputPlugin();
   }
 
   interface EventHandler {
