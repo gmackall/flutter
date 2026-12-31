@@ -15,12 +15,39 @@ TaskSource::~TaskSource() {
   ShutDown();
 }
 
-void TaskSource::ShutDown() {
+void TaskSource::TakeTasks(std::vector<fml::DelayedTaskQueue>* dropped_queues) {
+  if (dropped_queues != nullptr) {
+    // Swap with a fresh empty queue rather than relying on a moved-from
+    // std::priority_queue being empty.
+    if (!primary_task_queue_.empty()) {
+      fml::DelayedTaskQueue drained;
+      primary_task_queue_.swap(drained);
+      dropped_queues->push_back(std::move(drained));
+    }
+    if (!secondary_task_queue_.empty()) {
+      fml::DelayedTaskQueue drained;
+      secondary_task_queue_.swap(drained);
+      dropped_queues->push_back(std::move(drained));
+    }
+    return;
+  }
   primary_task_queue_ = {};
   secondary_task_queue_ = {};
 }
 
+void TaskSource::ShutDown(std::vector<fml::DelayedTaskQueue>* dropped_queues) {
+  is_shut_down_ = true;
+  TakeTasks(dropped_queues);
+}
+
+bool TaskSource::IsShutDown() const {
+  return is_shut_down_;
+}
+
 void TaskSource::RegisterTask(const DelayedTask& task) {
+  if (is_shut_down_) {
+    return;
+  }
   switch (task.GetTaskSourceGrade()) {
     case TaskSourceGrade::kUserInteraction:
       primary_task_queue_.push(task);

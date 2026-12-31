@@ -133,10 +133,13 @@ class AndroidExternalViewEmbedder final : public ExternalViewEmbedder {
   int64_t previous_frame_view_count_ = 0;
 
   // Destroys the surfaces created from the surface factory.
-  // This method schedules a task on the platform thread, and waits for
-  // the task until it completes. Only call it where the platform thread can't
-  // be waiting for the caller, such as from |Teardown|, which the shell calls
-  // on the platform thread. Never call it from the raster thread.
+  // Releases rendering surfaces on the calling thread and runs Java overlay
+  // destruction on the platform thread via
+  // |fml::TaskRunner::RunNowOrPostTaskAndWaitWithPreemption| with
+  // |PreemptionAction::kRunAsynchronously|, so calling off-thread while the
+  // platform thread is blocked finishes cleanup asynchronously instead of
+  // deadlocking. When called on the platform thread (such as from
+  // |Shell::OnPlatformViewDestroyed|), destruction completes inline.
   void DestroySurfaces();
 
   // Takes the overlay layers out of the pool and releases them without waiting

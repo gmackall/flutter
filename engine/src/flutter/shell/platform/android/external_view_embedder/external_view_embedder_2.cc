@@ -5,11 +5,12 @@
 #include "flutter/shell/platform/android/external_view_embedder/external_view_embedder_2.h"
 
 #include <cmath>
+#include <utility>
 
 #include "display_list/dl_color.h"
 #include "flow/view_slicer.h"
 #include "flutter/fml/logging.h"
-#include "flutter/fml/synchronization/waitable_event.h"
+#include "flutter/fml/task_runner.h"
 #include "flutter/fml/trace_event.h"
 #include "fml/make_copyable.h"
 
@@ -45,7 +46,7 @@ AndroidExternalViewEmbedder2::AndroidExternalViewEmbedder2(
       jni_facade_(std::move(jni_facade)),
       surface_factory_(std::move(surface_factory)),
       surface_pool_(
-          std::make_unique<SurfacePool>(/*use_new_surface_methods=*/true)),
+          std::make_shared<SurfacePool>(/*use_new_surface_methods=*/true)),
       task_runners_(task_runners) {}
 
 // |ExternalViewEmbedder|
@@ -93,6 +94,7 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
     std::unique_ptr<SurfaceFrame> frame) {
   TRACE_EVENT0("flutter", "AndroidExternalViewEmbedder2::SubmitFlutterView");
 
+  const uint64_t frame_epoch = next_destroy_epoch_;
   if (!FrameHasPlatformLayers()) {
     frame->Submit();
     jni_facade_->sealFrameTransactions();
@@ -100,8 +102,12 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
     // platform thread gets to run it.
     task_runners_.GetPlatformTaskRunner()->PostTask(fml::MakeCopyable(
         [jni_facade = jni_facade_, overlay_layer_state = overlay_layer_state_,
+         completed_destroy_epoch = completed_destroy_epoch_, frame_epoch,
          views_visible_last_frame = views_visible_last_frame_]() {
-          HideOverlayLayerIfNeeded(jni_facade.get(), overlay_layer_state.get());
+          if (*completed_destroy_epoch <= frame_epoch) {
+            HideOverlayLayerIfNeeded(jni_facade.get(),
+                                     overlay_layer_state.get());
+          }
           for (int64_t view_id : views_visible_last_frame) {
             jni_facade->hidePlatformView2(view_id);
           }
@@ -125,6 +131,11 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
                  view_rects           //
       );
 
+  if (pending_destroy_done_ &&
+      pending_destroy_done_->load(std::memory_order_acquire)) {
+    pending_destroy_done_.reset();
+  }
+
   surface_pool_->ResetLayers();
 
   // Create the overlay frame on the raster thread when an overlay slice is
@@ -141,6 +152,15 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
       continue;
     }
     if (overlay_frame == nullptr) {
+      if (pending_destroy_done_) {
+        // TODO(https://github.com/flutter/flutter/issues/196508): Schedule a
+        // follow-up frame once the pending teardown finishes if Teardown() is
+        // ever called off-thread while the surface stays active.
+        FML_DLOG(WARNING)
+            << "Skipping overlay content while a preempted overlay teardown is "
+               "still pending on the platform thread.";
+        break;
+      }
       overlay_layer = surface_pool_->GetLayer(context, android_context_,
                                               jni_facade_, surface_factory_);
       if (overlay_layer == nullptr || overlay_layer->surface == nullptr) {
@@ -194,11 +214,16 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
        slices = std::move(slices_),
        views_visible_last_frame = views_visible_last_frame_,
        overlay_layer_state = overlay_layer_state_,
+       completed_destroy_epoch = completed_destroy_epoch_, frame_epoch,
        overlay_layer_has_content_this_frame]() mutable -> void {
-        if (overlay_layer_has_content_this_frame) {
-          ShowOverlayLayerIfNeeded(jni_facade.get(), overlay_layer_state.get());
-        } else {
-          HideOverlayLayerIfNeeded(jni_facade.get(), overlay_layer_state.get());
+        if (*completed_destroy_epoch <= frame_epoch) {
+          if (overlay_layer_has_content_this_frame) {
+            ShowOverlayLayerIfNeeded(jni_facade.get(),
+                                     overlay_layer_state.get());
+          } else {
+            HideOverlayLayerIfNeeded(jni_facade.get(),
+                                     overlay_layer_state.get());
+          }
         }
 
         for (int64_t view_id : composition_order) {
@@ -308,16 +333,32 @@ void AndroidExternalViewEmbedder2::DestroySurfaces() {
   if (!surface_pool_->HasLayers() && !surface_pool_->HasJavaOverlay()) {
     return;
   }
-  fml::AutoResetWaitableEvent latch;
-  fml::TaskRunner::RunNowOrPostTask(
-      task_runners_.GetPlatformTaskRunner(), [&]() {
-        surface_pool_->DestroyLayers(jni_facade_);
-        *overlay_layer_state_ = OverlayLayerState::kDestroyed;
-        latch.Signal();
-      });
-  latch.Wait();
+  const uint64_t destroy_epoch = ++next_destroy_epoch_;
+  std::shared_ptr<OverlayLayerState> old_state =
+      std::move(overlay_layer_state_);
   overlay_layer_state_ =
       std::make_shared<OverlayLayerState>(OverlayLayerState::kHidden);
+  auto destroy_done = std::make_shared<std::atomic<bool>>(false);
+  fml::PreemptibleWaitResult result =
+      fml::TaskRunner::RunNowOrPostTaskAndWaitWithPreemption(
+          task_runners_.GetPlatformTaskRunner(),
+          [surface_pool = surface_pool_, jni_facade = jni_facade_,
+           old_state = std::move(old_state),
+           completed_destroy_epoch = completed_destroy_epoch_, destroy_epoch,
+           destroy_done]() {
+            if (*completed_destroy_epoch < destroy_epoch) {
+              surface_pool->DestroyLayers(jni_facade);
+              *completed_destroy_epoch = destroy_epoch;
+            }
+            *old_state = OverlayLayerState::kDestroyed;
+            destroy_done->store(true, std::memory_order_release);
+          },
+          fml::PreemptionAction::kRunAsynchronously);
+  if (result == fml::PreemptibleWaitResult::kPreempted) {
+    pending_destroy_done_ = std::move(destroy_done);
+  } else {
+    pending_destroy_done_.reset();
+  }
 }
 
 void AndroidExternalViewEmbedder2::ShowOverlayLayerIfNeeded(

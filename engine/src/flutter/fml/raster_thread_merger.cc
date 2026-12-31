@@ -6,9 +6,11 @@
 
 #include "flutter/fml/raster_thread_merger.h"
 
+#include <mutex>
 #include <utility>
 
 #include "flutter/fml/message_loop_impl.h"
+#include "flutter/fml/task_runner.h"
 
 namespace fml {
 
@@ -153,6 +155,11 @@ void RasterThreadMerger::WaitUntilMerged() {
   }
   FML_CHECK(IsOnPlatformThread());
   std::unique_lock<std::mutex> lock(mutex_);
+  if (IsMergedUnSafe()) {
+    return;
+  }
+  // Lock order: RasterThreadMerger::mutex_ -> TaskRunnerWaitPreemptor::mutex_.
+  ScopedTaskRunnerWaitPreemption preempt_guard;
   merged_condition_.wait(lock, [&] { return IsMergedUnSafe(); });
 }
 

@@ -4,9 +4,11 @@
 
 #include "flutter/lib/ui/ui_dart_state.h"
 
+#include <chrono>
 #include <utility>
 
 #include "flutter/fml/message_loop.h"
+#include "flutter/fml/task_runner.h"
 #include "flutter/lib/ui/window/platform_configuration.h"
 #include "flutter/lib/ui/window/platform_message.h"
 #include "third_party/tonic/converter/dart_converter.h"
@@ -251,6 +253,11 @@ Dart_Isolate UIDartState::CreatePlatformIsolate(Dart_Handle entry_point,
 
 /// The runtime stage to use for fragment shaders.
 impeller::RuntimeStageBackend UIDartState::GetRuntimeStageBackend() const {
+  if (context_.runtime_stage_backend.wait_for(std::chrono::seconds(0)) !=
+      std::future_status::ready) {
+    fml::ScopedTaskRunnerWaitPreemption preemption;
+    return context_.runtime_stage_backend.get();
+  }
   return context_.runtime_stage_backend.get();
 }
 

@@ -4,8 +4,11 @@
 
 #include "impeller/renderer/context.h"
 
+#include <chrono>
 #include <mutex>
 #include <utility>
+
+#include "flutter/fml/task_runner.h"
 
 namespace impeller {
 
@@ -14,9 +17,19 @@ ImpellerContextFuture::ImpellerContextFuture(
     : future_(std::move(context)) {}
 
 std::shared_ptr<impeller::Context> ImpellerContextFuture::GetContext() {
-  std::scoped_lock<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    fml::ScopedTaskRunnerWaitPreemption preemption;
+    lock.lock();
+  }
   if (!did_wait_ && future_.valid()) {
-    context_ = future_.get();
+    if (future_.wait_for(std::chrono::seconds(0)) !=
+        std::future_status::ready) {
+      fml::ScopedTaskRunnerWaitPreemption preemption;
+      context_ = future_.get();
+    } else {
+      context_ = future_.get();
+    }
     did_wait_ = true;
   }
   return context_;

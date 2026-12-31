@@ -4,6 +4,7 @@
 
 #include "flutter/lib/ui/painting/image_decoder_impeller.h"
 
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -11,6 +12,7 @@
 #include "flutter/fml/closure.h"
 #include "flutter/fml/make_copyable.h"
 #include "flutter/fml/mapping.h"
+#include "flutter/fml/task_runner.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/impeller/core/allocator.h"
 #include "flutter/impeller/display_list/dl_image_impeller.h"
@@ -723,9 +725,17 @@ void ImageDecoderImpeller::Decode(fml::RefPtr<ImageDescriptor> descriptor,
     });
   };
 
+  std::shared_ptr<impeller::Context> context;
+  if (context_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    fml::ScopedTaskRunnerWaitPreemption preemption;
+    context = context_.get();
+  } else {
+    context = context_.get();
+  }
+
   concurrent_task_runner_->PostTask(
-      [raw_descriptor,            //
-       context = context_.get(),  //
+      [raw_descriptor,                //
+       context = std::move(context),  //
        options,
        io_runner = runners_.GetIOTaskRunner(),  //
        result,

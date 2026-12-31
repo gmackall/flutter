@@ -5,6 +5,8 @@
 #ifndef FLUTTER_FML_TASK_SOURCE_H_
 #define FLUTTER_FML_TASK_SOURCE_H_
 
+#include <vector>
+
 #include "flutter/fml/delayed_task.h"
 #include "flutter/fml/task_queue_id.h"
 #include "flutter/fml/task_source_grade.h"
@@ -44,8 +46,21 @@ class TaskSource {
 
   ~TaskSource();
 
-  /// Drops the pending tasks from both primary and secondary task heaps.
-  void ShutDown();
+  /// Moves all pending tasks from both primary and secondary task heaps into
+  /// \p dropped_queues (if non-null) without marking this source shut down.
+  /// Leaves both queues empty so the caller can destroy the tasks outside
+  /// locks while keeping the source usable (for example, when a subsumed queue
+  /// belongs to a still-live loop).
+  void TakeTasks(std::vector<fml::DelayedTaskQueue>* dropped_queues);
+
+  /// Marks this source shut down, preventing any further tasks from being
+  /// registered, and removes pending tasks from both primary and secondary task
+  /// heaps. When \p dropped_queues is non-null, appends the cleared queues so
+  /// the caller can destroy their tasks outside locks.
+  void ShutDown(std::vector<fml::DelayedTaskQueue>* dropped_queues = nullptr);
+
+  /// Returns true after \p ShutDown has been called.
+  bool IsShutDown() const;
 
   /// Adds a task to the corresponding task heap as dictated by the
   /// `TaskSourceGrade` of the `DelayedTask`.
@@ -76,6 +91,7 @@ class TaskSource {
   fml::DelayedTaskQueue primary_task_queue_;
   fml::DelayedTaskQueue secondary_task_queue_;
   int secondary_pause_requests_ = 0;
+  bool is_shut_down_ = false;
 
   FML_DISALLOW_COPY_ASSIGN_AND_MOVE(TaskSource);
 };

@@ -74,12 +74,18 @@ class SurfacePool {
   // Destroys all the layers in the pool and any taken layers or allocated Java
   // HCPP overlays still awaiting destruction on the platform thread. Must be
   // called on the platform thread when |HasLayers|, |HasPendingDestroy|, or
-  // |HasJavaOverlay| is true.
+  // |HasJavaOverlay| is true. Detaches pooled layers and clears pending flags
+  // under |mutex_|, then invokes JNI teardown and drops layer references
+  // outside |mutex_| so a preempted raster thread calling non-allocating
+  // pool methods (such as |SetFrameSize| or |ResetLayers|) does not re-block.
+  // Callers must ensure |GetLayer| is not invoked concurrently with an
+  // in-flight |DestroyLayers| call.
   void DestroyLayers(const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
 
   // Destroys any Java overlay surfaces whose layers were removed by
   // |TakeLayers| if they have not already been destroyed. Must be called on the
-  // platform thread.
+  // platform thread. Clears the pending flag under |mutex_| and invokes JNI
+  // teardown outside |mutex_|; callers must not invoke |GetLayer| concurrently.
   void DestroyPendingLayers(
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
 
@@ -145,6 +151,8 @@ class SurfacePool {
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
   void DestroyJavaLayersLocked(
       const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade);
+  void InvokeDestroyJavaLayers(
+      const std::shared_ptr<PlatformViewAndroidJNI>& jni_facade) const;
 };
 
 }  // namespace flutter

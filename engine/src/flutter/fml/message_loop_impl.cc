@@ -45,7 +45,7 @@ fml::RefPtr<MessageLoopImpl> MessageLoopImpl::Create() {
 MessageLoopImpl::MessageLoopImpl()
     : task_queue_(MessageLoopTaskQueues::GetInstance()),
       queue_id_(task_queue_->CreateTaskQueue()),
-      terminated_(false) {
+      run_state_(RunState::kIdle) {
   task_queue_->SetWakeable(queue_id_, this);
 }
 
@@ -56,7 +56,7 @@ MessageLoopImpl::~MessageLoopImpl() {
 void MessageLoopImpl::PostTask(const fml::closure& task,
                                fml::TimePoint target_time) {
   FML_DCHECK(task != nullptr);
-  if (terminated_) {
+  if (run_state_.load(std::memory_order_acquire) == RunState::kTerminated) {
     // If the message loop has already been terminated, PostTask should destruct
     // |task| synchronously within this function.
     return;
@@ -85,8 +85,10 @@ void MessageLoopImpl::RemoveTaskObserver(intptr_t key) {
 }
 
 void MessageLoopImpl::DoRun() {
-  if (terminated_) {
-    // Message loops may be run only once.
+  RunState expected = RunState::kIdle;
+  if (!run_state_.compare_exchange_strong(expected, RunState::kRunning,
+                                          std::memory_order_acq_rel)) {
+    // Message loops may be run only once (and cannot start after termination).
     return;
   }
 
@@ -95,12 +97,12 @@ void MessageLoopImpl::DoRun() {
 
   // The loop may have been implicitly terminated. This can happen if the
   // implementation supports termination via platform specific APIs or just
-  // error conditions. Set the terminated flag manually.
-  terminated_ = true;
+  // error conditions. Set the terminated state manually.
+  run_state_.store(RunState::kTerminated, std::memory_order_release);
 
   // The message loop is shutting down. Check if there are expired tasks. This
   // is the last chance for expired tasks to be serviced. Make sure the
-  // terminated flag is already set so we don't accrue additional tasks now.
+  // terminated state is already set so we don't accrue additional tasks now.
   RunExpiredTasksNow();
 
   // When the message loop is in the process of shutting down, pending tasks
@@ -111,8 +113,17 @@ void MessageLoopImpl::DoRun() {
 }
 
 void MessageLoopImpl::DoTerminate() {
-  terminated_ = true;
+  const RunState previous =
+      run_state_.exchange(RunState::kTerminated, std::memory_order_acq_rel);
   Terminate();
+  if (previous == RunState::kIdle) {
+    // DoRun() was never entered (for example, an externally pumped loop that
+    // was terminated directly). Shut down the task source and drop pending
+    // tasks now so a preemptible wait holding a RefPtr to this loop cannot be
+    // stranded waiting for DoRun()'s epilogue. If DoRun() is called later, its
+    // transition from kIdle fails and it returns immediately.
+    task_queue_->DisposeTasks(queue_id_);
+  }
 }
 
 void MessageLoopImpl::FlushTasks(FlushType type) {

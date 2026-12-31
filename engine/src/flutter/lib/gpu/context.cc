@@ -4,8 +4,10 @@
 
 #include "flutter/lib/gpu/context.h"
 
+#include <chrono>
 #include <future>
 
+#include "flutter/fml/task_runner.h"
 #include "flutter/lib/gpu/formats.h"
 #include "flutter/lib/gpu/replay.h"
 #include "flutter/lib/ui/ui_dart_state.h"
@@ -83,7 +85,14 @@ std::shared_ptr<impeller::Context> Context::GetDefaultContext(
         promise.set_value(io_manager ? io_manager->GetImpellerContext()
                                      : nullptr);
       }));
-  auto context = impeller_context_future.get();
+  std::shared_ptr<impeller::Context> context;
+  if (impeller_context_future.wait_for(std::chrono::seconds(0)) !=
+      std::future_status::ready) {
+    fml::ScopedTaskRunnerWaitPreemption preemption;
+    context = impeller_context_future.get();
+  } else {
+    context = impeller_context_future.get();
+  }
 
   if (!context) {
     out_error = "Unable to retrieve the Impeller context.";

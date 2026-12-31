@@ -13,6 +13,7 @@
 #include "flutter/fml/build_config.h"
 #include "flutter/fml/message_loop.h"
 #include "flutter/fml/synchronization/waitable_event.h"
+#include "flutter/fml/task_runner.h"
 
 #if defined(FML_OS_WIN)
 #include <windows.h>
@@ -171,6 +172,7 @@ void Thread::Join() {
   }
   joined_ = true;
   task_runner_->PostTask([]() { MessageLoop::GetCurrent().Terminate(); });
+  ScopedTaskRunnerWaitPreemption preempt_guard;
   thread_->Join();
 }
 

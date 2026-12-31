@@ -9,6 +9,7 @@
 #include <cstring>
 #include <utility>
 
+#include "flutter/fml/task_runner.h"
 #include "flutter/fml/trace_event.h"
 #include "flutter/lib/gpu/formats.h"
 #include "flutter/lib/gpu/replay.h"
@@ -166,7 +167,14 @@ absl::Status Shader::RegisterSync(impeller::Context& context) {
       fml::MakeCopyable([promise = std::move(promise)](bool result) mutable {
         promise.set_value(result);
       }));
-  if (!future.get()) {
+  bool registered = false;
+  if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    fml::ScopedTaskRunnerWaitPreemption preemption;
+    registered = future.get();
+  } else {
+    registered = future.get();
+  }
+  if (!registered) {
     return absl::InternalError(absl::StrCat("Failed to register the shader '",
                                             entrypoint_,
                                             "' with the shader library."));

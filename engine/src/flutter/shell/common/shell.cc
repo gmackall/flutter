@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <chrono>
 #include <future>
 #include "fml/task_runner.h"
 #include "impeller/core/runtime_types.h"
@@ -56,6 +57,15 @@ constexpr char kTypeKey[] = "type";
 constexpr char kFontChange[] = "fontsChange";
 
 namespace {
+
+template <typename Future>
+decltype(auto) GetFutureWithPreemption(Future& future) {
+  if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    fml::ScopedTaskRunnerWaitPreemption preempt_guard;
+    return future.get();
+  }
+  return future.get();
+}
 
 std::unique_ptr<Engine> CreateEngine(
     Engine::Delegate& delegate,
@@ -415,6 +425,13 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
         auto animator = std::make_unique<Animator>(*shell, task_runners,
                                                    std::move(vsync_waiter));
 
+        // Preempt raster->platform waits while blocking on shared worker
+        // futures (e.g., FlutterEngineGroup spawning on merged platform/UI).
+        auto weak_io_manager = GetFutureWithPreemption(weak_io_manager_future);
+        auto unref_queue = GetFutureWithPreemption(unref_queue_future);
+        auto snapshot_delegate =
+            GetFutureWithPreemption(snapshot_delegate_future);
+
         engine_promise.set_value(
             on_create_engine(*shell,                               //
                              *shell->GetDartVM(),                  //
@@ -423,17 +440,21 @@ std::unique_ptr<Shell> Shell::CreateShellOnPlatformThread(
                              platform_data,                        //
                              shell->GetSettings(),                 //
                              std::move(animator),                  //
-                             weak_io_manager_future.get(),         //
-                             unref_queue_future.get(),             //
-                             snapshot_delegate_future.get(),       //
+                             std::move(weak_io_manager),           //
+                             std::move(unref_queue),               //
+                             std::move(snapshot_delegate),         //
                              shell->is_gpu_disabled_sync_switch_,  //
                              runtime_stage_future));
       }));
 
+  auto engine = GetFutureWithPreemption(engine_future);
+  auto rasterizer = GetFutureWithPreemption(rasterizer_future);
+  auto io_manager = GetFutureWithPreemption(io_manager_future);
+
   if (!shell->Setup(std::move(platform_view),  //
-                    engine_future.get(),       //
-                    rasterizer_future.get(),   //
-                    io_manager_future.get())   //
+                    std::move(engine),         //
+                    std::move(rasterizer),     //
+                    std::move(io_manager))     //
   ) {
     return nullptr;
   }
@@ -553,7 +574,8 @@ Shell::Shell(
       std::make_shared<fml::ConditionalBasicTaskRunner>(
           task_runners_.GetIOTaskRunner(),
           [weak_io_manager_future = std::move(weak_io_manager_future)] {
-            return static_cast<bool>(weak_io_manager_future.get());
+            return static_cast<bool>(
+                GetFutureWithPreemption(weak_io_manager_future));
           });
 
   // Generate a WeakPtrFactory for use with the raster thread. This does not

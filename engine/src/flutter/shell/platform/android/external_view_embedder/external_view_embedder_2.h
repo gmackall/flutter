@@ -5,6 +5,8 @@
 #ifndef FLUTTER_SHELL_PLATFORM_ANDROID_EXTERNAL_VIEW_EMBEDDER_EXTERNAL_VIEW_EMBEDDER_2_H_
 #define FLUTTER_SHELL_PLATFORM_ANDROID_EXTERNAL_VIEW_EMBEDDER_EXTERNAL_VIEW_EMBEDDER_2_H_
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
 
@@ -83,6 +85,9 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   bool SupportsDynamicThreadMerging() override;
 
   // |ExternalViewEmbedder|
+  // Must be externally serialized with |SubmitFlutterView| and other raster
+  // frame methods (as |Shell::OnPlatformViewDestroyed| ensures by draining the
+  // raster thread before calling |Teardown| on the platform thread).
   void Teardown() override;
 
   // Gets the rect based on the device pixel ratio of a platform view displayed
@@ -108,8 +113,10 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   // Allows to create surfaces.
   const std::shared_ptr<AndroidSurfaceFactory> surface_factory_;
 
-  // Holds surfaces. Allows to recycle surfaces or allocate new ones.
-  const std::unique_ptr<SurfacePool> surface_pool_;
+  // Holds surfaces. Allows to recycle surfaces or allocate new ones. Shared
+  // with preempted asynchronous teardown tasks so they do not dereference
+  // `this` if the embedder is destroyed before the platform thread runs them.
+  const std::shared_ptr<SurfacePool> surface_pool_;
 
   // The task runners.
   const TaskRunners task_runners_;
@@ -127,6 +134,25 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   // hide an already-destroyed overlay surface.
   std::shared_ptr<OverlayLayerState> overlay_layer_state_ =
       std::make_shared<OverlayLayerState>(OverlayLayerState::kHidden);
+
+  // Monotonic epoch assigned to each |DestroySurfaces| call and the highest
+  // epoch whose |SurfacePool::DestroyLayers| has executed on the platform
+  // thread (accessed strictly on the platform thread). Prevents both a queued
+  // preempted teardown from destroying a newer overlay created after a later
+  // inline teardown and an earlier queued frame task (whose |OverlayLayerState|
+  // was moved into the preempted teardown) from calling show/hide after that
+  // inline teardown.
+  //
+  // |next_destroy_epoch_|, |overlay_layer_state_|, and |pending_destroy_done_|
+  // are mutated only under external serialization between |Teardown| and
+  // |SubmitFlutterView|.
+  uint64_t next_destroy_epoch_ = 0;
+  std::shared_ptr<uint64_t> completed_destroy_epoch_ =
+      std::make_shared<uint64_t>(0);
+
+  // Non-null while a preempted |DestroySurfaces| task is still running or
+  // queued on the platform thread; set to true once that task finishes.
+  std::shared_ptr<std::atomic<bool>> pending_destroy_done_;
 
   // The size of the root canvas.
   DlISize frame_size_;
@@ -151,9 +177,12 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   // The set of platform views that were visible in the last frame.
   absl::flat_hash_set<int64_t> views_visible_last_frame_;
 
-  // Destroys the surfaces created from the surface factory.
-  // This method schedules a task on the platform thread, and waits for
-  // the task until it completes.
+  // Destroys the surfaces created from the surface factory on the platform
+  // thread via |fml::TaskRunner::RunNowOrPostTaskAndWaitWithPreemption| with
+  // |PreemptionAction::kRunAsynchronously|, so calling off-thread while the
+  // platform thread is blocked finishes cleanup asynchronously instead of
+  // deadlocking. When called on the platform thread (such as from
+  // |Shell::OnPlatformViewDestroyed|), destruction completes inline.
   void DestroySurfaces();
 
   // Resets the state.

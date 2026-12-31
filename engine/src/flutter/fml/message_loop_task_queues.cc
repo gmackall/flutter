@@ -63,26 +63,47 @@ MessageLoopTaskQueues::MessageLoopTaskQueues() : order_(0) {
 MessageLoopTaskQueues::~MessageLoopTaskQueues() = default;
 
 void MessageLoopTaskQueues::Dispose(TaskQueueId queue_id) {
-  std::lock_guard guard(queue_mutex_);
-  const auto& queue_entry = queue_entries_.at(queue_id);
-  FML_DCHECK(queue_entry->subsumed_by == kUnmerged);
-  auto& subsumed_set = queue_entry->owner_of;
-  for (auto& subsumed : subsumed_set) {
-    queue_entries_.erase(subsumed);
+  std::vector<std::unique_ptr<TaskQueueEntry>> disposed_entries;
+  {
+    std::lock_guard guard(queue_mutex_);
+    auto owner_it = queue_entries_.find(queue_id);
+    FML_CHECK(owner_it != queue_entries_.end());
+    FML_DCHECK(owner_it->second->subsumed_by == kUnmerged);
+    auto& subsumed_set = owner_it->second->owner_of;
+    for (auto& subsumed : subsumed_set) {
+      auto it = queue_entries_.find(subsumed);
+      if (it != queue_entries_.end()) {
+        disposed_entries.push_back(std::move(it->second));
+        queue_entries_.erase(it);
+      }
+    }
+    // Erase owner queue_id last to avoid invalidating |subsumed_set|.
+    disposed_entries.push_back(std::move(owner_it->second));
+    queue_entries_.erase(owner_it);
   }
-  // Erase owner queue_id at last to avoid &subsumed_set from being invalid
-  queue_entries_.erase(queue_id);
+  // Destroy disposed entries (and any undrained tasks or drop guards) outside
+  // queue_mutex_ so task destructors cannot nest locks under queue_mutex_.
+  disposed_entries.clear();
 }
 
 void MessageLoopTaskQueues::DisposeTasks(TaskQueueId queue_id) {
-  std::lock_guard guard(queue_mutex_);
-  const auto& queue_entry = queue_entries_.at(queue_id);
-  FML_DCHECK(queue_entry->subsumed_by == kUnmerged);
-  auto& subsumed_set = queue_entry->owner_of;
-  queue_entry->task_source->ShutDown();
-  for (auto& subsumed : subsumed_set) {
-    queue_entries_.at(subsumed)->task_source->ShutDown();
+  std::vector<fml::DelayedTaskQueue> dropped_queues;
+  {
+    std::lock_guard guard(queue_mutex_);
+    const auto& queue_entry = queue_entries_.at(queue_id);
+    FML_DCHECK(queue_entry->subsumed_by == kUnmerged);
+    auto& subsumed_set = queue_entry->owner_of;
+    queue_entry->task_source->ShutDown(&dropped_queues);
+    // Only mark |queue_id|'s own task source shut down. Subsumed queues may
+    // belong to still-live MessageLoopImpls that will later be unmerged and
+    // continue accepting tasks (including their own Terminate() task).
+    for (auto& subsumed : subsumed_set) {
+      queue_entries_.at(subsumed)->task_source->TakeTasks(&dropped_queues);
+    }
   }
+  // Destroy dropped tasks outside queue_mutex_ so task destructors (such as
+  // PreemptibleTaskDropGuard) cannot nest locks under queue_mutex_.
+  dropped_queues.clear();
 }
 
 TaskSourceGrade MessageLoopTaskQueues::GetCurrentTaskSourceGrade() {
@@ -95,8 +116,11 @@ void MessageLoopTaskQueues::RegisterTask(
     fml::TimePoint target_time,
     fml::TaskSourceGrade task_source_grade) {
   std::lock_guard guard(queue_mutex_);
-  size_t order = order_++;
   const auto& queue_entry = queue_entries_.at(queue_id);
+  if (queue_entry->task_source->IsShutDown()) {
+    return;
+  }
+  size_t order = order_++;
   queue_entry->task_source->RegisterTask(
       {order, task, target_time, task_source_grade});
   TaskQueueId loop_to_wake = queue_id;
@@ -311,6 +335,15 @@ bool MessageLoopTaskQueues::Owns(TaskQueueId owner,
   }
   auto& subsumed_set = queue_entries_.at(owner)->owner_of;
   return subsumed_set.find(subsumed) != subsumed_set.end();
+}
+
+bool MessageLoopTaskQueues::IsSubsumed(TaskQueueId queue_id) const {
+  std::lock_guard guard(queue_mutex_);
+  auto it = queue_entries_.find(queue_id);
+  if (it == queue_entries_.end()) {
+    return false;
+  }
+  return it->second->subsumed_by != kUnmerged;
 }
 
 std::set<TaskQueueId> MessageLoopTaskQueues::GetSubsumedTaskQueueId(
