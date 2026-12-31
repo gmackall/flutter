@@ -378,6 +378,35 @@ class FlutterPluginTest {
     }
 
     @Test
+    fun `apply makes the host apps of a module use the NDK of the module when theirs is not installed`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        mockkObject(HostAppNdkVersion)
+        every { HostAppNdkVersion.alignWithFlutterModule(any()) } just Runs
+
+        applyPluginToModuleCapturingVariantCallback(env)
+
+        verify(exactly = 1) { HostAppNdkVersion.alignWithFlutterModule(env.project) }
+    }
+
+    @Test
+    fun `apply leaves the NDK of other projects alone when applied to an app`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+        mockkObject(HostAppNdkVersion)
+        every { HostAppNdkVersion.alignWithFlutterModule(any()) } just Runs
+
+        FlutterPlugin().apply(env.project)
+
+        verify(exactly = 0) { HostAppNdkVersion.alignWithFlutterModule(any()) }
+    }
+
+    @Test
     fun `onVariants offsets the defaultConfig versionCode for each per-ABI output for split-per-abi builds`(
         @TempDir tempDir: Path
     ) {
