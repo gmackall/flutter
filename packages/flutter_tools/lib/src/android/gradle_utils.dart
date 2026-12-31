@@ -1445,6 +1445,47 @@ var _javaAgpCompatList = const <JavaAgpCompat>[
   ),
 ];
 
+/// Returns the sorted Android NDK version directory names under
+/// `<androidSdk>/ndk` that contain a `source.properties` marker file.
+List<String> getInstalledNdkVersions(AndroidSdk androidSdk) {
+  final Directory ndkDir = androidSdk.directory.childDirectory('ndk');
+  if (!ndkDir.existsSync()) {
+    return const <String>[];
+  }
+  return ndkDir
+      .listSync()
+      .whereType<Directory>()
+      .map((Directory dir) => dir.basename)
+      .where(
+        (String version) =>
+            ndkDir.childDirectory(version).childFile('source.properties').existsSync(),
+      )
+      .toList()
+    ..sort();
+}
+
+/// Best-effort variant of [getInstalledNdkVersions] for diagnostic output such
+/// as `flutter doctor` and post-build warnings.
+///
+/// Returns `null` (and logs a trace message) if inspecting [androidSdk] fails
+/// with a [FileSystemException] or [ToolExit] (for example, when
+/// `ErrorHandlingFileSystem` wraps `EACCES`), distinguishing an unavailable
+/// inventory from an empty list (`[]`).
+List<String>? tryGetInstalledNdkVersions(AndroidSdk androidSdk, {required Logger logger}) {
+  try {
+    if (!androidSdk.directory.existsSync()) {
+      return const <String>[];
+    }
+    return getInstalledNdkVersions(androidSdk);
+  } on FileSystemException catch (error) {
+    logger.printTrace('Unable to inspect installed Android NDK versions: $error');
+    return null;
+  } on ToolExit catch (error) {
+    logger.printTrace('Unable to inspect installed Android NDK versions: $error');
+    return null;
+  }
+}
+
 /// Provides access to [GradleUtils].
 abstract interface class GradleUtilsProvider {
   GradleUtils get gradleUtils;

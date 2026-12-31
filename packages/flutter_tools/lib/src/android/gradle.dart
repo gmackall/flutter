@@ -35,6 +35,7 @@ import '../project.dart';
 import 'android_builder.dart';
 import 'android_sdk.dart';
 import 'android_studio.dart';
+import 'apk_debug_symbols.dart';
 import 'gradle_errors.dart';
 import 'gradle_utils.dart' as gradle;
 import 'gradle_utils.dart';
@@ -64,9 +65,14 @@ const _kAndroidSdkRootProperty = 'flutter.androidSdkRoot';
 const _kInstalledNdkVersionsProperty = 'flutter.installedNdkVersions';
 @visibleForTesting
 const failedToStripDebugSymbolsErrorMessage = r'''
-Release app bundle failed to strip debug symbols from native libraries.
-Please run flutter doctor and ensure that the Android toolchain does not
-report any issues.
+Release app bundle failed to strip debug symbols from native libraries, or
+Flutter could not verify the bundle (for example, because Android SDK
+`cmdline-tools` / `apkanalyzer` is missing or exited with an error).
+Please ensure that the Android NDK matching your app's `android.ndkVersion` is
+installed (and that no `doNotStrip` / `keepDebugSymbols` rule matches these
+libraries unintentionally), then run `flutter doctor` to check that the Android
+toolchain does not report any issues. Re-run with `--verbose` to inspect the
+output from Android Gradle Plugin's `strip*DebugSymbols` task.
 
 Otherwise, file an issue at https://github.com/flutter/flutter/issues''';
 
@@ -714,6 +720,7 @@ To fix this, you can either:
     final Directory apkDirectory = getApkDirectory(project);
 
     // Generate sha1 for every generated APKs.
+    final unstrippedByApk = <(String, List<UnstrippedNativeLibrary>)>[];
     for (final File apkFile in apkFilesPaths.map(apkDirectory.childFile)) {
       if (!apkFile.existsSync()) {
         _exitWithExpectedFileNotFound(
@@ -741,7 +748,100 @@ To fix this, you can either:
       if (buildInfo.codeSizeDirectory != null) {
         await _performCodeSizeAnalysis('apk', apkFile, androidBuildInfo);
       }
+
+      if (buildInfo.mode == BuildMode.release) {
+        final List<UnstrippedNativeLibrary> unstripped = findUnstrippedFlutterLibraries(
+          apkFile,
+          logger: logger,
+        );
+        if (unstripped.isNotEmpty) {
+          unstrippedByApk.add((fs.path.relative(apkFile.path), unstripped));
+        }
+      }
     }
+    if (unstrippedByApk.isNotEmpty) {
+      _warnIfApksHaveUnstrippedLibraries(unstrippedByApk, project: project);
+    }
+  }
+
+  void _warnIfApksHaveUnstrippedLibraries(
+    List<(String, List<UnstrippedNativeLibrary>)> unstrippedByApk, {
+    required FlutterProject project,
+  }) {
+    final ToolContext(:Logger logger) = _toolContext;
+    final List<String>? installedNdks = _androidSdk == null
+        ? const <String>[]
+        : tryGetInstalledNdkVersions(_androidSdk, logger: logger);
+    final String? ndkSummary = switch (installedNdks) {
+      null => null,
+      <String>[] =>
+        'No side-by-side Android NDK versions were found under the Android SDK `ndk/` directory '
+            '(Flutter defaults to ${gradle.ndkVersion}).',
+      final List<String> versions =>
+        'Installed Android NDK version(s): ${versions.join(', ')} '
+            '(Flutter defaults to ${gradle.ndkVersion}).',
+    };
+    final String headerAndList;
+    if (unstrippedByApk.length == 1) {
+      final (String apkPath, List<UnstrippedNativeLibrary> libs) = unstrippedByApk.single;
+      final String libraryList = libs
+          .map(
+            (UnstrippedNativeLibrary lib) =>
+                '  - ${lib.entryPath} (${getSizeAsPlatformMB(lib.uncompressedSize)})',
+          )
+          .join('\n');
+      headerAndList =
+          '$apkPath contains unstripped native libraries with debug symbols:\n$libraryList';
+    } else {
+      final String apkList = unstrippedByApk
+          .map(((String, List<UnstrippedNativeLibrary>) entry) {
+            final (String apkPath, List<UnstrippedNativeLibrary> libs) = entry;
+            final String formattedLibs = libs
+                .map(
+                  (UnstrippedNativeLibrary lib) =>
+                      '${lib.entryPath} (${getSizeAsPlatformMB(lib.uncompressedSize)})',
+                )
+                .join(', ');
+            return '  - $apkPath: $formattedLibs';
+          })
+          .join('\n');
+      headerAndList =
+          'The following APKs contain unstripped native libraries with debug symbols:\n$apkList';
+    }
+    final bool isEphemeralModuleHost =
+        project.isModule &&
+        project.android.hostAppGradleRoot.path == project.android.ephemeralDirectory.path;
+    final ndkLine = ndkSummary == null ? '' : '$ndkSummary\n';
+    final String remediation;
+    if (isEphemeralModuleHost) {
+      remediation =
+          'This can significantly increase APK size. Android Gradle Plugin can silently skip '
+          'stripping when the Android NDK matching `android.ndkVersion` is not installed, '
+          'or when a `doNotStrip` / `keepDebugSymbols` rule matches these libraries.\n'
+          '$ndkLine'
+          "For this module's generated `.android/app` host (which is overwritten when "
+          'regenerated), install Android NDK ${gradle.ndkVersion} rather than editing '
+          '`.android/app/build.gradle`. If a separate Android host app consumes this module, '
+          "ensure `android.ndkVersion` in that host app's `app/build.gradle` (or "
+          '`app/build.gradle.kts`) matches an installed NDK. Re-run with `--verbose` to inspect '
+          'the output from `strip*DebugSymbols`.';
+    } else {
+      final buildFileHint = project.isModule
+          ? "the module's editable host app (`android/app/build.gradle` or "
+                '`android/app/build.gradle.kts`)'
+          : '`android/app/build.gradle` (or `android/app/build.gradle.kts`)';
+      remediation =
+          'This can significantly increase APK size. Android Gradle Plugin can silently skip '
+          'stripping when the Android NDK matching `android.ndkVersion` in $buildFileHint is not '
+          'installed, or when a `doNotStrip` / `keepDebugSymbols` rule matches these libraries.\n'
+          '$ndkLine'
+          'Ensure `android.ndkVersion` matches an installed NDK (or install the required NDK), '
+          'and re-run with `--verbose` to inspect the output from `strip*DebugSymbols`.';
+    }
+    logger.printWarning(
+      '${logger.terminal.warningMark} $headerAndList\n$remediation',
+      color: TerminalColor.yellow,
+    );
   }
 
   // Checks whether AGP has successfully stripped debug symbols from native libraries
@@ -1097,7 +1197,7 @@ To fix this, you can either:
 
     final properties = <String>[
       '-P$_kAndroidSdkRootProperty=${androidSdk.directory.path}',
-      '-P$_kInstalledNdkVersionsProperty=${_getInstalledNdkVersionsForGradle(androidSdk).join(',')}',
+      '-P$_kInstalledNdkVersionsProperty=${getInstalledNdkVersions(androidSdk).join(',')}',
     ];
 
     final String? sdkManagerPath = androidSdk.sdkManagerPath;
@@ -1163,6 +1263,14 @@ void printHowToConsumeAar({
       }
     }
 ''');
+  }
+
+  if (buildModes.contains('release')) {
+    logger.printStatus(
+      "  Note: Ensure the Android NDK matching your host app's `android.ndkVersion`\n"
+      '  (Flutter defaults to ${gradle.ndkVersion}) is installed so Android Gradle Plugin\n'
+      '  can strip debug symbols from `libflutter.so` in release builds.\n',
+    );
   }
 
   logger.printStatus('To learn more, visit https://flutter.dev/to/integrate-android-archive');
@@ -1503,24 +1611,4 @@ String _getTargetPlatformByLocalEnginePath(String engineOutPath) {
     result = 'android-arm64';
   }
   return result;
-}
-
-List<String> _getInstalledNdkVersionsForGradle(AndroidSdk androidSdk) {
-  final Directory ndkDir = androidSdk.directory.childDirectory('ndk');
-  if (!ndkDir.existsSync()) {
-    return const <String>[];
-  }
-
-  final List<String> installedNdkVersions =
-      ndkDir
-          .listSync()
-          .whereType<Directory>()
-          .map((Directory dir) => dir.basename)
-          .where(
-            (String version) =>
-                ndkDir.childDirectory(version).childFile('source.properties').existsSync(),
-          )
-          .toList()
-        ..sort();
-  return installedNdkVersions;
 }

@@ -292,6 +292,32 @@ class AndroidValidator extends DoctorValidator {
       return ValidationResult(ValidationType.partial, messages, statusInfo: sdkVersionText);
     }
 
+    final List<String>? installedNdkVersions = gradle_utils.tryGetInstalledNdkVersions(
+      androidSdk,
+      logger: _logger,
+    );
+    if (installedNdkVersions != null) {
+      if (installedNdkVersions.isEmpty) {
+        messages.add(
+          const ValidationMessage.hint(
+            'No side-by-side Android NDK installed under the Android SDK `ndk/` directory '
+            '(Flutter defaults to ${gradle_utils.ndkVersion}). Flutter attempts to install the '
+            'required NDK during Gradle builds, or you can install it via Android Studio SDK '
+            'Manager (required to strip debug symbols from native libraries in release builds).',
+          ),
+        );
+      } else {
+        final String versionList = installedNdkVersions.join(', ');
+        final label = installedNdkVersions.length == 1
+            ? 'Android NDK version $versionList'
+            : 'Android NDK versions: $versionList';
+        final suffix = installedNdkVersions.contains(gradle_utils.ndkVersion)
+            ? ''
+            : ' (Flutter defaults to ${gradle_utils.ndkVersion})';
+        messages.add(ValidationMessage('$label$suffix'));
+      }
+    }
+
     _task = 'Checking for multiple ADB binaries';
     final List<File> adbCandidates = _osUtils.whichAll('adb');
     final String? sdkAdbPath = androidSdk.adbPath;

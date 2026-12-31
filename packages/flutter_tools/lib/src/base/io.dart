@@ -92,6 +92,7 @@ export 'dart:io'
         // ProcessSignal     NO! Use [ProcessSignal] below.
         ProcessStartMode,
         // RandomAccessFile  NO! Use `file_system.dart`
+        RawZLibFilter,
         SecurityContext,
         ServerSocket,
         SignalException,
