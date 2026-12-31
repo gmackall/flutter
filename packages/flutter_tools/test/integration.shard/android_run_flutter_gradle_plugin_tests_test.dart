@@ -44,6 +44,7 @@ Future<void> runFlutterGradlePluginTests({
   final RunResult runResult = await processUtils.run(<String>[
     gradleExecutable,
     'test',
+    'validatePlugins',
     ...extraGradleArguments,
   ], workingDirectory: flutterGradlePluginDirectory.path);
   expect(runResult.processResult, const ProcessResultMatcher());
@@ -56,10 +57,10 @@ void main() {
 
   test('Flutter Gradle Plugin unit tests pass against the AGP 9 line', () async {
     // The public AGP DSL is not binary-compatible between major versions everywhere (see
-    // AgpCommonExtensionWrapper.kt), so the plugin must compile and pass its tests against
-    // both the default AGP version in build.gradle.kts and the AGP version used by the
-    // project templates. This also runs the bytecode check that no compiled class
-    // references CommonExtension.
+    // AgpCommonExtensionWrapper.kt), so the plugin must compile and pass its tests and
+    // strict validatePlugins checks against both the default AGP version in build.gradle.kts
+    // and the AGP version used by the project templates. This also runs the bytecode check
+    // that no compiled class references CommonExtension.
     await runFlutterGradlePluginTests(
       extraGradleArguments: <String>[
         '-Pflutter.internal.agpVersion=$templateAndroidGradlePluginVersion',
