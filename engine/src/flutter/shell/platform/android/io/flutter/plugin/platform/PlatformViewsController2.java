@@ -526,6 +526,10 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
    */
   @VisibleForTesting
   boolean initializePlatformViewIfNeeded(int viewId) {
+    return initializePlatformViewIfNeeded(viewId, View.GONE);
+  }
+
+  private boolean initializePlatformViewIfNeeded(int viewId, int initialVisibility) {
     final PlatformView platformView = platformViews.get(viewId);
     if (platformView == null) {
       return false;
@@ -567,6 +571,10 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     // created.
     embeddedView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
 
+    // Set the target initial visibility before attaching embeddedView so a view whose first frame
+    // calls hidePlatformView() attaches suppressed without flashing VISIBLE, while a normal first
+    // display frame avoids a VISIBLE -> GONE -> VISIBLE bounce.
+    parentView.setVisibility(initialVisibility);
     parentView.addView(embeddedView);
     flutterView.addView(parentView);
     return true;
@@ -620,7 +628,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       int viewWidth,
       int viewHeight,
       @NonNull FlutterMutatorsStack mutatorsStack) {
-    if (!initializePlatformViewIfNeeded(viewId)) {
+    if (!initializePlatformViewIfNeeded(viewId, View.VISIBLE)) {
       return;
     }
 
@@ -770,7 +778,7 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   }
 
   private void applyHidePlatformView(int viewId) {
-    if (!initializePlatformViewIfNeeded(viewId)) {
+    if (!initializePlatformViewIfNeeded(viewId, View.GONE)) {
       return;
     }
 

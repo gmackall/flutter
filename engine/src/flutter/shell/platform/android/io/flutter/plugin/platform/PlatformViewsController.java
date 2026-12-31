@@ -1224,6 +1224,10 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
     // created.
     embeddedView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
 
+    // Start hidden until finishFrame() confirms the frame is ready (e.g., after the initial
+    // convertToImageView() surface switch), avoiding a VISIBLE -> GONE -> VISIBLE SurfaceView
+    // lifecycle bounce on initial mount.
+    parentView.setVisibility(View.GONE);
     parentView.addView(embeddedView);
     flutterView.addView(parentView);
     return true;
@@ -1263,7 +1267,6 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
     final FlutterMutatorView parentView = platformViewParent.get(viewId);
     // Opacity is not supported on Hybrid Composition.
     parentView.readyToDisplay(mutatorsStack, x, y, width, height, /*applyOpacity=*/ false);
-    parentView.setVisibility(View.VISIBLE);
     parentView.bringToFront();
 
     final FrameLayout.LayoutParams layoutParams =
