@@ -742,6 +742,8 @@ void main() {
       '   scrollPosition: null\n'
       '   scrollExtentMax: null\n'
       '   indexInParent: null\n'
+      '   tableRowCount: null\n'
+      '   tableColumnCount: null\n'
       '   headingLevel: 0\n'
       '   minValue: null\n'
       '   maxValue: null\n',
@@ -892,6 +894,8 @@ void main() {
       '   scrollPosition: null\n'
       '   scrollExtentMax: null\n'
       '   indexInParent: null\n'
+      '   tableRowCount: null\n'
+      '   tableColumnCount: null\n'
       '   headingLevel: 0\n'
       '   minValue: null\n'
       '   maxValue: null\n',
@@ -1116,6 +1120,210 @@ void main() {
   test('SemanticsNode.indexInParent appears in string output', () async {
     final node = SemanticsNode()..indexInParent = 10;
     expect(node.toString(), contains('indexInParent: 10'));
+  });
+
+  test('SemanticsNode.getSemanticsData populates and merges indexInParent', () {
+    final node = SemanticsNode()..indexInParent = 5;
+    expect(node.getSemanticsData().indexInParent, 5);
+    expect(node.getSemanticsData().toString(), contains('indexInParent: 5'));
+
+    final child = SemanticsNode()..indexInParent = 7;
+    final mergingParent = SemanticsNode()
+      ..updateWith(
+        config: SemanticsConfiguration()
+          ..isSemanticBoundary = true
+          ..isMergingSemanticsOfDescendants = true,
+        childrenInInversePaintOrder: <SemanticsNode>[child],
+      );
+    expect(mergingParent.getSemanticsData().indexInParent, 7);
+
+    mergingParent.indexInParent = 2;
+    expect(mergingParent.getSemanticsData().indexInParent, 2);
+  });
+
+  test('SemanticsData includes indexInParent in equality and hashCode', () {
+    final node1 = SemanticsNode()..indexInParent = 3;
+    final node2 = SemanticsNode()..indexInParent = 3;
+    final node3 = SemanticsNode()..indexInParent = 4;
+
+    final SemanticsData data1 = node1.getSemanticsData();
+    final SemanticsData data2 = node2.getSemanticsData();
+    final SemanticsData data3 = node3.getSemanticsData();
+
+    expect(data1, equals(data2));
+    expect(data1.hashCode, equals(data2.hashCode));
+    expect(data1, isNot(equals(data3)));
+  });
+
+  test('SemanticsNode.indexInParent marks node dirty only when changed', () {
+    final owner = SemanticsOwner(onSemanticsUpdate: (SemanticsUpdate update) => update.dispose());
+    addTearDown(owner.dispose);
+
+    final node = SemanticsNode.root(owner: owner);
+    owner.sendSemanticsUpdate();
+    expect(node.debugIsDirty, isFalse);
+
+    node.indexInParent = null;
+    expect(node.debugIsDirty, isFalse);
+
+    node.indexInParent = 2;
+    expect(node.debugIsDirty, isTrue);
+
+    owner.sendSemanticsUpdate();
+    expect(node.debugIsDirty, isFalse);
+
+    node.indexInParent = 2;
+    expect(node.debugIsDirty, isFalse);
+  });
+
+  test('SemanticsNode preserves parent-assigned indexInParent across config updates', () {
+    final owner = SemanticsOwner(onSemanticsUpdate: (SemanticsUpdate update) => update.dispose());
+    addTearDown(owner.dispose);
+
+    final parent = SemanticsNode.root(owner: owner)..rect = const Rect.fromLTRB(0, 0, 100, 100);
+    final child = SemanticsNode()
+      ..rect = const Rect.fromLTRB(0, 0, 50, 50)
+      ..updateWith(
+        config: SemanticsConfiguration()
+          ..isSemanticBoundary = true
+          ..textDirection = TextDirection.ltr
+          ..label = 'initial',
+      );
+    parent.updateWith(
+      config: SemanticsConfiguration(),
+      childrenInInversePaintOrder: <SemanticsNode>[child],
+    );
+    child.indexInParent = 1;
+    owner.sendSemanticsUpdate();
+    expect(child.debugIsDirty, isFalse);
+
+    // Updating only the label with config.indexInParent still null keeps 1.
+    child.updateWith(
+      config: SemanticsConfiguration()
+        ..isSemanticBoundary = true
+        ..textDirection = TextDirection.ltr
+        ..label = 'updated',
+    );
+    expect(child.indexInParent, 1);
+    expect(child.debugIsDirty, isTrue);
+    owner.sendSemanticsUpdate();
+
+    // A config-provided indexInParent update does not override the parent-assigned
+    // value or dirty the node, and becomes visible once cleared or dropped.
+    child.updateWith(
+      config: SemanticsConfiguration()
+        ..isSemanticBoundary = true
+        ..textDirection = TextDirection.ltr
+        ..label = 'updated'
+        ..indexInParent = 3,
+    );
+    expect(child.indexInParent, 1);
+    expect(child.debugIsDirty, isFalse);
+
+    child.indexInParent = null;
+    expect(child.indexInParent, 3);
+    expect(child.debugIsDirty, isTrue);
+    owner.sendSemanticsUpdate();
+
+    // Removing a config-provided indexInParent when no parent override is active
+    // clears it to null and marks the node dirty.
+    child.updateWith(
+      config: SemanticsConfiguration()
+        ..isSemanticBoundary = true
+        ..textDirection = TextDirection.ltr
+        ..label = 'updated',
+    );
+    expect(child.indexInParent, isNull);
+    expect(child.debugIsDirty, isTrue);
+    owner.sendSemanticsUpdate();
+
+    // Dropping a child clears a parent-assigned indexInParent back to its latest
+    // config value (even if config changed while the override was active).
+    child.indexInParent = 2;
+    child.updateWith(
+      config: SemanticsConfiguration()
+        ..isSemanticBoundary = true
+        ..textDirection = TextDirection.ltr
+        ..label = 'updated'
+        ..indexInParent = 7,
+    );
+    expect(child.indexInParent, 2);
+    parent.updateWith(
+      config: SemanticsConfiguration(),
+      childrenInInversePaintOrder: <SemanticsNode>[],
+    );
+    expect(child.indexInParent, 7);
+
+    // Clear config index before the reparent-steal check below.
+    child.updateWith(config: SemanticsConfiguration()..isSemanticBoundary = true);
+    expect(child.indexInParent, isNull);
+
+    // Eagerly stealing a child into another parent resets its old parent-assigned
+    // index during adoption, and the stale old parent's later updateWith does not
+    // clear the index assigned by the new parent.
+    final row0 = SemanticsNode()..rect = const Rect.fromLTRB(0, 0, 100, 50);
+    final row1 = SemanticsNode()..rect = const Rect.fromLTRB(0, 50, 100, 100);
+    parent.updateWith(
+      config: SemanticsConfiguration(),
+      childrenInInversePaintOrder: <SemanticsNode>[row0, row1],
+    );
+    row1.updateWith(
+      config: SemanticsConfiguration(),
+      childrenInInversePaintOrder: <SemanticsNode>[child],
+    );
+    child.indexInParent = 0;
+    row0.updateWith(
+      config: SemanticsConfiguration(),
+      childrenInInversePaintOrder: <SemanticsNode>[child],
+    );
+    expect(child.indexInParent, isNull);
+    child.indexInParent = 1;
+    row1.updateWith(
+      config: SemanticsConfiguration(),
+      childrenInInversePaintOrder: <SemanticsNode>[],
+    );
+    expect(child.indexInParent, 1);
+  });
+
+  test('SemanticsData and SemanticsConfiguration support tableRowCount and tableColumnCount', () {
+    final config = SemanticsConfiguration()
+      ..tableRowCount = 3
+      ..tableColumnCount = 4;
+    final SemanticsConfiguration copied = config.copy();
+    expect(copied.tableRowCount, 3);
+    expect(copied.tableColumnCount, 4);
+
+    final absorbed = SemanticsConfiguration()..absorb(config);
+    expect(absorbed.tableRowCount, 3);
+    expect(absorbed.tableColumnCount, 4);
+
+    final owner = SemanticsOwner(onSemanticsUpdate: (SemanticsUpdate update) => update.dispose());
+    addTearDown(owner.dispose);
+    final node = SemanticsNode.root(owner: owner)..updateWith(config: config);
+    final SemanticsData data = node.getSemanticsData();
+    expect(data.tableRowCount, 3);
+    expect(data.tableColumnCount, 4);
+    expect(data.toString(), contains('tableRowCount: 3'));
+    expect(data.toString(), contains('tableColumnCount: 4'));
+    owner.sendSemanticsUpdate();
+
+    // Changing only tableColumnCount marks the node dirty and changes equality.
+    node.updateWith(
+      config: SemanticsConfiguration()
+        ..tableRowCount = 3
+        ..tableColumnCount = 5,
+    );
+    expect(node.debugIsDirty, isTrue);
+    expect(node.getSemanticsData(), isNot(equals(data)));
+
+    final sameNode = SemanticsNode()
+      ..updateWith(
+        config: SemanticsConfiguration()
+          ..tableRowCount = 3
+          ..tableColumnCount = 4,
+      );
+    expect(sameNode.getSemanticsData(), equals(data));
+    expect(sameNode.getSemanticsData().hashCode, equals(data.hashCode));
   });
 
   group('SemanticsLabelBuilder', () {

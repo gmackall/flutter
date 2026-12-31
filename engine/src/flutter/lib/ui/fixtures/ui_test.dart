@@ -488,6 +488,105 @@ void sendSemanticsUpdateWithIsLink() {
   _semanticsUpdate(builder.build());
 }
 
+@pragma('vm:entry-point')
+void sendSemanticsUpdateWithIndexInParent() {
+  final SemanticsUpdateBuilder builder = SemanticsUpdateBuilder();
+
+  final Float64List transform = Float64List(16);
+  final Int32List childrenInTraversalOrder = Int32List(0);
+  final Int32List childrenInHitTestOrder = Int32List(0);
+  final Int32List additionalActions = Int32List(0);
+  // Identity matrix 4x4.
+  transform[0] = 1;
+  transform[5] = 1;
+  transform[10] = 1;
+  transform[15] = 1;
+  builder.updateNode(
+    id: 0,
+    flags: SemanticsFlags.none,
+    actions: 0,
+    maxValueLength: 0,
+    currentValueLength: 0,
+    textSelectionBase: -1,
+    textSelectionExtent: -1,
+    platformViewId: -1,
+    scrollChildren: 0,
+    scrollIndex: 0,
+    traversalParent: 0,
+    scrollPosition: 0,
+    scrollExtentMax: 0,
+    scrollExtentMin: 0,
+    rect: Rect.fromLTRB(0, 0, 10, 10),
+    identifier: 'default',
+    label: 'default',
+    labelAttributes: const <StringAttribute>[],
+    value: '',
+    valueAttributes: const <StringAttribute>[],
+    increasedValue: '',
+    increasedValueAttributes: const <StringAttribute>[],
+    decreasedValue: '',
+    decreasedValueAttributes: const <StringAttribute>[],
+    hint: '',
+    hintAttributes: const <StringAttribute>[],
+    tooltip: '',
+    textDirection: TextDirection.ltr,
+    transform: transform,
+    hitTestTransform: transform,
+    childrenInTraversalOrder: childrenInTraversalOrder,
+    childrenInHitTestOrder: childrenInHitTestOrder,
+    additionalActions: additionalActions,
+    controlsNodes: null,
+    inputType: SemanticsInputType.none,
+    locale: null,
+    minValue: '',
+    maxValue: '',
+  );
+  builder.updateNode(
+    id: 1,
+    flags: SemanticsFlags.none,
+    actions: 0,
+    maxValueLength: 0,
+    currentValueLength: 0,
+    textSelectionBase: -1,
+    textSelectionExtent: -1,
+    platformViewId: -1,
+    scrollChildren: 0,
+    scrollIndex: 0,
+    traversalParent: 0,
+    indexInParent: 4,
+    tableRowCount: 3,
+    tableColumnCount: 2,
+    scrollPosition: 0,
+    scrollExtentMax: 0,
+    scrollExtentMin: 0,
+    rect: Rect.fromLTRB(0, 0, 10, 10),
+    identifier: 'indexed',
+    label: 'indexed',
+    labelAttributes: const <StringAttribute>[],
+    value: '',
+    valueAttributes: const <StringAttribute>[],
+    increasedValue: '',
+    increasedValueAttributes: const <StringAttribute>[],
+    decreasedValue: '',
+    decreasedValueAttributes: const <StringAttribute>[],
+    hint: '',
+    hintAttributes: const <StringAttribute>[],
+    tooltip: '',
+    textDirection: TextDirection.ltr,
+    transform: transform,
+    hitTestTransform: transform,
+    childrenInTraversalOrder: childrenInTraversalOrder,
+    childrenInHitTestOrder: childrenInHitTestOrder,
+    additionalActions: additionalActions,
+    controlsNodes: null,
+    inputType: SemanticsInputType.none,
+    locale: null,
+    minValue: '',
+    maxValue: '',
+  );
+  _semanticsUpdate(builder.build());
+}
+
 @pragma('vm:external-name', 'SemanticsUpdate')
 external void _semanticsUpdate(SemanticsUpdate update);
 

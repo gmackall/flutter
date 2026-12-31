@@ -3,6 +3,13 @@
 // found in the LICENSE file.
 
 #include "flutter/lib/ui/semantics/semantics_update_builder.h"
+
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+
+#include "flutter/fml/closure.h"
 #include "flutter/shell/common/shell_test.h"
 
 #include "gtest/gtest.h"
@@ -222,6 +229,97 @@ TEST_F(SemanticsUpdateBuilderTest, CanSetIsLink) {
 
   message_latch->Wait();
   DestroyShell(std::move(shell), task_runners);
+}
+
+TEST_F(SemanticsUpdateBuilderTest, CanHandleSemanticsIndexInParent) {
+  struct ObservedUpdate {
+    std::mutex mutex;
+    bool callback_invoked = false;
+    bool run_failed = false;
+    std::string dart_error;
+    size_t node_count = 0;
+    std::optional<int32_t> index0;
+    std::optional<int32_t> row_count0;
+    std::optional<int32_t> col_count0;
+    std::optional<int32_t> index1;
+    std::optional<int32_t> row_count1;
+    std::optional<int32_t> col_count1;
+  };
+
+  auto message_latch = std::make_shared<fml::AutoResetWaitableEvent>();
+  auto observed = std::make_shared<ObservedUpdate>();
+
+  auto nativeSemanticsUpdate = [message_latch,
+                                observed](Dart_NativeArguments args) {
+    fml::ScopedCleanupClosure signal(
+        [message_latch]() { message_latch->Signal(); });
+    auto handle = Dart_GetNativeArgument(args, 0);
+    intptr_t peer = 0;
+    Dart_Handle result = Dart_GetNativeInstanceField(
+        handle, tonic::DartWrappable::kPeerIndex, &peer);
+    std::scoped_lock lock(observed->mutex);
+    observed->callback_invoked = true;
+    if (Dart_IsError(result)) {
+      observed->dart_error = Dart_GetError(result);
+      return;
+    }
+    SemanticsUpdate* update = reinterpret_cast<SemanticsUpdate*>(peer);
+    SemanticsNodeUpdates nodes = update->takeNodes();
+    observed->node_count = nodes.size();
+    if (auto found0 = nodes.find(0); found0 != nodes.end()) {
+      observed->index0 = found0->second.indexInParent;
+      observed->row_count0 = found0->second.tableRowCount;
+      observed->col_count0 = found0->second.tableColumnCount;
+    }
+    if (auto found1 = nodes.find(1); found1 != nodes.end()) {
+      observed->index1 = found1->second.indexInParent;
+      observed->row_count1 = found1->second.tableRowCount;
+      observed->col_count1 = found1->second.tableColumnCount;
+    }
+  };
+
+  Settings settings = CreateSettingsForFixture();
+  TaskRunners task_runners("test",                  // label
+                           GetCurrentTaskRunner(),  // platform
+                           CreateNewThread(),       // raster
+                           CreateNewThread(),       // ui
+                           CreateNewThread()        // io
+  );
+
+  AddNativeCallback("SemanticsUpdate",
+                    CREATE_NATIVE_ENTRY(nativeSemanticsUpdate));
+
+  std::unique_ptr<Shell> shell = CreateShell(settings, task_runners);
+
+  ASSERT_TRUE(shell->IsSetup());
+  auto configuration = RunConfiguration::InferFromSettings(settings);
+  configuration.SetEntrypoint("sendSemanticsUpdateWithIndexInParent");
+
+  shell->RunEngine(std::move(configuration),
+                   [message_latch, observed](Engine::RunStatus status) {
+                     if (status != Engine::RunStatus::Success) {
+                       std::scoped_lock lock(observed->mutex);
+                       observed->run_failed = true;
+                       message_latch->Signal();
+                     }
+                   });
+
+  const bool timed_out =
+      message_latch->WaitWithTimeout(fml::TimeDelta::FromSeconds(10));
+  DestroyShell(std::move(shell), task_runners);
+
+  std::scoped_lock lock(observed->mutex);
+  EXPECT_FALSE(timed_out);
+  EXPECT_FALSE(observed->run_failed);
+  ASSERT_TRUE(observed->callback_invoked);
+  EXPECT_TRUE(observed->dart_error.empty()) << observed->dart_error;
+  EXPECT_EQ(observed->node_count, static_cast<size_t>(2));
+  EXPECT_EQ(observed->index0, -1);
+  EXPECT_EQ(observed->row_count0, -1);
+  EXPECT_EQ(observed->col_count0, -1);
+  EXPECT_EQ(observed->index1, 4);
+  EXPECT_EQ(observed->row_count1, 3);
+  EXPECT_EQ(observed->col_count1, 2);
 }
 
 }  // namespace testing

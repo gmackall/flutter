@@ -42,6 +42,9 @@ TEST(PlatformViewShell, UpdateSemanticsDoesFlutterViewUpdateSemantics) {
   buffer_int32[position++] = node0.scrollChildren;
   buffer_int32[position++] = node0.scrollIndex;
   buffer_int32[position++] = node0.traversalParent;
+  buffer_int32[position++] = node0.indexInParent;
+  buffer_int32[position++] = node0.tableRowCount;
+  buffer_int32[position++] = node0.tableColumnCount;
   buffer_float32[position++] = static_cast<float>(node0.scrollPosition);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMax);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMin);
@@ -116,6 +119,9 @@ TEST(PlatformViewShell, UpdateSemanticsDoesUpdateLinkUrl) {
   buffer_int32[position++] = node0.scrollChildren;
   buffer_int32[position++] = node0.scrollIndex;
   buffer_int32[position++] = node0.traversalParent;
+  buffer_int32[position++] = node0.indexInParent;
+  buffer_int32[position++] = node0.tableRowCount;
+  buffer_int32[position++] = node0.tableColumnCount;
   buffer_float32[position++] = static_cast<float>(node0.scrollPosition);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMax);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMin);
@@ -191,6 +197,9 @@ TEST(PlatformViewShell, UpdateSemanticsDoesUpdateLocale) {
   buffer_int32[position++] = node0.scrollChildren;
   buffer_int32[position++] = node0.scrollIndex;
   buffer_int32[position++] = node0.traversalParent;
+  buffer_int32[position++] = node0.indexInParent;
+  buffer_int32[position++] = node0.tableRowCount;
+  buffer_int32[position++] = node0.tableColumnCount;
   buffer_float32[position++] = static_cast<float>(node0.scrollPosition);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMax);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMin);
@@ -281,6 +290,9 @@ TEST(PlatformViewShell,
   buffer_int32[position++] = node0.scrollChildren;
   buffer_int32[position++] = node0.scrollIndex;
   buffer_int32[position++] = node0.traversalParent;
+  buffer_int32[position++] = node0.indexInParent;
+  buffer_int32[position++] = node0.tableRowCount;
+  buffer_int32[position++] = node0.tableColumnCount;
   buffer_float32[position++] = static_cast<float>(node0.scrollPosition);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMax);
   buffer_float32[position++] = static_cast<float>(node0.scrollExtentMin);
@@ -364,6 +376,91 @@ TEST(PlatformViewShell,
                              expected_actions_buffer, expected_action_strings));
   // Creates empty update.
   flutter::SemanticsNodeUpdates update;
+  delegate->UpdateSemantics(update, actions);
+}
+
+TEST(PlatformViewShell, UpdateSemanticsDoesUpdateIndexInParent) {
+  auto jni_mock = std::make_shared<JNIMock>();
+  auto delegate = std::make_unique<PlatformViewAndroidDelegate>(jni_mock);
+
+  flutter::SemanticsNodeUpdates update;
+  flutter::SemanticsNode node0;
+  node0.id = 7;
+  node0.flags.isHeader = true;
+  node0.actions = 1;
+  node0.identifier = "identifier";
+  node0.label = "label";
+  node0.indexInParent = 3;
+  node0.tableRowCount = 4;
+  node0.tableColumnCount = 5;
+  node0.role = flutter::SemanticsRole::kTable;
+  update.insert(std::make_pair(7, node0));
+
+  std::vector<uint8_t> expected_buffer(
+      PlatformViewAndroidDelegate::kBytesPerNode);
+  std::vector<std::vector<uint8_t>> expected_string_attribute_args(0);
+  size_t position = 0;
+  int32_t* buffer_int32 = reinterpret_cast<int32_t*>(&expected_buffer[0]);
+  float* buffer_float32 = reinterpret_cast<float*>(&expected_buffer[0]);
+  std::vector<std::string> expected_strings;
+  buffer_int32[position++] = 7;                    // node0.id
+  const int64_t expected_flags = INT64_C(1) << 9;  // isHeader
+  std::memcpy(&buffer_int32[position], &expected_flags, sizeof(expected_flags));
+  position += 2;
+  buffer_int32[position++] = 1;   // node0.actions
+  buffer_int32[position++] = -1;  // node0.maxValueLength
+  buffer_int32[position++] = -1;  // node0.currentValueLength
+  buffer_int32[position++] = -1;  // node0.textSelectionBase
+  buffer_int32[position++] = -1;  // node0.textSelectionExtent
+  buffer_int32[position++] = -1;  // node0.platformViewId
+  buffer_int32[position++] = 0;   // node0.scrollChildren
+  buffer_int32[position++] = 0;   // node0.scrollIndex
+  buffer_int32[position++] = 0;   // node0.traversalParent
+  buffer_int32[position++] = 3;   // node0.indexInParent
+  buffer_int32[position++] = 4;   // node0.tableRowCount
+  buffer_int32[position++] = 5;   // node0.tableColumnCount
+  buffer_float32[position++] = static_cast<float>(node0.scrollPosition);
+  buffer_float32[position++] = static_cast<float>(node0.scrollExtentMax);
+  buffer_float32[position++] = static_cast<float>(node0.scrollExtentMin);
+  buffer_int32[position++] =
+      static_cast<int32_t>(flutter::SemanticsRole::kTable);
+  buffer_int32[position++] = expected_strings.size();  // node0.identifier
+  expected_strings.push_back("identifier");
+  buffer_int32[position++] = expected_strings.size();  // node0.label
+  expected_strings.push_back("label");
+  buffer_int32[position++] = -1;      // node0.labelAttributes
+  buffer_int32[position++] = -1;      // node0.value
+  buffer_int32[position++] = -1;      // node0.valueAttributes
+  buffer_int32[position++] = -1;      // node0.increasedValue
+  buffer_int32[position++] = -1;      // node0.increasedValueAttributes
+  buffer_int32[position++] = -1;      // node0.decreasedValue
+  buffer_int32[position++] = -1;      // node0.decreasedValueAttributes
+  buffer_int32[position++] = -1;      // node0.hint
+  buffer_int32[position++] = -1;      // node0.hintAttributes
+  buffer_int32[position++] = -1;      // node0.tooltip
+  buffer_int32[position++] = -1;      // node0.linkUrl
+  buffer_int32[position++] = -1;      // node0.locale
+  buffer_int32[position++] = -1;      // node0.minValue
+  buffer_int32[position++] = -1;      // node0.maxValue
+  buffer_int32[position++] = 0;       // node0.headingLevel
+  buffer_int32[position++] = 0;       // node0.textDirection
+  buffer_float32[position++] = 0.0f;  // node0.rect.left()
+  buffer_float32[position++] = 0.0f;  // node0.rect.top()
+  buffer_float32[position++] = 0.0f;  // node0.rect.right()
+  buffer_float32[position++] = 0.0f;  // node0.rect.bottom()
+  node0.transform.getColMajor(&buffer_float32[position]);
+  position += 16;
+  node0.hitTestTransform.getColMajor(&buffer_float32[position]);
+  position += 16;
+  buffer_int32[position++] = 0;  // node0.childrenInTraversalOrder.size();
+  buffer_int32[position++] = 0;  // node0.childrenInHitTestOrder.size();
+  buffer_int32[position++] = 0;  // node0.customAccessibilityActions.size();
+  ASSERT_EQ(position * sizeof(int32_t),
+            PlatformViewAndroidDelegate::kBytesPerNode);
+  EXPECT_CALL(*jni_mock,
+              FlutterViewUpdateSemantics(expected_buffer, expected_strings,
+                                         expected_string_attribute_args));
+  flutter::CustomAccessibilityActionUpdates actions;
   delegate->UpdateSemantics(update, actions);
 }
 

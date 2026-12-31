@@ -23,6 +23,9 @@ typedef SemanticsNodeUpdateObservation = ({
   Int32List childrenInTraversalOrder,
   Int32List childrenInHitTestOrder,
   Float64List transform,
+  int indexInParent,
+  int tableRowCount,
+  int tableColumnCount,
 });
 
 void main() {
@@ -1167,6 +1170,376 @@ void main() {
       handle.dispose();
     },
   );
+
+  testWidgets('Table sends row and cell indexInParent in semantics updates', (
+    WidgetTester tester,
+  ) async {
+    final SemanticsHandle handle = tester.ensureSemantics();
+    try {
+      await tester.pumpWidget(const Placeholder(), phase: EnginePhase.build);
+      SemanticsUpdateBuilderSpy.observations.clear();
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Table(
+            children: const <TableRow>[
+              TableRow(
+                children: <Widget>[
+                  Text('R0C0'),
+                  TableCell(child: Text('R0C1')),
+                ],
+              ),
+              TableRow(children: <Widget>[SizedBox.shrink(), Text('R1C1')]),
+            ],
+          ),
+        ),
+      );
+
+      SemanticsNode cellFor(String label) {
+        SemanticsNode? node = tester.getSemantics(find.text(label));
+        while (node != null && node.role != SemanticsRole.cell) {
+          node = node.parent;
+        }
+        return node!;
+      }
+
+      final SemanticsNode r0c0 = cellFor('R0C0');
+      final SemanticsNode r0c1 = cellFor('R0C1');
+      final SemanticsNode r1c1 = cellFor('R1C1');
+      final SemanticsNode row0 = r0c0.parent!;
+      final SemanticsNode row1 = r1c1.parent!;
+      final SemanticsNode table = row0.parent!;
+
+      expect(row0.role, SemanticsRole.row);
+      expect(row1.role, SemanticsRole.row);
+      expect(table.role, SemanticsRole.table);
+      expect(SemanticsUpdateBuilderSpy.observations[table.id]!.indexInParent, -1);
+      expect(SemanticsUpdateBuilderSpy.observations[table.id]!.tableRowCount, 2);
+      expect(SemanticsUpdateBuilderSpy.observations[table.id]!.tableColumnCount, 2);
+      expect(SemanticsUpdateBuilderSpy.observations[row0.id]!.indexInParent, 0);
+      expect(SemanticsUpdateBuilderSpy.observations[row0.id]!.tableRowCount, -1);
+      expect(SemanticsUpdateBuilderSpy.observations[row0.id]!.tableColumnCount, -1);
+      expect(SemanticsUpdateBuilderSpy.observations[row1.id]!.indexInParent, 1);
+      expect(SemanticsUpdateBuilderSpy.observations[r0c0.id]!.indexInParent, 0);
+      expect(SemanticsUpdateBuilderSpy.observations[r0c1.id]!.indexInParent, 1);
+      expect(SemanticsUpdateBuilderSpy.observations[r1c1.id]!.indexInParent, 1);
+    } finally {
+      SemanticsUpdateBuilderSpy.observations.clear();
+      handle.dispose();
+    }
+  });
+
+  testWidgets('Table sends authoritative dimensions with a trailing empty column', (
+    WidgetTester tester,
+  ) async {
+    final SemanticsHandle handle = tester.ensureSemantics();
+    try {
+      await tester.pumpWidget(const Placeholder(), phase: EnginePhase.build);
+      SemanticsUpdateBuilderSpy.observations.clear();
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Table(
+            children: const <TableRow>[
+              TableRow(children: <Widget>[Text('A'), SizedBox.shrink()]),
+              TableRow(children: <Widget>[Text('B'), SizedBox.shrink()]),
+            ],
+          ),
+        ),
+      );
+
+      SemanticsNode? table = tester.getSemantics(find.text('A'));
+      while (table != null && table.role != SemanticsRole.table) {
+        table = table.parent;
+      }
+      expect(table, isNotNull);
+      expect(SemanticsUpdateBuilderSpy.observations[table!.id]!.tableRowCount, 2);
+      expect(SemanticsUpdateBuilderSpy.observations[table.id]!.tableColumnCount, 2);
+    } finally {
+      SemanticsUpdateBuilderSpy.observations.clear();
+      handle.dispose();
+    }
+  });
+
+  testWidgets('Table preserves reused cell indexInParent across cell-only boundary updates', (
+    WidgetTester tester,
+  ) async {
+    final SemanticsHandle handle = tester.ensureSemantics();
+    final labelNotifier = ValueNotifier<String>('Score');
+    addTearDown(labelNotifier.dispose);
+    try {
+      await tester.pumpWidget(const Placeholder(), phase: EnginePhase.build);
+      SemanticsUpdateBuilderSpy.observations.clear();
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Table(
+            children: <TableRow>[
+              TableRow(
+                children: <Widget>[
+                  const SizedBox(width: 100, height: 40, child: Text('Name')),
+                  SizedBox(
+                    width: 100,
+                    height: 40,
+                    child: ValueListenableBuilder<String>(
+                      valueListenable: labelNotifier,
+                      builder: (BuildContext context, String label, Widget? child) {
+                        return Semantics(
+                          container: true,
+                          role: SemanticsRole.columnHeader,
+                          label: label,
+                          child: const SizedBox.expand(),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final SemanticsNode headerNode = tester.getSemantics(find.bySemanticsLabel('Score'));
+      expect(headerNode.role, SemanticsRole.columnHeader);
+      expect(SemanticsUpdateBuilderSpy.observations[headerNode.id]!.indexInParent, 1);
+
+      SemanticsUpdateBuilderSpy.observations.clear();
+      labelNotifier.value = 'Points';
+      await tester.pump();
+
+      expect(SemanticsUpdateBuilderSpy.observations.containsKey(headerNode.id), isTrue);
+      expect(SemanticsUpdateBuilderSpy.observations[headerNode.id]!.label, 'Points');
+      expect(SemanticsUpdateBuilderSpy.observations[headerNode.id]!.indexInParent, 1);
+    } finally {
+      SemanticsUpdateBuilderSpy.observations.clear();
+      handle.dispose();
+    }
+  });
+
+  testWidgets('Reparenting a cell out of a Table clears its table-assigned indexInParent', (
+    WidgetTester tester,
+  ) async {
+    final SemanticsHandle handle = tester.ensureSemantics();
+    final GlobalKey cellKey = GlobalKey();
+    Widget buildCell({required SemanticsRole role}) {
+      return Semantics(
+        key: cellKey,
+        container: true,
+        role: role,
+        label: 'Movable',
+        child: const SizedBox(width: 100, height: 40),
+      );
+    }
+
+    try {
+      await tester.pumpWidget(const Placeholder(), phase: EnginePhase.build);
+      SemanticsUpdateBuilderSpy.observations.clear();
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Table(
+            children: <TableRow>[
+              TableRow(
+                children: <Widget>[
+                  const SizedBox(width: 100, height: 40, child: Text('Col0')),
+                  buildCell(role: SemanticsRole.columnHeader),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final SemanticsNode cellNode = tester.getSemantics(find.byKey(cellKey));
+      expect(SemanticsUpdateBuilderSpy.observations[cellNode.id]!.indexInParent, 1);
+
+      SemanticsUpdateBuilderSpy.observations.clear();
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Column(children: <Widget>[buildCell(role: SemanticsRole.none)]),
+        ),
+      );
+
+      final SemanticsNode movedNode = tester.getSemantics(find.byKey(cellKey));
+      expect(movedNode.id, cellNode.id);
+      expect(SemanticsUpdateBuilderSpy.observations[movedNode.id]!.indexInParent, -1);
+    } finally {
+      SemanticsUpdateBuilderSpy.observations.clear();
+      handle.dispose();
+    }
+  });
+
+  testWidgets('Moving a reused cell between rows updates its indexInParent', (
+    WidgetTester tester,
+  ) async {
+    final SemanticsHandle handle = tester.ensureSemantics();
+    final GlobalKey cellKey = GlobalKey();
+    Widget buildCell() {
+      return Semantics(
+        key: cellKey,
+        container: true,
+        role: SemanticsRole.columnHeader,
+        label: 'Swappable',
+        child: const SizedBox.expand(),
+      );
+    }
+
+    try {
+      await tester.pumpWidget(const Placeholder(), phase: EnginePhase.build);
+      SemanticsUpdateBuilderSpy.observations.clear();
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Table(
+            children: <TableRow>[
+              TableRow(
+                children: <Widget>[
+                  const SizedBox(width: 100, height: 40, child: Text('R0C0')),
+                  SizedBox(width: 100, height: 40, child: buildCell()),
+                ],
+              ),
+              const TableRow(
+                children: <Widget>[
+                  SizedBox(width: 100, height: 40, child: Text('R1C0')),
+                  SizedBox(width: 100, height: 40, child: Text('R1C1')),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final SemanticsNode initialNode = tester.getSemantics(find.byKey(cellKey));
+      expect(SemanticsUpdateBuilderSpy.observations[initialNode.id]!.indexInParent, 1);
+
+      // Move from row 0 col 1 into row 1 col 0 so the reused node is reparented
+      // across rows within the same Table.
+      SemanticsUpdateBuilderSpy.observations.clear();
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Table(
+            children: <TableRow>[
+              const TableRow(
+                children: <Widget>[
+                  SizedBox(width: 100, height: 40, child: Text('R0C0')),
+                  SizedBox(width: 100, height: 40, child: Text('R0C1')),
+                ],
+              ),
+              TableRow(
+                children: <Widget>[
+                  SizedBox(width: 100, height: 40, child: buildCell()),
+                  const SizedBox(width: 100, height: 40, child: Text('R1C1')),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final SemanticsNode movedNode = tester.getSemantics(find.byKey(cellKey));
+      expect(movedNode.id, initialNode.id);
+      expect(SemanticsUpdateBuilderSpy.observations[movedNode.id]!.indexInParent, 0);
+    } finally {
+      SemanticsUpdateBuilderSpy.observations.clear();
+      handle.dispose();
+    }
+  });
+
+  testWidgets('Merged IndexedSemantics update inside a Table cell preserves column until dropped', (
+    WidgetTester tester,
+  ) async {
+    final SemanticsHandle handle = tester.ensureSemantics();
+    final GlobalKey cellKey = GlobalKey();
+    final indexNotifier = ValueNotifier<int>(1);
+    addTearDown(indexNotifier.dispose);
+
+    Widget buildCell({required SemanticsRole role}) {
+      return Semantics(
+        key: cellKey,
+        container: true,
+        role: role,
+        label: 'Score',
+        child: ValueListenableBuilder<int>(
+          valueListenable: indexNotifier,
+          builder: (BuildContext context, int index, Widget? child) {
+            return IndexedSemantics(index: index, child: const SizedBox.expand());
+          },
+        ),
+      );
+    }
+
+    try {
+      await tester.pumpWidget(const Placeholder(), phase: EnginePhase.build);
+      SemanticsUpdateBuilderSpy.observations.clear();
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Table(
+            children: <TableRow>[
+              TableRow(
+                children: <Widget>[
+                  const SizedBox(width: 100, height: 40, child: Text('Name')),
+                  SizedBox(
+                    width: 100,
+                    height: 40,
+                    child: buildCell(role: SemanticsRole.columnHeader),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final SemanticsNode headerNode = tester.getSemantics(find.byKey(cellKey));
+      expect(headerNode.role, SemanticsRole.columnHeader);
+      expect(headerNode.indexInParent, 1);
+      expect(SemanticsUpdateBuilderSpy.observations[headerNode.id]!.indexInParent, 1);
+      final SemanticsNode tableNode = headerNode.parent!.parent!;
+      expect(tableNode.role, SemanticsRole.table);
+      expect(SemanticsUpdateBuilderSpy.observations[tableNode.id]!.tableColumnCount, 2);
+
+      // Update the merged IndexedSemantics from 1 -> 7 without re-laying out the
+      // table. The table's column 1 override must remain intact.
+      SemanticsUpdateBuilderSpy.observations.clear();
+      indexNotifier.value = 7;
+      await tester.pump();
+
+      expect(headerNode.indexInParent, 1);
+      expect(SemanticsUpdateBuilderSpy.observations.containsKey(headerNode.id), isFalse);
+
+      // Once reparented out of the table, the cell exposes its latest merged
+      // IndexedSemantics value (7).
+      SemanticsUpdateBuilderSpy.observations.clear();
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Column(
+            children: <Widget>[
+              SizedBox(width: 100, height: 40, child: buildCell(role: SemanticsRole.none)),
+            ],
+          ),
+        ),
+      );
+
+      final SemanticsNode movedNode = tester.getSemantics(find.byKey(cellKey));
+      expect(movedNode.id, headerNode.id);
+      expect(movedNode.indexInParent, 7);
+      expect(SemanticsUpdateBuilderSpy.observations[movedNode.id]!.indexInParent, 7);
+    } finally {
+      SemanticsUpdateBuilderSpy.observations.clear();
+      handle.dispose();
+    }
+  });
 }
 
 /// Mirrors how an embedder maintains its copy of the semantics tree from the
@@ -1310,6 +1683,9 @@ class SemanticsUpdateBuilderSpy extends Fake implements ui.SemanticsUpdateBuilde
     required int scrollChildren,
     required int scrollIndex,
     required int? traversalParent,
+    int indexInParent = -1,
+    int tableRowCount = -1,
+    int tableColumnCount = -1,
     required double scrollPosition,
     required double scrollExtentMax,
     required double scrollExtentMin,
@@ -1356,6 +1732,9 @@ class SemanticsUpdateBuilderSpy extends Fake implements ui.SemanticsUpdateBuilde
       childrenInTraversalOrder: childrenInTraversalOrder,
       childrenInHitTestOrder: childrenInHitTestOrder,
       transform: transform,
+      indexInParent: indexInParent,
+      tableRowCount: tableRowCount,
+      tableColumnCount: tableColumnCount,
     );
   }
 
