@@ -9,6 +9,7 @@ import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFiles
+import org.gradle.work.DisableCachingByDefault
 import java.io.File
 
 // IMPORTANT: Do not add logic to the methods in this class directly,
@@ -18,6 +19,7 @@ import java.io.File
  * Base implementation of a Gradle task. Gradle tasks can not be instantiated for testing,
  * so this class delegates all logic to [BaseFlutterTaskHelper].
  */
+@DisableCachingByDefault(because = "Flutter assemble manages its own incremental cache and depends on host SDK paths")
 open class BaseFlutterTask : DefaultTask() {
     @Internal
     var flutterRoot: File? = null

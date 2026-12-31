@@ -15,6 +15,7 @@ import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
 import javax.inject.Inject
 
 /**
@@ -29,6 +30,7 @@ import javax.inject.Inject
  * https://github.com/flutter/flutter/issues/186810 and
  * https://github.com/flutter/flutter/issues/187388.
  */
+@DisableCachingByDefault(because = "Copying local native libraries is faster than unpacking cache archives")
 abstract class CopyFlutterJniLibsTask : DefaultTask() {
     /**
      * The Flutter build output directory (the `flutter assemble` `--output` location).
