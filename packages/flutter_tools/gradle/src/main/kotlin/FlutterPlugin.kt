@@ -221,6 +221,10 @@ class FlutterPlugin : Plugin<Project> {
         }
 
         FlutterPluginUtils.forceNdkDownload(project, flutterRootPath)
+        if (!FlutterPluginUtils.isFlutterAppProject(project)) {
+            // In add-to-app, the host app strips libflutter.so with its own NDK.
+            HostAppNdkVersionChecker.register(project)
+        }
 
         if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
             // This is required to pass the local engine to flutter build aot.
