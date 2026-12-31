@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:fake_async/fake_async.dart';
@@ -18,6 +19,7 @@ import 'package:flutter_tools/src/android/java.dart';
 import 'package:flutter_tools/src/artifacts.dart';
 import 'package:flutter_tools/src/base/common.dart' show ToolExit;
 import 'package:flutter_tools/src/base/config.dart';
+import 'package:flutter_tools/src/base/error_handling_io.dart';
 import 'package:flutter_tools/src/base/file_system.dart';
 import 'package:flutter_tools/src/base/io.dart';
 import 'package:flutter_tools/src/base/logger.dart';
@@ -3497,6 +3499,319 @@ Gradle Crashed
         expect(processManager, hasNoRemainingExpectations);
       },
     );
+
+    group('release APK libflutter.so strip warning', () {
+      List<int> makeApkBytes(Map<String, int> entrySizes) {
+        final archive = Archive();
+        for (final MapEntry<String, int> entry in entrySizes.entries) {
+          archive.addFile(ArchiveFile(entry.key, entry.value, Uint8List(entry.value)));
+        }
+        return ZipEncoder().encode(archive)!;
+      }
+
+      void writeMinimalAppProject(FileSystem fs, {String appGradle = ''}) {
+        fs.file('android/gradlew').createSync(recursive: true);
+        fs.file('android/gradle.properties').createSync(recursive: true);
+        fs.file('android/build.gradle').createSync(recursive: true);
+        fs.file('android/app/build.gradle')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('apply from: irrelevant/flutter.gradle\n$appGradle');
+        fs.file('android/app/src/main/AndroidManifest.xml')
+          ..createSync(recursive: true)
+          ..writeAsStringSync(minimalV2EmbeddingManifest);
+      }
+
+      test(
+        'warns once on oversized release APK and skips debug, profile, and small APKs',
+        () async {
+          final pm = FakeProcessManager.any();
+          for (final testCase in <({BuildMode mode, String apkName, int size, bool expectWarning})>[
+            (mode: BuildMode.release, apkName: 'app-release.apk', size: 128, expectWarning: true),
+            (mode: BuildMode.release, apkName: 'app-release.apk', size: 127, expectWarning: false),
+            (mode: BuildMode.debug, apkName: 'app-debug.apk', size: 128, expectWarning: false),
+            (mode: BuildMode.profile, apkName: 'app-profile.apk', size: 128, expectWarning: false),
+          ]) {
+            final caseLogger = BufferLogger.test();
+            final caseFs = MemoryFileSystem.test();
+            writeMinimalAppProject(caseFs, appGradle: 'android { ndkVersion = "27.0.12077973" }');
+            caseFs.directory('/sdk/ndk').createSync(recursive: true);
+            caseFs.file('build/app/outputs/flutter-apk/${testCase.apkName}')
+              ..createSync(recursive: true)
+              ..writeAsBytesSync(
+                makeApkBytes(<String, int>{'lib/arm64-v8a/libflutter.so': testCase.size}),
+              );
+            final toolContext = FakeToolContext(
+              fs: caseFs,
+              logger: caseLogger,
+              processManager: pm,
+              artifacts: Artifacts.test(),
+              cache: Cache.test(flutterRoot: '/', fileSystem: caseFs, processManager: pm),
+            );
+            final builder = AndroidGradleBuilder.fromContexts(
+              analytics: fakeAnalytics,
+              toolContext: toolContext,
+              androidContext: FakeAndroidContext(
+                java: FakeJava(),
+                gradleUtils: FakeGradleUtils(),
+                androidStudio: FakeAndroidStudio(),
+                androidSdk: AndroidSdk(
+                  caseFs.directory('/sdk'),
+                  java: FakeJava(),
+                  toolContext: toolContext,
+                ),
+              ),
+            );
+            await builder.buildGradleApp(
+              project: FlutterProject.fromDirectoryTest(caseFs.currentDirectory),
+              androidBuildInfo: AndroidBuildInfo(
+                BuildInfo(
+                  testCase.mode,
+                  null,
+                  treeShakeIcons: false,
+                  packageConfigPath: '.dart_tool/package_config.json',
+                ),
+              ),
+              target: 'lib/main.dart',
+              isBuildingBundle: false,
+              configOnly: false,
+              localGradleErrors: const <GradleHandledError>[],
+              unstrippedLibFlutterSizeThresholdBytes: 128,
+            );
+            expect(
+              caseLogger.warningText.contains('lib/arm64-v8a/libflutter.so'),
+              testCase.expectWarning,
+              reason: '${testCase.mode} size=${testCase.size}',
+            );
+          }
+        },
+      );
+
+      test(
+        'combines split-per-abi warnings and still warns if post-build NDK lookup fails',
+        () async {
+          final List<Duration>? originalBackoffs = overrideWindowsRetryBackoffs;
+          overrideWindowsRetryBackoffs = const <Duration>[];
+          addTearDown(() {
+            overrideWindowsRetryBackoffs = originalBackoffs;
+          });
+          var failNdk = false;
+          final delegate = MemoryFileSystem.test(
+            opHandle: (String context, FileSystemOp op) {
+              if (failNdk && context == '/sdk/ndk' && op == FileSystemOp.exists) {
+                throw const FileSystemException(
+                  'Access denied',
+                  '/sdk/ndk',
+                  OSError('Access denied', kSystemCodeAccessDenied),
+                );
+              }
+            },
+          );
+          writeMinimalAppProject(delegate);
+          delegate.directory('/sdk').createSync(recursive: true);
+          delegate.file('build/app/outputs/flutter-apk/app-arm64-v8a-release.apk')
+            ..createSync(recursive: true)
+            ..writeAsBytesSync(makeApkBytes(<String, int>{'lib/arm64-v8a/libflutter.so': 128}));
+          delegate.file('build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk')
+            ..createSync(recursive: true)
+            ..writeAsBytesSync(makeApkBytes(<String, int>{'lib/armeabi-v7a/libflutter.so': 128}));
+          final errorFs = ErrorHandlingFileSystem(
+            delegate: delegate,
+            platform: FakePlatform(operatingSystem: 'windows'),
+          );
+          final caseLogger = BufferLogger.test();
+          final pm = FakeProcessManager.list(<FakeCommand>[
+            FakeCommand(
+              command: const <String>[
+                'gradlew',
+                '-q',
+                '-Ptarget-platform=android-arm,android-arm64',
+                '-Ptarget=lib/main.dart',
+                '-Pbase-application-name=android.app.Application',
+                '-Pdart-obfuscation=false',
+                '-Ptrack-widget-creation=false',
+                '-Ptree-shake-icons=false',
+                '-Psplit-per-abi=true',
+                '-Pflutter.androidSdkRoot=/sdk',
+                '-Pflutter.installedNdkVersions=',
+                'assembleRelease',
+              ],
+              onRun: (_) {
+                failNdk = true;
+              },
+            ),
+          ]);
+          final toolContext = FakeToolContext(
+            fs: errorFs,
+            logger: caseLogger,
+            processManager: pm,
+            artifacts: Artifacts.test(),
+            cache: Cache.test(flutterRoot: '/', fileSystem: errorFs, processManager: pm),
+          );
+          final builder = AndroidGradleBuilder.fromContexts(
+            analytics: fakeAnalytics,
+            toolContext: toolContext,
+            androidContext: FakeAndroidContext(
+              java: FakeJava(),
+              gradleUtils: FakeGradleUtils(),
+              androidStudio: FakeAndroidStudio(),
+              androidSdk: AndroidSdk(
+                errorFs.directory('/sdk'),
+                java: FakeJava(),
+                toolContext: toolContext,
+              ),
+            ),
+          );
+          await builder.buildGradleApp(
+            project: FlutterProject.fromDirectoryTest(errorFs.currentDirectory),
+            androidBuildInfo: const AndroidBuildInfo(
+              BuildInfo(
+                BuildMode.release,
+                null,
+                treeShakeIcons: false,
+                packageConfigPath: '.dart_tool/package_config.json',
+              ),
+              splitPerAbi: true,
+              targetArchs: <CpuArch>[CpuArch.armv7, CpuArch.arm64],
+            ),
+            target: 'lib/main.dart',
+            isBuildingBundle: false,
+            configOnly: false,
+            localGradleErrors: const <GradleHandledError>[],
+            unstrippedLibFlutterSizeThresholdBytes: 128,
+          );
+          expect(pm, hasNoRemainingExpectations);
+          expect('Warning:'.allMatches(caseLogger.warningText), hasLength(1));
+          expect(
+            caseLogger.warningText,
+            contains('app-arm64-v8a-release.apk: lib/arm64-v8a/libflutter.so'),
+          );
+          expect(
+            caseLogger.warningText,
+            contains('app-armeabi-v7a-release.apk: lib/armeabi-v7a/libflutter.so'),
+          );
+          expect(caseLogger.warningText, isNot(contains('No Android NDK versions were detected')));
+          expect(caseLogger.warningText, isNot(contains('detected under')));
+        },
+      );
+
+      test('preserves strict pre-build failure when ndk directory cannot be read', () async {
+        final List<Duration>? originalBackoffs = overrideWindowsRetryBackoffs;
+        overrideWindowsRetryBackoffs = const <Duration>[];
+        addTearDown(() {
+          overrideWindowsRetryBackoffs = originalBackoffs;
+        });
+        final delegate = MemoryFileSystem.test(
+          opHandle: (String context, FileSystemOp op) {
+            if (context == '/sdk/ndk' && op == FileSystemOp.exists) {
+              throw const FileSystemException(
+                'Access denied',
+                '/sdk/ndk',
+                OSError('Access denied', kSystemCodeAccessDenied),
+              );
+            }
+          },
+        );
+        writeMinimalAppProject(delegate);
+        delegate.directory('/sdk').createSync(recursive: true);
+        final errorFs = ErrorHandlingFileSystem(
+          delegate: delegate,
+          platform: FakePlatform(operatingSystem: 'windows'),
+        );
+        final pm = FakeProcessManager.empty();
+        final toolContext = FakeToolContext(
+          fs: errorFs,
+          logger: BufferLogger.test(),
+          processManager: pm,
+          artifacts: Artifacts.test(),
+          cache: Cache.test(flutterRoot: '/', fileSystem: errorFs, processManager: pm),
+        );
+        final builder = AndroidGradleBuilder.fromContexts(
+          analytics: fakeAnalytics,
+          toolContext: toolContext,
+          androidContext: FakeAndroidContext(
+            java: FakeJava(),
+            gradleUtils: FakeGradleUtils(),
+            androidStudio: FakeAndroidStudio(),
+            androidSdk: AndroidSdk(
+              errorFs.directory('/sdk'),
+              java: FakeJava(),
+              toolContext: toolContext,
+            ),
+          ),
+        );
+        await expectLater(
+          () => builder.buildGradleApp(
+            project: FlutterProject.fromDirectoryTest(errorFs.currentDirectory),
+            androidBuildInfo: const AndroidBuildInfo(
+              BuildInfo(
+                BuildMode.release,
+                null,
+                treeShakeIcons: false,
+                packageConfigPath: '.dart_tool/package_config.json',
+              ),
+            ),
+            target: 'lib/main.dart',
+            isBuildingBundle: false,
+            configOnly: false,
+            localGradleErrors: const <GradleHandledError>[],
+          ),
+          throwsToolExit(),
+        );
+        expect(pm, hasNoRemainingExpectations);
+      });
+
+      test('skips warning for local engine release APKs', () async {
+        writeMinimalAppProject(fileSystem);
+        fileSystem.file('out/android_arm/flutter_embedding_release.pom')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('<project><version>1.0.0</version></project>');
+        fileSystem
+            .file('out/android_arm/flutter_embedding_release.jar')
+            .createSync(recursive: true);
+        fileSystem
+            .file('out/android_arm/flutter_embedding_release.maven-metadata.xml')
+            .createSync(recursive: true);
+        fileSystem.file('out/android_arm/armeabi_v7a_release.pom').createSync(recursive: true);
+        fileSystem.file('out/android_arm/armeabi_v7a_release.jar').createSync(recursive: true);
+        fileSystem
+            .file('out/android_arm/armeabi_v7a_release.maven-metadata.xml')
+            .createSync(recursive: true);
+        fileSystem.file('build/app/outputs/flutter-apk/app-release.apk')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(makeApkBytes(<String, int>{'lib/armeabi-v7a/libflutter.so': 128}));
+        final pm = FakeProcessManager.any();
+        final AndroidGradleBuilder builder = createBuilder(
+          java: FakeJava(),
+          logger: logger,
+          processManager: pm,
+          artifacts: Artifacts.testLocalEngine(
+            localEngine: 'out/android_arm',
+            localEngineHost: 'out/host_release',
+          ),
+          gradleUtils: FakeGradleUtils(),
+          platform: FakePlatform(),
+          androidStudio: FakeAndroidStudio(),
+        );
+        await builder.buildGradleApp(
+          project: FlutterProject.fromDirectoryTest(fileSystem.currentDirectory),
+          androidBuildInfo: const AndroidBuildInfo(
+            BuildInfo(
+              BuildMode.release,
+              null,
+              treeShakeIcons: false,
+              packageConfigPath: '.dart_tool/package_config.json',
+            ),
+            targetArchs: <CpuArch>[CpuArch.armv7],
+          ),
+          target: 'lib/main.dart',
+          isBuildingBundle: false,
+          configOnly: false,
+          localGradleErrors: const <GradleHandledError>[],
+          unstrippedLibFlutterSizeThresholdBytes: 128,
+        );
+        expect(logger.warningText, isEmpty);
+      });
+    });
   });
 }
 

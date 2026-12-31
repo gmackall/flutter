@@ -9,6 +9,7 @@ import 'package:flutter_tools/src/android/android_sdk.dart';
 import 'package:flutter_tools/src/android/android_workflow.dart';
 import 'package:flutter_tools/src/android/gradle_utils.dart' as gradle_utils;
 import 'package:flutter_tools/src/android/java.dart';
+import 'package:flutter_tools/src/base/error_handling_io.dart';
 import 'package:flutter_tools/src/base/file_system.dart';
 import 'package:flutter_tools/src/base/io.dart';
 import 'package:flutter_tools/src/base/logger.dart';
@@ -1024,6 +1025,134 @@ Android sdkmanager tool was found, but failed to run
       ),
       false,
     );
+  });
+
+  group('AndroidValidator NDK reporting', () {
+    void configureHealthySdk(Directory sdkDir) {
+      sdk
+        ..licensesAvailable = true
+        ..platformToolsAvailable = true
+        ..cmdlineToolsAvailable = true
+        ..directory = sdkDir
+        ..emulatorPath = null
+        ..latestVersion = (FakeAndroidSdkVersion()
+          ..sdkLevel = gradle_utils.compileSdkVersionInt
+          ..buildToolsVersion = gradle_utils.minBuildToolsVersion);
+    }
+
+    Future<ValidationResult> runValidator() {
+      return AndroidValidator(
+        java: FakeJava(),
+        androidSdk: sdk,
+        logger: logger,
+        platform: FakePlatform(),
+        userMessages: UserMessages(),
+        processManager: processManager,
+        osUtils: FakeOperatingSystemUtils(),
+      ).validate();
+    }
+
+    test('reports installed default NDK without default mismatch note', () async {
+      final Directory sdkDir = fileSystem.directory('/foo/bar')..createSync(recursive: true);
+      sdkDir
+          .childDirectory('ndk')
+          .childDirectory(gradle_utils.ndkVersion)
+          .childFile('source.properties')
+          .createSync(recursive: true);
+      configureHealthySdk(sdkDir);
+
+      final ValidationResult result = await runValidator();
+      expect(result.type, ValidationType.success);
+      expect(
+        result.messages.any(
+          (ValidationMessage m) =>
+              m.type == ValidationMessageType.information &&
+              m.message == 'Android NDK: ${gradle_utils.ndkVersion}',
+        ),
+        isTrue,
+      );
+    });
+
+    test('reports sorted valid NDKs with default note and skips incomplete dirs', () async {
+      final Directory sdkDir = fileSystem.directory('/foo/bar')..createSync(recursive: true);
+      final Directory ndkDir = sdkDir.childDirectory('ndk');
+      ndkDir
+          .childDirectory('29.0.13846066')
+          .childFile('source.properties')
+          .createSync(recursive: true);
+      ndkDir
+          .childDirectory('27.0.12077973')
+          .childFile('source.properties')
+          .createSync(recursive: true);
+      ndkDir.childDirectory('26.0.0-incomplete').createSync(recursive: true);
+      ndkDir.childFile('not-a-dir').createSync(recursive: true);
+      configureHealthySdk(sdkDir);
+
+      final ValidationResult result = await runValidator();
+      expect(result.type, ValidationType.success);
+      expect(
+        result.messages.any(
+          (ValidationMessage m) =>
+              m.message ==
+              'Android NDK: 27.0.12077973, 29.0.13846066 '
+                  '(Flutter defaults to ${gradle_utils.ndkVersion})',
+        ),
+        isTrue,
+      );
+    });
+
+    test('reports none installed when ndk directory is absent', () async {
+      configureHealthySdk(fileSystem.directory('/foo/bar'));
+
+      final ValidationResult result = await runValidator();
+      expect(result.type, ValidationType.success);
+      expect(
+        result.messages.any(
+          (ValidationMessage m) =>
+              m.type == ValidationMessageType.information &&
+              m.message ==
+                  'Android NDK: none detected under the Android SDK ndk/ directory '
+                      '(Flutter defaults to ${gradle_utils.ndkVersion})',
+        ),
+        isTrue,
+      );
+    });
+
+    test('omits NDK message and keeps success when reading ndk directory fails', () async {
+      final List<Duration>? originalBackoffs = overrideWindowsRetryBackoffs;
+      overrideWindowsRetryBackoffs = const <Duration>[];
+      addTearDown(() {
+        overrideWindowsRetryBackoffs = originalBackoffs;
+      });
+      final delegate = MemoryFileSystem.test(
+        opHandle: (String context, FileSystemOp operation) {
+          if (context == '/foo/bar/ndk' && operation == FileSystemOp.exists) {
+            throw const FileSystemException(
+              'Permission denied',
+              '/foo/bar/ndk',
+              OSError('Access denied', kSystemCodeAccessDenied),
+            );
+          }
+        },
+      );
+      final errorHandlingFs = ErrorHandlingFileSystem(
+        delegate: delegate,
+        platform: FakePlatform(operatingSystem: 'windows'),
+      );
+      configureHealthySdk(errorHandlingFs.directory('/foo/bar'));
+
+      final ValidationResult result = await runValidator();
+      expect(result.type, ValidationType.success);
+      expect(
+        result.messages.any((ValidationMessage m) => m.message.startsWith('Android NDK:')),
+        isFalse,
+      );
+      expect(
+        result.messages.any((ValidationMessage m) => m.message.startsWith('Java version ')),
+        isTrue,
+      );
+      expect((logger as BufferLogger).traceText, contains('Unable to list Android NDK directory'));
+    });
   });
 }
 

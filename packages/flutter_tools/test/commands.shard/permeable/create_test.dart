@@ -12,6 +12,7 @@ import 'package:file_testing/file_testing.dart';
 import 'package:flutter_tools/src/android/gradle_utils.dart'
     show
         GradleUtils,
+        ndkVersion,
         templateAndroidGradlePluginVersion,
         templateAndroidGradlePluginVersionForModule,
         templateDefaultGradleVersion;
@@ -3851,6 +3852,7 @@ void main() {
     expect(moduleFlutterBuildGradleFileContent.contains(expectedNameSpace), true);
     const expectedHostNameSpace = 'namespace = "com.bar.foo.flutter_project.host"';
     expect(moduleAppBuildGradleFileContent.contains(expectedHostNameSpace), true);
+    expect(moduleAppBuildGradleFileContent, contains('ndkVersion = "$ndkVersion"'));
   });
 
   test('Linux plugins handle partially camel-case project names correctly', () async {

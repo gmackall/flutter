@@ -30,7 +30,12 @@ void main() {
   test('Debug symbol stripping error should end with the issue URL', () {
     expect(
       failedToStripDebugSymbolsErrorMessage,
-      endsWith('https://github.com/flutter/flutter/issues'),
+      allOf(
+        contains('ndkVersion'),
+        contains('cmdline-tools'),
+        contains('doNotStrip'),
+        endsWith('https://github.com/flutter/flutter/issues'),
+      ),
     );
   });
 
@@ -670,6 +675,11 @@ flutter:
           '      }\n'
           '    }\n'
           '\n'
+          'Note: For release builds, ensure an Android NDK is installed and configured in\n'
+          '<host>/app/build.gradle (for example,\n'
+          '`ndkVersion = "${gradle_utils.ndkVersion}"` inside `android { ... }`) so AGP can\n'
+          'strip debug symbols from `libflutter.so`.\n'
+          '\n'
           'To learn more, visit https://flutter.dev/to/integrate-android-archive\n',
         ),
       );
@@ -707,6 +717,11 @@ flutter:
           '    dependencies {\n'
           "      releaseImplementation 'com.mycompany:flutter_release:1.0'\n"
           '    }\n'
+          '\n'
+          'Note: For release builds, ensure an Android NDK is installed and configured in\n'
+          '<host>/app/build.gradle (for example,\n'
+          '`ndkVersion = "${gradle_utils.ndkVersion}"` inside `android { ... }`) so AGP can\n'
+          'strip debug symbols from `libflutter.so`.\n'
           '\n'
           'To learn more, visit https://flutter.dev/to/integrate-android-archive\n',
         ),
