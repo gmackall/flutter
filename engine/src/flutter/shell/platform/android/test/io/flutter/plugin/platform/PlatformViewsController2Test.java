@@ -8,6 +8,7 @@ import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import android.app.Activity;
 import android.app.Presentation;
 import android.content.Context;
 import android.content.res.AssetManager;
@@ -61,11 +62,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.After;
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
+import org.robolectric.Robolectric;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
@@ -76,6 +80,16 @@ import org.robolectric.shadows.ShadowSurfaceView;
 
 @RunWith(AndroidJUnit4.class)
 public class PlatformViewsController2Test {
+  private final List<ActivityController<Activity>> activityControllers = new ArrayList<>();
+
+  @After
+  public void tearDownActivities() {
+    for (int i = activityControllers.size() - 1; i >= 0; i--) {
+      activityControllers.get(i).pause().stop().destroy();
+    }
+    activityControllers.clear();
+  }
+
   // An implementation of PlatformView that counts invocations of its lifecycle callbacks.
   class CountingPlatformView implements PlatformView {
     static final String VIEW_TYPE_ID = "CountingPlatformView";
@@ -1709,6 +1723,186 @@ public class PlatformViewsController2Test {
       throw new AssertionError("Concurrent overlay creation failed", threadError.get());
     }
     controller.destroyOverlaySurface();
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void hidePlatformView_preservesForegroundSurfaceAndSuppressesOnWindowResume() {
+    final PlatformViewsController2 controller = new PlatformViewsController2();
+    controller.setRegistry(new PlatformViewRegistryImpl());
+
+    final Activity activity = createVisibleActivity();
+    final int[] visibilityOnWindowVisible = {-1};
+    final SurfaceView surfaceView =
+        new SurfaceView(activity) {
+          @Override
+          protected void onWindowVisibilityChanged(int visibility) {
+            if (visibility == View.VISIBLE) {
+              visibilityOnWindowVisible[0] = getVisibility();
+            }
+            super.onWindowVisibilityChanged(visibility);
+          }
+        };
+    final PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    final PlatformView platformView = mock(PlatformView.class);
+    when(platformView.getView()).thenReturn(surfaceView);
+    when(viewFactory.create(any(), eq(1), any())).thenReturn(platformView);
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    final FlutterView flutterView = new FlutterView(activity, new FlutterSurfaceView(activity));
+    activity.setContentView(flutterView);
+    attachToFlutterView(jni, controller, flutterView);
+
+    createPlatformView(jni, controller, 1, "testType");
+
+    // If the first frame hides the platform view, SurfaceView attaches suppressed without flashing.
+    controller.hidePlatformView(1);
+    final FlutterMutatorView parent = controller.getPlatformViewParent(1);
+    assertNotNull(parent);
+    assertEquals(View.GONE, parent.getVisibility());
+    assertEquals(View.INVISIBLE, surfaceView.getVisibility());
+    assertEquals(View.INVISIBLE, visibilityOnWindowVisible[0]);
+
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+    assertEquals(View.VISIBLE, parent.getVisibility());
+    assertEquals(View.VISIBLE, surfaceView.getVisibility());
+
+    // Foreground hide keeps SurfaceView VISIBLE.
+    controller.hidePlatformView(1);
+    assertEquals(View.GONE, parent.getVisibility());
+    assertEquals(View.VISIBLE, surfaceView.getVisibility());
+
+    // Background -> resume while hidden suppresses SurfaceView before its window-visible callback.
+    flutterView.dispatchWindowVisibilityChanged(View.GONE);
+    visibilityOnWindowVisible[0] = -1;
+    flutterView.dispatchWindowVisibilityChanged(View.VISIBLE);
+    assertEquals(View.INVISIBLE, surfaceView.getVisibility());
+    assertEquals(View.INVISIBLE, visibilityOnWindowVisible[0]);
+
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+    assertEquals(View.VISIBLE, parent.getVisibility());
+    assertEquals(View.VISIBLE, surfaceView.getVisibility());
+
+    // Disposing while suppressed restores VISIBLE once detached.
+    controller.hidePlatformView(1);
+    flutterView.dispatchWindowVisibilityChanged(View.GONE);
+    flutterView.dispatchWindowVisibilityChanged(View.VISIBLE);
+    assertEquals(View.INVISIBLE, surfaceView.getVisibility());
+    disposePlatformView(jni, controller, 1);
+    assertFalse(surfaceView.isAttachedToWindow());
+    assertEquals(View.VISIBLE, surfaceView.getVisibility());
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void onDisplayPlatformView_initialMountDoesNotBounceSurfaceViewVisibility() {
+    final PlatformViewsController2 controller = new PlatformViewsController2();
+    controller.setRegistry(new PlatformViewRegistryImpl());
+
+    final Activity activity = createVisibleActivity();
+    final List<Integer> surfaceVisibilityCalls = new ArrayList<>();
+    final SurfaceView surfaceView =
+        new SurfaceView(activity) {
+          @Override
+          public void setVisibility(int visibility) {
+            surfaceVisibilityCalls.add(visibility);
+            super.setVisibility(visibility);
+          }
+        };
+    final PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    final PlatformView platformView = mock(PlatformView.class);
+    when(platformView.getView()).thenReturn(surfaceView);
+    when(viewFactory.create(any(), eq(1), any())).thenReturn(platformView);
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    final FlutterView flutterView = new FlutterView(activity, new FlutterSurfaceView(activity));
+    activity.setContentView(flutterView);
+    attachToFlutterView(jni, controller, flutterView);
+
+    createPlatformView(jni, controller, 1, "testType");
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+
+    final FlutterMutatorView parent = controller.getPlatformViewParent(1);
+    assertNotNull(parent);
+    assertEquals(View.VISIBLE, parent.getVisibility());
+    assertEquals(View.VISIBLE, surfaceView.getVisibility());
+    assertTrue(surfaceVisibilityCalls.isEmpty());
+  }
+
+  @Test
+  @Config(shadows = {ShadowFlutterJNI.class, ShadowPlatformTaskQueue.class})
+  public void hidePlatformView_detachAndReattachToNewFlutterViewSuppressesSurfaceView() {
+    final PlatformViewsController2 controller = new PlatformViewsController2();
+    controller.setRegistry(new PlatformViewRegistryImpl());
+
+    final Activity activity = createVisibleActivity();
+    final FrameLayout container = new FrameLayout(activity);
+    final FlutterView firstFlutterView =
+        new FlutterView(activity, new FlutterSurfaceView(activity));
+    final FlutterView secondFlutterView =
+        new FlutterView(activity, new FlutterSurfaceView(activity));
+    container.addView(firstFlutterView);
+    container.addView(secondFlutterView);
+    activity.setContentView(container);
+
+    final int[] visibilityOnWindowVisible = {-1};
+    final SurfaceView surfaceView =
+        new SurfaceView(activity) {
+          @Override
+          protected void onWindowVisibilityChanged(int visibility) {
+            if (visibility == View.VISIBLE) {
+              visibilityOnWindowVisible[0] = getVisibility();
+            }
+            super.onWindowVisibilityChanged(visibility);
+          }
+        };
+    final PlatformViewFactory viewFactory = mock(PlatformViewFactory.class);
+    final PlatformView platformView = mock(PlatformView.class);
+    when(platformView.getView()).thenReturn(surfaceView);
+    when(viewFactory.create(any(), eq(1), any())).thenReturn(platformView);
+    controller.getRegistry().registerViewFactory("testType", viewFactory);
+
+    final FlutterJNI jni = new FlutterJNI();
+    jni.attachToNative();
+    controller.setFlutterJNI(jni);
+    attachToFlutterView(jni, controller, firstFlutterView);
+
+    createPlatformView(jni, controller, 1, "testType");
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+    controller.hidePlatformView(1);
+    assertEquals(View.VISIBLE, surfaceView.getVisibility());
+
+    controller.detachFromView();
+    visibilityOnWindowVisible[0] = -1;
+    controller.attachToView(secondFlutterView);
+    assertEquals(View.INVISIBLE, surfaceView.getVisibility());
+    assertEquals(View.INVISIBLE, visibilityOnWindowVisible[0]);
+
+    controller.onDisplayPlatformView(1, 0, 0, 100, 100, 100, 100, new FlutterMutatorsStack());
+    assertEquals(View.VISIBLE, surfaceView.getVisibility());
+  }
+
+  private Activity createVisibleActivity() {
+    final String previous = System.getProperty("robolectric.areWindowsMarkedVisible");
+    System.setProperty("robolectric.areWindowsMarkedVisible", "true");
+    try {
+      final ActivityController<Activity> controller =
+          Robolectric.buildActivity(Activity.class).setup();
+      activityControllers.add(controller);
+      return controller.get();
+    } finally {
+      if (previous == null) {
+        System.clearProperty("robolectric.areWindowsMarkedVisible");
+      } else {
+        System.setProperty("robolectric.areWindowsMarkedVisible", previous);
+      }
+    }
   }
 
   private static ByteBuffer encodeMethodCall(MethodCall call) {
