@@ -491,6 +491,11 @@ public class FlutterView extends FrameLayout
       sendUserSettingsToFlutter();
 
       ViewUtils.calculateMaximumDisplayMetrics(getContext(), flutterEngine);
+      // A display size change can update the density without resizing this view, and Android
+      // may have already dispatched window insets using the previous density.
+      if (viewportMetrics.devicePixelRatio != getResources().getDisplayMetrics().density) {
+        sendViewportMetricsToFlutter();
+      }
     }
   }
 
