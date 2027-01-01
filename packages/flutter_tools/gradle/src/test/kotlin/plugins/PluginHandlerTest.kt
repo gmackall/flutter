@@ -6,13 +6,14 @@ package com.flutter.gradle.plugins
 
 import com.android.build.api.dsl.ApplicationBuildType
 import com.android.build.api.dsl.LibraryBuildType
+import com.flutter.gradle.AndroidPluginMetadata
 import com.flutter.gradle.FlutterExtension
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.EXAMPLE_ENGINE_VERSION
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.cameraDependency
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.flutterPluginAndroidLifecycleDependency
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.pluginListWithDevDependency
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.pluginListWithoutDevDependency
-import com.flutter.gradle.NativePluginLoaderReflectionBridge
+import com.flutter.gradle.NativePluginLoader
 import com.flutter.gradle.testing.setUpMockAndroidExtension
 import com.flutter.gradle.testing.setUpMockLibraryAndroidExtension
 import io.mockk.called
@@ -20,15 +21,19 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.slot
+import io.mockk.unmockkObject
 import io.mockk.verify
 import org.gradle.api.Action
 import org.gradle.api.NamedDomainObjectContainer
 import org.gradle.api.Project
 import org.gradle.api.logging.Logger
-import org.jetbrains.kotlin.gradle.plugin.extraProperties
-import org.junit.jupiter.api.assertThrows
+import org.gradle.api.model.ObjectFactory
+import org.gradle.api.provider.ProviderFactory
+import org.gradle.testfixtures.ProjectBuilder
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -36,21 +41,17 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PluginHandlerTest {
+    @AfterEach
+    fun tearDown() {
+        unmockkObject(NativePluginLoader)
+    }
+
     // getPluginListWithoutDevDependencies
     @Test
     fun `getPluginListWithoutDevDependencies removes dev dependencies from list`() {
         val project = mockk<Project>()
+        setupMockPluginLoader(project, pluginListWithDevDependency)
         val pluginHandler = PluginHandler(project)
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every {
-            NativePluginLoaderReflectionBridge.getPlugins(
-                any(),
-                any()
-            )
-        } returns pluginListWithDevDependency
-        every { project.extraProperties } returns mockk()
-        every { project.extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
-        every { project.file(any()) } returns mockk()
 
         val result = pluginHandler.getPluginListWithoutDevDependencies()
         assertEquals(pluginListWithoutDevDependency, result)
@@ -59,17 +60,8 @@ class PluginHandlerTest {
     @Test
     fun `getPluginListWithoutDevDependencies does not modify list without dev dependencies`() {
         val project = mockk<Project>()
+        setupMockPluginLoader(project, pluginListWithoutDevDependency)
         val pluginHandler = PluginHandler(project)
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every {
-            NativePluginLoaderReflectionBridge.getPlugins(
-                any(),
-                any()
-            )
-        } returns pluginListWithoutDevDependency
-        every { project.extraProperties } returns mockk()
-        every { project.extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
-        every { project.file(any()) } returns mockk()
 
         val result = pluginHandler.getPluginListWithoutDevDependencies()
         assertEquals(pluginListWithoutDevDependency, result)
@@ -115,25 +107,77 @@ class PluginHandlerTest {
     }
 
     @Test
-    fun `configurePlugins throws IllegalArgumentException when plugin has no name`(
+    fun `getPluginList delegates to NativePluginLoader and caches per handler instance`(
         @TempDir tempDir: Path
     ) {
-        val project = mockk<Project>()
-        val mockLogger = mockk<Logger>()
-        every { project.logger } returns mockLogger
-
-        setupMockProjectDir(project, tempDir)
-
-        val pluginWithoutName: MutableMap<String?, Any?> = cameraDependency.toMutableMap()
-        pluginWithoutName.remove("name")
-        setupMockPluginLoader(project, listOf(pluginWithoutName))
+        val providers = mockk<ProviderFactory>()
+        val objects = mockk<ObjectFactory>()
+        val flutterSourceDir = tempDir.toFile()
+        val project =
+            mockk<Project> {
+                every { this@mockk.providers } returns providers
+                every { this@mockk.objects } returns objects
+                every { extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
+                every { file("../..") } returns flutterSourceDir
+            }
+        mockkObject(NativePluginLoader)
+        every { NativePluginLoader.getPlugins(providers, objects, flutterSourceDir) } returns listOf(cameraDependency)
 
         val pluginHandler = PluginHandler(project)
-        assertThrows<IllegalArgumentException> {
-            pluginHandler.configurePlugins(
-                engineVersionValue = EXAMPLE_ENGINE_VERSION
-            )
-        }
+        assertEquals(listOf(cameraDependency), pluginHandler.getPluginList())
+        assertEquals(listOf(cameraDependency), pluginHandler.getPluginList())
+
+        verify(exactly = 1) { NativePluginLoader.getPlugins(providers, objects, flutterSourceDir) }
+    }
+
+    @Test
+    fun `getPluginList reads real flutter-plugins-dependencies without extraProperties`(
+        @TempDir tempDir: Path
+    ) {
+        val flutterRoot = tempDir.toFile()
+        val appDir = File(flutterRoot, "android/app").apply { mkdirs() }
+        File(flutterRoot, NativePluginLoader.FLUTTER_PLUGINS_DEPENDENCIES_FILE).writeText(
+            """
+            {
+              "plugins": {
+                "android": [
+                  {
+                    "name": "real_plugin",
+                    "path": "/tmp/real_plugin",
+                    "dependencies": [],
+                    "native_build": true,
+                    "dev_dependency": false
+                  },
+                  {
+                    "name": "dart_only_plugin",
+                    "path": "/tmp/dart_only_plugin",
+                    "dependencies": [],
+                    "native_build": false,
+                    "dev_dependency": false
+                  }
+                ]
+              }
+            }
+            """.trimIndent(),
+            StandardCharsets.UTF_8
+        )
+        val project = ProjectBuilder.builder().withProjectDir(appDir).build()
+        project.extensions.create("flutter", FlutterExtension::class.java)
+
+        val plugins = PluginHandler(project).getPluginList()
+        assertEquals(
+            listOf(
+                AndroidPluginMetadata(
+                    name = "real_plugin",
+                    path = "/tmp/real_plugin",
+                    dependencies = emptyList(),
+                    devDependency = false,
+                    nativeBuild = true
+                )
+            ),
+            plugins
+        )
+        assertFalse(project.extensions.extraProperties.has("nativePluginLoader"))
     }
 
     @Test
@@ -165,9 +209,10 @@ class PluginHandlerTest {
         val captureActionSlot = slot<Action<Project>>()
         val capturePluginActionSlot = mutableListOf<Action<Project>>()
 
-        val pluginWithDependencies: MutableMap<String?, Any?> = cameraDependency.toMutableMap()
-        pluginWithDependencies["dependencies"] =
-            listOf(flutterPluginAndroidLifecycleDependency["name"])
+        val pluginWithDependencies =
+            cameraDependency.copy(
+                dependencies = listOf(flutterPluginAndroidLifecycleDependency.name)
+            )
         setupMockPluginLoader(project, listOf(pluginWithDependencies))
 
         val pluginHandler = PluginHandler(project)
@@ -191,37 +236,6 @@ class PluginHandlerTest {
         verify { project.dependencies.add("debugApi", pluginProject) }
         verify { mockLogger wasNot called }
         verify { pluginProject.dependencies.add("implementation", pluginDependencyProject) }
-    }
-
-    @Test
-    fun `configurePlugins throws IllegalArgumentException when plugin has null dependencies`(
-        @TempDir tempDir: Path
-    ) {
-        val project = mockk<Project>()
-        val pluginProject = mockk<Project>()
-        val mockBuildType =
-            mockk<ApplicationBuildType> {
-                every { name } returns "debug"
-                every { isDebuggable } returns true
-                every { matchingFallbacks } returns mutableListOf()
-            }
-        every { project.logger } returns mockk(relaxed = true)
-
-        setupMockProjectDir(project, tempDir)
-        setupMockPluginProject(project, pluginProject)
-        setUpMockAndroidExtension(project, compileSdk = 35, buildTypes = listOf(mockBuildType))
-        setUpMockLibraryAndroidExtension(pluginProject, compileSdk = 35)
-
-        val pluginWithNullDependencies: MutableMap<String?, Any?> = cameraDependency.toMutableMap()
-        pluginWithNullDependencies["dependencies"] = null
-        setupMockPluginLoader(project, listOf(pluginWithNullDependencies))
-
-        val pluginHandler = PluginHandler(project)
-        assertThrows<IllegalArgumentException> {
-            pluginHandler.configurePlugins(
-                engineVersionValue = EXAMPLE_ENGINE_VERSION
-            )
-        }
     }
 
     @Test
@@ -466,11 +480,12 @@ class PluginHandlerTest {
 
     private fun setupMockPluginLoader(
         project: Project,
-        pluginList: List<Map<String?, Any?>>
+        pluginList: List<AndroidPluginMetadata>
     ) {
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every { NativePluginLoaderReflectionBridge.getPlugins(any(), any()) } returns pluginList
-        every { project.extraProperties } returns mockk()
+        mockkObject(NativePluginLoader)
+        every { NativePluginLoader.getPlugins(any(), any(), any()) } returns pluginList
+        every { project.providers } returns mockk<ProviderFactory>()
+        every { project.objects } returns mockk<ObjectFactory>()
         every { project.extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
         every { project.file(any()) } returns mockk()
     }
@@ -478,14 +493,14 @@ class PluginHandlerTest {
     private fun setupMockPluginProject(
         project: Project,
         pluginProject: Project,
-        pluginName: String = cameraDependency["name"] as String,
+        pluginName: String = cameraDependency.name,
         dependencyProject: Project? = null
     ) {
         every { pluginProject.hasProperty("local-engine-repo") } returns false
         every { pluginProject.hasProperty("android") } returns true
         every { project.rootProject.findProject(":$pluginName") } returns pluginProject
         if (dependencyProject != null) {
-            every { project.rootProject.findProject(":${flutterPluginAndroidLifecycleDependency["name"]}") } returns dependencyProject
+            every { project.rootProject.findProject(":${flutterPluginAndroidLifecycleDependency.name}") } returns dependencyProject
         }
         every { pluginProject.extensions.create(any(), any<Class<Any>>()) } returns mockk()
         every { project.afterEvaluate(any<Action<Project>>()) } returns Unit

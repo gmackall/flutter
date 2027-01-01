@@ -35,6 +35,7 @@ import org.gradle.api.UnknownTaskException
 import org.gradle.api.internal.project.ProjectInternal
 import org.gradle.api.invocation.Gradle
 import org.gradle.api.logging.Logger
+import org.gradle.api.model.ObjectFactory
 import org.gradle.api.plugins.PluginManager
 import org.gradle.api.plugins.UnknownPluginException
 import org.gradle.api.provider.Provider
@@ -43,7 +44,6 @@ import org.gradle.kotlin.dsl.support.serviceOf
 import org.gradle.process.ExecOperations
 import org.gradle.process.ExecResult
 import org.gradle.process.ExecSpec
-import org.jetbrains.kotlin.gradle.plugin.extraProperties
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
@@ -88,75 +88,65 @@ private class TestEnvironment(
 }
 
 class FlutterPluginUtilsTest {
+    @AfterEach
+    fun tearDownNativePluginLoaderMock() {
+        unmockkObject(NativePluginLoader)
+    }
+
     companion object {
         const val EXAMPLE_ENGINE_VERSION = "1.0.0-e0676b47c7550ecdc0f0c4fa759201449b2c5f23"
 
-        val devDependency: Map<String?, Any?> =
-            mapOf(
-                Pair("name", "grays_fun_dev_dependency"),
-                Pair(
-                    "path",
-                    "/Users/someuser/.pub-cache/hosted/pub.dev/grays_fun_dev_dependency-1.1.1/"
-                ),
-                Pair("native_build", true),
-                Pair("dependencies", emptyList<String>()),
-                Pair("dev_dependency", true)
+        internal val devDependency =
+            AndroidPluginMetadata(
+                name = "grays_fun_dev_dependency",
+                path = "/Users/someuser/.pub-cache/hosted/pub.dev/grays_fun_dev_dependency-1.1.1/",
+                dependencies = emptyList(),
+                devDependency = true,
+                nativeBuild = true
             )
 
-        val cameraDependency: Map<String?, Any?> =
-            mapOf(
-                Pair("name", "camera_android_camerax"),
-                Pair(
-                    "path",
-                    "/Users/someuser/.pub-cache/hosted/pub.dev/camera_android_camerax-0.6.14+1/"
-                ),
-                Pair("native_build", true),
-                Pair("dependencies", emptyList<String>()),
-                Pair("dev_dependency", false)
+        internal val cameraDependency =
+            AndroidPluginMetadata(
+                name = "camera_android_camerax",
+                path = "/Users/someuser/.pub-cache/hosted/pub.dev/camera_android_camerax-0.6.14+1/",
+                dependencies = emptyList(),
+                devDependency = false,
+                nativeBuild = true
             )
 
-        val flutterPluginAndroidLifecycleDependency: Map<String?, Any?> =
-            mapOf(
-                Pair("name", "flutter_plugin_android_lifecycle"),
-                Pair(
-                    "path",
-                    "/Users/someuser/.pub-cache/hosted/pub.dev/flutter_plugin_android_lifecycle-2.0.27/"
-                ),
-                Pair("native_build", true),
-                Pair("dependencies", emptyList<String>()),
-                Pair("dev_dependency", false)
+        internal val flutterPluginAndroidLifecycleDependency =
+            AndroidPluginMetadata(
+                name = "flutter_plugin_android_lifecycle",
+                path = "/Users/someuser/.pub-cache/hosted/pub.dev/flutter_plugin_android_lifecycle-2.0.27/",
+                dependencies = emptyList(),
+                devDependency = false,
+                nativeBuild = true
             )
 
-        val pluginListWithoutDevDependency: List<Map<String?, Any?>> =
+        internal val pluginListWithoutDevDependency: List<AndroidPluginMetadata> =
             listOf(
                 cameraDependency,
                 flutterPluginAndroidLifecycleDependency,
-                mapOf(
-                    Pair("name", "in_app_purchase_android"),
-                    Pair(
-                        "path",
-                        "/Users/someuser/.pub-cache/hosted/pub.dev/in_app_purchase_android-0.4.0+1/"
-                    ),
-                    Pair("native_build", true),
-                    Pair("dependencies", emptyList<String>()),
-                    Pair("dev_dependency", false)
+                AndroidPluginMetadata(
+                    name = "in_app_purchase_android",
+                    path = "/Users/someuser/.pub-cache/hosted/pub.dev/in_app_purchase_android-0.4.0+1/",
+                    dependencies = emptyList(),
+                    devDependency = false,
+                    nativeBuild = true
                 )
             )
 
-        val pluginListWithDevDependency: List<Map<String?, Any?>> =
+        internal val pluginListWithDevDependency: List<AndroidPluginMetadata> =
             listOf(
                 cameraDependency,
                 flutterPluginAndroidLifecycleDependency,
                 devDependency,
-                mapOf(
-                    Pair("name", "in_app_purchase_android"),
-                    Pair(
-                        "path",
-                        "/Users/someuser/.pub-cache/hosted/pub.dev/in_app_purchase_android-0.4.0+1/"
-                    ),
-                    Pair("native_build", true),
-                    Pair("dependencies", emptyList<String>()),
-                    Pair("dev_dependency", false)
+                AndroidPluginMetadata(
+                    name = "in_app_purchase_android",
+                    path = "/Users/someuser/.pub-cache/hosted/pub.dev/in_app_purchase_android-0.4.0+1/",
+                    dependencies = emptyList(),
+                    devDependency = false,
+                    nativeBuild = true
                 )
             )
         val manifestText =
@@ -849,7 +839,15 @@ class FlutterPluginUtilsTest {
         every { androidComponents.selector() } returns mockk { every { all() } returns mockk() }
         every { androidComponents.onVariants(any(), any<(Variant) -> Unit>()) } returns Unit
 
-        val pluginList: List<Map<String?, Any?>> = listOf(mapOf("name" to "nonAndroidPlugin"))
+        val pluginList =
+            listOf(
+                AndroidPluginMetadata(
+                    name = "nonAndroidPlugin",
+                    path = "/tmp/nonAndroidPlugin",
+                    dependencies = emptyList(),
+                    devDependency = false
+                )
+            )
         every { rootProject.findProject(":nonAndroidPlugin") } returns pluginProject
         every { pluginProject.extensions } returns extensionContainer
         every { extensionContainer.findByName("android") } returns null // Simulates non-Android project
@@ -2493,12 +2491,13 @@ class FlutterPluginUtilsTest {
     @Test
     fun `addFlutterDependencies returns early if buildMode is not supported`() {
         val project = mockk<Project>()
-        every { project.extraProperties } returns mockk()
+        every { project.providers } returns mockk<ProviderFactory>()
+        every { project.objects } returns mockk<ObjectFactory>()
         every { project.extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
         every { project.file(any()) } returns mockk()
         val pluginHandler = PluginHandler(project)
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every { NativePluginLoaderReflectionBridge.getPlugins(any(), any()) } returns pluginListWithoutDevDependency
+        mockkObject(NativePluginLoader)
+        every { NativePluginLoader.getPlugins(any(), any(), any()) } returns pluginListWithoutDevDependency
         val buildType = mockk<ApplicationBuildType>()
         every { buildType.name } returns "debug"
         every { buildType.isDebuggable } returns true
@@ -2525,12 +2524,13 @@ class FlutterPluginUtilsTest {
     @Test
     fun `addFlutterDependencies adds libflutter dependency but not embedding dependency when is a flutter app`() {
         val project = mockk<Project>()
-        every { project.extraProperties } returns mockk()
+        every { project.providers } returns mockk<ProviderFactory>()
+        every { project.objects } returns mockk<ObjectFactory>()
         every { project.extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
         every { project.file(any()) } returns mockk()
         val pluginHandler = PluginHandler(project)
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every { NativePluginLoaderReflectionBridge.getPlugins(any(), any()) } returns pluginListWithoutDevDependency
+        mockkObject(NativePluginLoader)
+        every { NativePluginLoader.getPlugins(any(), any(), any()) } returns pluginListWithoutDevDependency
         val buildType = mockk<ApplicationBuildType>()
         val engineVersion = EXAMPLE_ENGINE_VERSION
         every { buildType.name } returns "debug"
@@ -2563,12 +2563,13 @@ class FlutterPluginUtilsTest {
     fun `addFlutterDependencies adds libflutter and embedding dep when only dep is dev dep in release mode`() {
         val project = mockk<Project>()
         val pluginListWithSingleDevDependency = listOf(devDependency)
-        every { project.extraProperties } returns mockk()
+        every { project.providers } returns mockk<ProviderFactory>()
+        every { project.objects } returns mockk<ObjectFactory>()
         every { project.extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
         every { project.file(any()) } returns mockk()
         val pluginHandler = PluginHandler(project)
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every { NativePluginLoaderReflectionBridge.getPlugins(any(), any()) } returns pluginListWithSingleDevDependency
+        mockkObject(NativePluginLoader)
+        every { NativePluginLoader.getPlugins(any(), any(), any()) } returns pluginListWithSingleDevDependency
         val buildType = mockk<ApplicationBuildType>()
         val engineVersion = EXAMPLE_ENGINE_VERSION
         every { buildType.name } returns "release"
@@ -2617,12 +2618,13 @@ class FlutterPluginUtilsTest {
     fun `addFlutterDependencies adds libflutter dep but not embedding dep when only dep is dev dep in debug mode`() {
         val project = mockk<Project>()
         val pluginListWithSingleDevDependency = listOf(devDependency)
-        every { project.extraProperties } returns mockk()
+        every { project.providers } returns mockk<ProviderFactory>()
+        every { project.objects } returns mockk<ObjectFactory>()
         every { project.extensions.findByType(FlutterExtension::class.java) } returns FlutterExtension()
         every { project.file(any()) } returns mockk()
         val pluginHandler = PluginHandler(project)
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every { NativePluginLoaderReflectionBridge.getPlugins(any(), any()) } returns pluginListWithSingleDevDependency
+        mockkObject(NativePluginLoader)
+        every { NativePluginLoader.getPlugins(any(), any(), any()) } returns pluginListWithSingleDevDependency
         val buildType = mockk<ApplicationBuildType>()
         val engineVersion = EXAMPLE_ENGINE_VERSION
         every { buildType.name } returns "debug"

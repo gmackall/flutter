@@ -46,12 +46,13 @@ import org.gradle.api.Task
 import org.gradle.api.Transformer
 import org.gradle.api.file.Directory
 import org.gradle.api.file.RegularFile
+import org.gradle.api.plugins.ExtraPropertiesExtension
+import org.gradle.api.plugins.ObjectConfigurationAction
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.specs.Spec
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.testfixtures.ProjectBuilder
-import org.jetbrains.kotlin.gradle.plugin.extraProperties
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
@@ -1126,13 +1127,30 @@ class FlutterPluginTest {
         return mockAndroidComponentsExtension
     }
 
+    @Test
+    fun `FlutterPlugin apply does not apply native plugin loader script or read extraProperties`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+
+        FlutterPlugin().apply(env.project)
+
+        val extensions = env.project.extensions
+        verify(exactly = 0) { env.project.apply(any<Action<in ObjectConfigurationAction>>()) }
+        verify(exactly = 0) { env.project.apply(any<Map<String, *>>()) }
+        verify(exactly = 0) { extensions.extraProperties }
+        verify(exactly = 0) { extensions.getByType(ExtraPropertiesExtension::class.java) }
+    }
+
     private fun setupMockNativePluginLoader(
         project: Project,
         flutterExtension: FlutterExtension
     ) {
-        mockkObject(NativePluginLoaderReflectionBridge)
-        every { NativePluginLoaderReflectionBridge.getPlugins(any(), any()) } returns listOf()
-        every { project.extraProperties } returns mockk()
+        mockkObject(NativePluginLoader)
+        every { NativePluginLoader.getPlugins(any(), any(), any()) } returns emptyList()
         every { project.file(flutterExtension.source!!) } returns mockk()
     }
 
