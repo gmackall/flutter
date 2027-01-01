@@ -10,7 +10,6 @@ import com.android.build.api.variant.AndroidComponentsExtension
 import com.android.build.api.variant.ApplicationVariant
 import com.android.build.api.variant.LibraryVariant
 import com.android.build.api.variant.Variant
-import com.flutter.gradle.FlutterPluginUtils.readPropertiesIfExist
 import com.flutter.gradle.plugins.PluginHandler
 import com.flutter.gradle.tasks.CopyFlutterApksTask
 import com.flutter.gradle.tasks.CopyFlutterAssetsTask
@@ -21,25 +20,14 @@ import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.tasks.TaskProvider
-import org.gradle.internal.os.OperatingSystem
 import org.gradle.kotlin.dsl.support.serviceOf
 import org.gradle.process.ExecOperations
 import java.io.File
-import java.nio.charset.StandardCharsets
 import java.nio.file.Paths
-import java.util.Properties
 import com.android.build.api.dsl.BuildType as DslBuildType
 
 class FlutterPlugin : Plugin<Project> {
     private var project: Project? = null
-    private var flutterRoot: File? = null
-    private var flutterExecutable: File? = null
-    private var localEngine: String? = null
-    private var localEngineHost: String? = null
-    private var localEngineSrcPath: String? = null
-    private var localProperties: Properties? = null
-    private var engineVersion: String? = null
-    private var engineRealm: String? = null
     private var pluginHandler: PluginHandler? = null
 
     override fun apply(project: Project) {
@@ -74,59 +62,15 @@ class FlutterPlugin : Plugin<Project> {
             addTaskForLockfileGeneration(rootProject)
         }
 
-        val flutterRootSystemVal: String? = System.getenv("FLUTTER_ROOT")
-        val flutterRootPath: String =
-            resolveFlutterSdkProperty(flutterRootSystemVal)
-                ?: throw GradleException(
-                    "Flutter SDK not found. Define location with flutter.sdk in the " +
-                        "local.properties file or with a FLUTTER_ROOT environment variable."
-                )
+        val sdkConfiguration = FlutterSdkConfiguration.from(project)
+        val flutterRoot = sdkConfiguration.flutterRoot
 
-        flutterRoot = project.file(flutterRootPath)
-        if (!flutterRoot!!.isDirectory) {
-            throw GradleException("flutter.sdk must point to the Flutter SDK directory")
-        }
-
-        engineVersion =
-            if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
-                "+" // Match any version since there's only one.
-            } else {
-                val engineStampPath =
-                    Paths.get(flutterRoot!!.absolutePath, "bin", "cache", "engine.stamp")
-                val engineStampContent = engineStampPath.toFile().readText().trim()
-                "1.0.0-$engineStampContent"
-            }
-
-        engineRealm =
-            Paths
-                .get(flutterRoot!!.absolutePath, "bin", "cache", "engine.realm")
-                .toFile()
-                .readText()
-                .trim()
-        if (engineRealm!!.isNotEmpty()) {
-            engineRealm += "/"
-        }
-
-        // Configure the Maven repository.
-        val hostedRepository: String =
-            System.getenv(FlutterPluginConstants.FLUTTER_STORAGE_BASE_URL)
-                ?: FlutterPluginConstants.DEFAULT_MAVEN_HOST
-        val repository: String? =
-            if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
-                project.property(PROP_LOCAL_ENGINE_REPO) as String?
-            } else {
-                "$hostedRepository/${engineRealm}download.flutter.io"
-            }
-        rootProject.allprojects {
-            repositories.maven {
-                url = uri(repository!!)
-            }
-        }
+        FlutterEngineRepository.configureProject(project, sdkConfiguration.engineRepositoryUri)
 
         project.apply {
             from(
                 Paths.get(
-                    flutterRoot!!.absolutePath,
+                    flutterRoot.absolutePath,
                     "packages",
                     "flutter_tools",
                     "gradle",
@@ -140,21 +84,10 @@ class FlutterPlugin : Plugin<Project> {
 
         val flutterExtension: FlutterExtension =
             project.extensions.create("flutter", FlutterExtension::class.java)
+        flutterExtension.flutterVersionCode = sdkConfiguration.versionCode
+        flutterExtension.flutterVersionName = sdkConfiguration.versionName
 
-        // TODO(gmackall): is this actually a different properties file than the previous one?
-        val rootProjectLocalProperties = Properties()
-        val rootProjectLocalPropertiesFile = rootProject.file("local.properties")
-        if (rootProjectLocalPropertiesFile.exists()) {
-            rootProjectLocalPropertiesFile.reader(StandardCharsets.UTF_8).use { reader ->
-                rootProjectLocalProperties.load(reader)
-            }
-        }
-        flutterExtension.flutterVersionCode =
-            rootProjectLocalProperties.getProperty("flutter.versionCode", "1")
-        flutterExtension.flutterVersionName =
-            rootProjectLocalProperties.getProperty("flutter.versionName", "1.0")
-
-        this.addFlutterTasks(project)
+        this.addFlutterTasks(project, sdkConfiguration)
 
         val propDeferredComponentNames = "deferred-component-names"
         val deferredComponentNamesValue: String? =
@@ -181,15 +114,11 @@ class FlutterPlugin : Plugin<Project> {
                 .include(abiValue!!)
         }
 
-        val flutterExecutableName = getExecutableNameForPlatform("flutter")
-        flutterExecutable =
-            Paths.get(flutterRoot!!.absolutePath, "bin", flutterExecutableName).toFile()
-
         BaseApplicationNameHandler.setBaseName(project)
         val flutterProguardRules =
             Paths
                 .get(
-                    flutterRoot!!.absolutePath,
+                    flutterRoot.absolutePath,
                     "packages",
                     "flutter_tools",
                     "gradle",
@@ -220,53 +149,27 @@ class FlutterPlugin : Plugin<Project> {
             }
         }
 
-        FlutterPluginUtils.forceNdkDownload(project, flutterRootPath)
+        FlutterPluginUtils.forceNdkDownload(project, sdkConfiguration.flutterRoot.absolutePath)
 
-        if (FlutterPluginUtils.shouldProjectUseLocalEngine(project)) {
-            // This is required to pass the local engine to flutter build aot.
-            val engineOutPath: String = project.properties["local-engine-out"] as String
-            val engineOut: File = project.file(engineOutPath)
-            if (!engineOut.isDirectory) {
-                throw GradleException("local-engine-out must point to a local engine build")
-            }
-            localEngine = engineOut.name
-            localEngineSrcPath = engineOut.parentFile.parent
-
-            val engineHostOutPath: String = project.properties["local-engine-host-out"] as String
-            val engineHostOut: File = project.file(engineHostOutPath)
-            if (!engineHostOut.isDirectory) {
-                throw GradleException("local-engine-host-out must point to a local engine host build")
-            }
-            localEngineHost = engineHostOut.name
-        }
         FlutterPluginUtils.getAndroidExtension(project).buildTypes.all {
-            addFlutterDependencies(this)
+            addFlutterDependencies(this, sdkConfiguration.engineVersion)
         }
     }
 
-    private fun addFlutterDependencies(buildType: DslBuildType) {
+    private fun addFlutterDependencies(
+        buildType: DslBuildType,
+        engineVersion: String
+    ) {
         FlutterPluginUtils.addFlutterDependencies(
             project!!,
             buildType,
             getPluginHandler(project!!),
-            engineVersion!!
+            engineVersion
         )
     }
 
     private fun getExecutableNameForPlatform(baseExecutableName: String): String =
-        if (OperatingSystem.current().isWindows) "$baseExecutableName.bat" else baseExecutableName
-
-    private fun resolveFlutterSdkProperty(defaultValue: String?): String? {
-        val propertyName = "flutter.sdk"
-        if (localProperties == null) {
-            localProperties =
-                readPropertiesIfExist(File(project!!.projectDir.parentFile, "local.properties"))
-        }
-        return project?.findProperty(propertyName) as? String ?: localProperties!!.getProperty(
-            propertyName,
-            defaultValue
-        )
-    }
+        FlutterSdkConfiguration.getExecutableNameForPlatform(baseExecutableName)
 
     private fun addTaskForLockfileGeneration(rootProject: Project) {
         rootProject.tasks.register("generateLockfiles") {
@@ -285,7 +188,10 @@ class FlutterPlugin : Plugin<Project> {
         }
     }
 
-    private fun addFlutterTasks(projectToAddTasksTo: Project) {
+    private fun addFlutterTasks(
+        projectToAddTasksTo: Project,
+        sdkConfiguration: FlutterSdkConfiguration
+    ) {
         if (projectToAddTasksTo.state.failure != null) {
             return
         }
@@ -312,16 +218,13 @@ class FlutterPlugin : Plugin<Project> {
         // extension is expected to be present. Use getByType (not findByType) so a misconfiguration
         // fails loudly rather than silently skipping libapp.so registration.
         val androidComponents = projectToAddTasksTo.extensions.getByType(AndroidComponentsExtension::class.java)
-        // `this` is shadowed inside the task configuration blocks reached from here, so capture the
-        // plugin instance that owns the resolved Flutter SDK and local engine paths.
-        val flutterGradlePlugin = this
         androidComponents.onVariants { variant ->
             if (shouldCompileFlutterForVariant(projectToAddTasksTo, variant)) {
                 val compileTaskProvider =
                     registerFlutterCompileTask(
                         projectToAddTasksTo,
                         variant,
-                        flutterGradlePlugin,
+                        sdkConfiguration,
                         targetPlatforms
                     )
                 registerFlutterAssetTasks(projectToAddTasksTo, variant, compileTaskProvider)
@@ -336,22 +239,21 @@ class FlutterPlugin : Plugin<Project> {
             }
         }
 
+        val pluginHandler = getPluginHandler(projectToAddTasksTo)
         if (FlutterPluginUtils.isFlutterAppProject(projectToAddTasksTo)) {
             val appExtension = FlutterPluginUtils.getAndroidApplicationExtension(projectToAddTasksTo)
             configureAbis(projectToAddTasksTo, appExtension)
-            getPluginHandler(projectToAddTasksTo).configurePlugins(engineVersion!!)
-            FlutterPluginUtils.detectLowCompileSdkVersionOrNdkVersion(
-                projectToAddTasksTo,
-                getPluginHandler(projectToAddTasksTo).getPluginList()
-            )
-            return
+        } else {
+            // Flutter host module project (Add-to-app).
+            warnIfHostAppProjectNameIsSet(projectToAddTasksTo)
         }
-        // Flutter host module project (Add-to-app).
-        warnIfHostAppProjectNameIsSet(projectToAddTasksTo)
-        getPluginHandler(projectToAddTasksTo).configurePlugins(engineVersion!!)
+        pluginHandler.configurePlugins(
+            sdkConfiguration.engineVersion,
+            sdkConfiguration.engineRepositoryUri
+        )
         FlutterPluginUtils.detectLowCompileSdkVersionOrNdkVersion(
             projectToAddTasksTo,
-            getPluginHandler(projectToAddTasksTo).getPluginList()
+            pluginHandler.getPluginList()
         )
     }
 
@@ -547,14 +449,14 @@ class FlutterPlugin : Plugin<Project> {
         private fun registerFlutterCompileTask(
             project: Project,
             variant: Variant,
-            flutterGradlePlugin: FlutterPlugin,
+            sdkConfiguration: FlutterSdkConfiguration,
             targetPlatforms: List<String>
         ): TaskProvider<FlutterTask> {
             val buildMode: String = flutterBuildModeFor(variant)
             return project.tasks.register(flutterCompileTaskName(variant.name), FlutterTask::class.java) {
                 configureCompileTask(
                     project = project,
-                    flutterGradlePlugin = flutterGradlePlugin,
+                    sdkConfiguration = sdkConfiguration,
                     buildMode = buildMode,
                     minSdkVersion = variant.minSdk.apiLevel,
                     variantName = variant.name,
@@ -582,7 +484,7 @@ class FlutterPlugin : Plugin<Project> {
          */
         private fun FlutterTask.configureCompileTask(
             project: Project,
-            flutterGradlePlugin: FlutterPlugin,
+            sdkConfiguration: FlutterSdkConfiguration,
             buildMode: String,
             minSdkVersion: Int,
             variantName: String,
@@ -590,13 +492,13 @@ class FlutterPlugin : Plugin<Project> {
             targetPlatforms: List<String>
         ) {
             val compileOptions = FlutterCompileOptions.from(project)
-            flutterRoot = flutterGradlePlugin.flutterRoot
-            flutterExecutable = flutterGradlePlugin.flutterExecutable
+            flutterRoot = sdkConfiguration.flutterRoot
+            flutterExecutable = sdkConfiguration.flutterExecutable
             this.buildMode = buildMode
             this.minSdkVersion = minSdkVersion
-            localEngine = flutterGradlePlugin.localEngine
-            localEngineHost = flutterGradlePlugin.localEngineHost
-            localEngineSrcPath = flutterGradlePlugin.localEngineSrcPath
+            localEngine = sdkConfiguration.localEngine?.engine
+            localEngineHost = sdkConfiguration.localEngine?.engineHost
+            localEngineSrcPath = sdkConfiguration.localEngine?.engineSrcPath
             targetPath = FlutterPluginUtils.getFlutterTarget(project)
             verbose = FlutterPluginUtils.isProjectVerbose(project)
             fileSystemRoots = compileOptions.fileSystemRoots?.toTypedArray()

@@ -6,6 +6,7 @@ package com.flutter.gradle.plugins
 
 import com.android.build.api.dsl.ApplicationBuildType
 import com.flutter.gradle.CompileSdkVersion
+import com.flutter.gradle.FlutterEngineRepository
 import com.flutter.gradle.FlutterExtension
 import com.flutter.gradle.FlutterPluginUtils
 import com.flutter.gradle.FlutterPluginUtils.addApiDependencies
@@ -17,6 +18,7 @@ import com.flutter.gradle.NativePluginLoaderReflectionBridge
 import org.gradle.api.Project
 import org.jetbrains.kotlin.gradle.plugin.extraProperties
 import java.io.File
+import java.net.URI
 import com.android.build.api.dsl.BuildType as DslBuildType
 
 /**
@@ -55,13 +57,17 @@ class PluginHandler(
         return pluginList!!
     }
 
-    internal fun configurePlugins(engineVersionValue: String) {
+    internal fun configurePlugins(
+        engineVersionValue: String,
+        engineRepositoryUri: URI
+    ) {
         val pluginList: List<Map<String?, Any?>> = getPluginList()
         pluginList.forEach { plugin: Map<String?, Any?> ->
             configurePluginProject(
                 project,
                 plugin,
-                engineVersionValue
+                engineVersionValue,
+                engineRepositoryUri
             )
         }
         pluginList.forEach { plugin: Map<String?, Any?> ->
@@ -102,7 +108,8 @@ class PluginHandler(
         private fun configurePluginProject(
             project: Project,
             pluginObject: Map<String?, Any?>,
-            engineVersion: String
+            engineVersion: String,
+            engineRepositoryUri: URI
         ) {
             val pluginName =
                 requireNotNull(pluginObject["name"] as? String) { "Plugin name must be a string for plugin object: $pluginObject" }
@@ -137,6 +144,8 @@ class PluginHandler(
                 }
 
                 copyAppBuildTypesToPlugin(project, pluginProject)
+
+                FlutterEngineRepository.configureEvaluatedProject(pluginProject, engineRepositoryUri)
 
                 getAndroidExtension(project).buildTypes.forEach { buildType ->
                     addEmbeddingDependencyToPlugin(project, pluginProject, buildType, engineVersion)

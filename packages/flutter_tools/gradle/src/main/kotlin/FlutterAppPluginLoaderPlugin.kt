@@ -9,9 +9,6 @@ import org.gradle.api.initialization.Settings
 import org.jetbrains.kotlin.gradle.plugin.extraProperties
 import java.io.File
 import java.nio.file.Paths
-import java.util.Properties
-
-private const val FLUTTER_SDK_PATH = "flutterSdkPath"
 
 // Integration tests that cover this class include
 // - packages/flutter_tools/test/integration.shard/android_gradle_daemon_cache_test.dart
@@ -19,28 +16,43 @@ private const val FLUTTER_SDK_PATH = "flutterSdkPath"
 // And can be run by following the README in  packages/flutter_tools/.
 
 /**
- * This plugin applies the native plugin loader plugin (../scripts/native_plugin_loader.gradle.kts)
- * and then configures the main project to `include` each of the loaded flutter plugins.
+ * This plugin applies the native plugin loader plugin (../scripts/native_plugin_loader.gradle.kts),
+ * configures the Flutter engine Maven repository on `dependencyResolutionManagement` (and, under
+ * `PREFER_PROJECT`, registers a project-local `gradle.lifecycle.afterProject` hook for projects
+ * declaring their own repositories), and configures the main project to `include` each loaded
+ * Flutter plugin.
  */
 @Suppress("unused") // This class is used by packages/flutter_tools/gradle/build.gradle.kts.
 class FlutterAppPluginLoaderPlugin : Plugin<Settings> {
     override fun apply(settings: Settings) {
         val flutterProjectRoot: File = settings.settingsDir.parentFile
+        val flutterSdkPath: String = FlutterSdkConfiguration.resolveFlutterSdkPath(settings)
+        val flutterRoot: File =
+            FlutterSdkConfiguration
+                .resolveFile(settings.settingsDir, flutterSdkPath)
+                .absoluteFile
+                .normalize()
 
-        if (!settings.extraProperties.has(FLUTTER_SDK_PATH)) {
-            val properties = Properties()
-            val localPropertiesFile = File(settings.rootProject.projectDir, "local.properties")
-            localPropertiesFile.inputStream().use { properties.load(it) }
-            settings.extraProperties.set(FLUTTER_SDK_PATH, properties.getProperty("flutter.sdk"))
-            assert(
-                settings.extraProperties.get(FLUTTER_SDK_PATH) != null
-            ) { "flutter.sdk not set in local.properties" }
+        settings.gradle.settingsEvaluated {
+            val evaluatedSettings = this
+            FlutterEngineRepository.configureSettings(evaluatedSettings) {
+                FlutterSdkConfiguration.resolveEngineRepositoryUri(
+                    providers = evaluatedSettings.providers,
+                    baseDirectory = evaluatedSettings.layout.settingsDirectory,
+                    baseDir = evaluatedSettings.settingsDir,
+                    flutterRoot = flutterRoot,
+                    localEngineRepo =
+                        evaluatedSettings.providers
+                            .gradleProperty(FlutterSdkConfiguration.PROP_LOCAL_ENGINE_REPO)
+                            .orNull
+                )
+            }
         }
 
         settings.apply {
             from(
                 Paths.get(
-                    settings.extraProperties.get(FLUTTER_SDK_PATH) as String,
+                    flutterRoot.absolutePath,
                     "packages",
                     "flutter_tools",
                     "gradle",

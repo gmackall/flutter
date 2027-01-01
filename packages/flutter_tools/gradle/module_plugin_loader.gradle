@@ -5,9 +5,21 @@
 // This file is included from `<module>/.android/include_flutter.groovy`,
 // so it can be versioned with the Flutter SDK.
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.Paths
+import org.gradle.api.Action
+import org.gradle.api.GradleException
+import org.gradle.api.IsolatedAction
+import org.gradle.api.Project
+import org.gradle.api.artifacts.dsl.RepositoryHandler
+import org.gradle.api.artifacts.repositories.ArtifactRepository
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+import org.gradle.api.artifacts.repositories.RepositoryContentDescriptor
+import org.gradle.api.initialization.Settings
+import org.gradle.api.plugins.ExtensionAware
 
-File pathToThisDirectory = buildscript.sourceFile.parentFile
+File pathToThisDirectory = buildscript.sourceFile.absoluteFile.parentFile
+File flutterSdkRoot = pathToThisDirectory.parentFile.parentFile.parentFile
 apply from: Paths.get(pathToThisDirectory.absolutePath, "src", "main", "scripts", "native_plugin_loader.gradle.kts")
 
 def moduleProjectRoot = project(':flutter').projectDir.parentFile.parentFile
@@ -44,5 +56,144 @@ gradle.getGradle().projectsLoaded { g ->
                 sp.evaluationDependsOn(':flutter')
             }
         }
+    }
+}
+
+class AppendFlutterEngineRepositoryAction implements IsolatedAction<Project> {
+    private static final long serialVersionUID = 1L
+    static final String FLUTTER_ENGINE_GROUP = "io.flutter"
+    static final String PROP_OWNED_REPOSITORY = "flutter.internal.engineRepository"
+
+    final String repositoryUriString
+
+    AppendFlutterEngineRepositoryAction(String repositoryUriString) {
+        this.repositoryUriString = repositoryUriString
+    }
+
+    @Override
+    void execute(final Project target) {
+        if (target.state.failure != null) {
+            return
+        }
+        final URI repositoryUri = new URI(repositoryUriString)
+        if (!target.repositories.isEmpty()) {
+            addIfAbsent(target.repositories, repositoryUri)
+        } else {
+            // Keep a live project-local listener so repositories added after `target` finishes
+            // evaluating (e.g., via `rootProject.allprojects { repositories { ... } }` in a
+            // plugin evaluated later) still receive the Flutter engine repository.
+            target.repositories.whenObjectAdded(new Action<ArtifactRepository>() {
+                @Override
+                void execute(ArtifactRepository added) {
+                    if (target.state.failure == null && !isOwnedRepository(added)) {
+                        addIfAbsent(target.repositories, repositoryUri)
+                    }
+                }
+            })
+        }
+    }
+
+    static boolean isOwnedRepository(ArtifactRepository repo) {
+        if (!(repo instanceof ExtensionAware)) {
+            return false
+        }
+        def extra = ((ExtensionAware) repo).extensions.extraProperties
+        return extra.has(PROP_OWNED_REPOSITORY) && extra.get(PROP_OWNED_REPOSITORY) == Boolean.TRUE
+    }
+
+    static String normalizeRepositoryUri(URI uri) {
+        String normalized
+        if ("file".equalsIgnoreCase(uri.scheme) &&
+                !uri.opaque &&
+                (uri.authority == null || uri.authority.isEmpty()) &&
+                uri.rawQuery == null &&
+                uri.rawFragment == null) {
+            normalized = new File(uri).toPath().normalize().toUri().toString()
+        } else {
+            normalized = uri.normalize().toString()
+        }
+        return normalized.replaceAll(/\/+$/, "")
+    }
+
+    static boolean addIfAbsent(RepositoryHandler repositories, final URI repositoryUri) {
+        String normalizedTarget = normalizeRepositoryUri(repositoryUri)
+        for (ArtifactRepository repo : repositories) {
+            if (repo instanceof MavenArtifactRepository &&
+                    isOwnedRepository(repo) &&
+                    repo.url != null &&
+                    normalizeRepositoryUri(repo.url) == normalizedTarget) {
+                return false
+            }
+        }
+        repositories.maven(new Action<MavenArtifactRepository>() {
+            @Override
+            void execute(MavenArtifactRepository repo) {
+                repo.setUrl(repositoryUri)
+                repo.content(new Action<RepositoryContentDescriptor>() {
+                    @Override
+                    void execute(RepositoryContentDescriptor content) {
+                        content.includeGroup(FLUTTER_ENGINE_GROUP)
+                    }
+                })
+                if (repo instanceof ExtensionAware) {
+                    ((ExtensionAware) repo).extensions.extraProperties.set(PROP_OWNED_REPOSITORY, Boolean.TRUE)
+                }
+            }
+        })
+        return true
+    }
+}
+
+// Mirror FlutterEngineRepository.configureSettings for add-to-app host builds that include a
+// Flutter module via `include_flutter.groovy` without applying `dev.flutter.flutter-plugin-loader`.
+// Keep the property keys aligned with `FlutterEngineRepository`.
+gradle.getGradle().settingsEvaluated { Settings evaluatedSettings ->
+    def extra = evaluatedSettings.gradle.extensions.extraProperties
+    if (extra.has("flutter.internal.repositoriesMode") && extra.has("flutter.internal.settingsRepositoryUri")) {
+        return
+    }
+    def drm = evaluatedSettings.dependencyResolutionManagement
+    def mode = drm.repositoriesMode.get()
+
+    String localEngineRepo = evaluatedSettings.providers.gradleProperty("local-engine-repo").orNull
+    URI repositoryUri
+    if (localEngineRepo != null) {
+        String trimmedRepo = localEngineRepo.strip()
+        if (trimmedRepo.isEmpty()) {
+            throw new IllegalArgumentException("Cannot convert '${localEngineRepo}' to URI.")
+        }
+        if (trimmedRepo ==~ /^[a-zA-Z][a-zA-Z0-9+.-]+:.*/) {
+            repositoryUri = new URI(trimmedRepo)
+        } else {
+            File repoFile = new File(trimmedRepo)
+            File resolved = repoFile.isAbsolute()
+                ? repoFile
+                : new File(evaluatedSettings.settingsDir, trimmedRepo)
+            repositoryUri = resolved.toURI()
+        }
+    } else {
+        File engineRealmFile = Paths.get(flutterSdkRoot.absolutePath, "bin", "cache", "engine.realm").toFile()
+        byte[] realmBytes = evaluatedSettings.providers.fileContents(
+            evaluatedSettings.layout.settingsDirectory.file(engineRealmFile.absolutePath)
+        ).asBytes.orNull
+        if (realmBytes == null) {
+            throw new GradleException("Could not read required Flutter engine file: ${engineRealmFile.absolutePath}")
+        }
+        String engineRealm = new String(realmBytes, StandardCharsets.UTF_8).trim()
+        String realmPrefix = engineRealm.isEmpty() ? "" : "${engineRealm}/"
+        String storageBaseUrl = evaluatedSettings.providers.environmentVariable("FLUTTER_STORAGE_BASE_URL").orNull
+        String hostedRepository = (storageBaseUrl != null) ? storageBaseUrl : "https://storage.googleapis.com"
+        repositoryUri = new URI("${hostedRepository}/${realmPrefix}download.flutter.io")
+    }
+
+    String normalizedTarget = AppendFlutterEngineRepositoryAction.normalizeRepositoryUri(repositoryUri)
+    AppendFlutterEngineRepositoryAction.addIfAbsent(drm.repositories, repositoryUri)
+    extra.set("flutter.internal.repositoriesMode", mode.name())
+    extra.set("flutter.internal.settingsRepositoryUri", normalizedTarget)
+    if (mode.name() == "PREFER_PROJECT" && !extra.has("flutter.internal.afterProjectHookRegistered")) {
+        evaluatedSettings.gradle.lifecycle.afterProject(
+            new AppendFlutterEngineRepositoryAction(repositoryUri.toString())
+        )
+        extra.set("flutter.internal.afterProjectHookRegistered", Boolean.TRUE)
     }
 }
