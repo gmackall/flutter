@@ -83,6 +83,7 @@ import org.mockito.MockitoAnnotations;
 import org.mockito.Spy;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
@@ -297,6 +298,45 @@ public class FlutterViewTest {
 
     verify(flutterEngine, times(1)).getLocalizationPlugin();
     verify(flutterEngine, times(2)).getSettingsChannel();
+  }
+
+  @Test
+  @Config(
+      sdk = {API_LEVELS.API_31, API_LEVELS.API_37},
+      qualifiers = "mdpi")
+  public void onConfigurationChanged_updatesViewportWhenDensityChangesWithoutResizing() {
+    FlutterView flutterView = new FlutterView(ctx);
+    FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
+    FlutterRenderer renderer = spy(new FlutterRenderer(mockFlutterJni));
+    when(flutterEngine.getRenderer()).thenReturn(renderer);
+    flutterView.attachToFlutterEngine(flutterEngine);
+    flutterView.onSizeChanged(1080, 2400, 0, 0);
+    clearInvocations(renderer);
+
+    // Android can dispatch the last window insets before the new density takes effect.
+    RuntimeEnvironment.setQualifiers("+xhdpi");
+    flutterView.onConfigurationChanged(ctx.getResources().getConfiguration());
+
+    ArgumentCaptor<FlutterRenderer.ViewportMetrics> metrics =
+        ArgumentCaptor.forClass(FlutterRenderer.ViewportMetrics.class);
+    verify(renderer).setViewportMetrics(metrics.capture());
+    assertEquals(2.0f, metrics.getValue().devicePixelRatio, 0.0f);
+    assertEquals(1080, metrics.getValue().width);
+    assertEquals(2400, metrics.getValue().height);
+  }
+
+  @Test
+  public void onConfigurationChanged_doesNotResendViewportWhenDensityIsUnchanged() {
+    FlutterView flutterView = new FlutterView(ctx);
+    FlutterEngine flutterEngine = spy(new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni));
+    FlutterRenderer renderer = spy(new FlutterRenderer(mockFlutterJni));
+    when(flutterEngine.getRenderer()).thenReturn(renderer);
+    flutterView.attachToFlutterEngine(flutterEngine);
+    clearInvocations(renderer);
+
+    flutterView.onConfigurationChanged(ctx.getResources().getConfiguration());
+
+    verify(renderer, times(0)).setViewportMetrics(any());
   }
 
   @Test
