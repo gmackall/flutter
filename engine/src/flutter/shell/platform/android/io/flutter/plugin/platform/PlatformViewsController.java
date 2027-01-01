@@ -1183,6 +1183,10 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
    */
   @VisibleForTesting
   boolean initializePlatformViewIfNeeded(int viewId) {
+    return initializePlatformViewIfNeeded(viewId, View.GONE);
+  }
+
+  private boolean initializePlatformViewIfNeeded(int viewId, int initialVisibility) {
     final PlatformView platformView = platformViews.get(viewId);
     if (platformView == null) {
       return false;
@@ -1224,6 +1228,10 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
     // created.
     embeddedView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
 
+    // Start hidden when synchronizing to the native view hierarchy until finishFrame() confirms the
+    // frame is ready (e.g., after the initial convertToImageView() surface switch), avoiding a
+    // visibility lifecycle bounce on initial mount.
+    parentView.setVisibility(initialVisibility);
     parentView.addView(embeddedView);
     flutterView.addView(parentView);
     return true;
@@ -1256,14 +1264,14 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
       int viewHeight,
       @NonNull FlutterMutatorsStack mutatorsStack) {
     initializeRootImageViewIfNeeded();
-    if (!initializePlatformViewIfNeeded(viewId)) {
+    final int initialVisibility = synchronizeToNativeViewHierarchy ? View.GONE : View.VISIBLE;
+    if (!initializePlatformViewIfNeeded(viewId, initialVisibility)) {
       return;
     }
 
     final FlutterMutatorView parentView = platformViewParent.get(viewId);
     // Opacity is not supported on Hybrid Composition.
     parentView.readyToDisplay(mutatorsStack, x, y, width, height, /*applyOpacity=*/ false);
-    parentView.setVisibility(View.VISIBLE);
     parentView.bringToFront();
 
     final FrameLayout.LayoutParams layoutParams =
