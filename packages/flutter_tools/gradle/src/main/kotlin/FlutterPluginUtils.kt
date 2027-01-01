@@ -743,7 +743,7 @@ object FlutterPluginUtils {
     @JvmName("detectLowCompileSdkVersionOrNdkVersion")
     internal fun detectLowCompileSdkVersionOrNdkVersion(
         project: Project,
-        pluginList: List<Map<String?, Any?>>
+        pluginList: List<AndroidPluginMetadata>
     ) {
         val validateTask =
             project.tasks.register("validateCompileSdkVersion", ValidateCompileSdkVersionTask::class.java) {
@@ -761,7 +761,7 @@ object FlutterPluginUtils {
                 val pluginNdksMap = mutableMapOf<String, String>()
 
                 pluginList.forEach { plugin ->
-                    val name = requireNotNull(plugin["name"] as? String) { "Missing valid \"name\" property for plugin object: $plugin" }
+                    val name = plugin.name
                     val pluginProject = project.rootProject.findProject(":$name")
                     if (pluginProject != null) {
                         val pluginAndroidExtension =
@@ -1018,7 +1018,7 @@ object FlutterPluginUtils {
         // This prevents duplicated classes when using custom build types. That is, a custom build
         // type like profile is used, and the plugin and app projects have API dependencies on the
         // embedding.
-        val pluginsThatIncludeFlutterEmbeddingAsTransitiveDependency: List<Map<String?, Any?>> =
+        val pluginsThatIncludeFlutterEmbeddingAsTransitiveDependency: List<AndroidPluginMetadata> =
             if (flutterBuildMode == "release") {
                 pluginHandler.getPluginListWithoutDevDependencies()
             } else {

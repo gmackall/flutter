@@ -6,12 +6,9 @@ package com.flutter.gradle
 
 import org.gradle.api.Plugin
 import org.gradle.api.initialization.Settings
-import org.jetbrains.kotlin.gradle.plugin.extraProperties
+import org.gradle.api.model.ObjectFactory
 import java.io.File
-import java.nio.file.Paths
-import java.util.Properties
-
-private const val FLUTTER_SDK_PATH = "flutterSdkPath"
+import javax.inject.Inject
 
 // Integration tests that cover this class include
 // - packages/flutter_tools/test/integration.shard/android_gradle_daemon_cache_test.dart
@@ -19,49 +16,34 @@ private const val FLUTTER_SDK_PATH = "flutterSdkPath"
 // And can be run by following the README in  packages/flutter_tools/.
 
 /**
- * This plugin applies the native plugin loader plugin (../scripts/native_plugin_loader.gradle.kts)
- * and then configures the main project to `include` each of the loaded flutter plugins.
+ * Loads Android plugin metadata from the Flutter project's `.flutter-plugins-dependencies` file via
+ * [NativePluginLoader] and configures [Settings] to `include` each native Flutter plugin.
+ *
+ * This must execute as a [Plugin] of [Settings] during Gradle's initialization phase rather than as
+ * a custom Gradle task because `settings.include` mutates the set of included projects before any
+ * `Project` or `Task` objects exist (https://github.com/flutter/flutter/issues/184419).
  */
 @Suppress("unused") // This class is used by packages/flutter_tools/gradle/build.gradle.kts.
-class FlutterAppPluginLoaderPlugin : Plugin<Settings> {
-    override fun apply(settings: Settings) {
-        val flutterProjectRoot: File = settings.settingsDir.parentFile
+class FlutterAppPluginLoaderPlugin
+    @Inject
+    constructor(
+        private val objects: ObjectFactory
+    ) : Plugin<Settings> {
+        override fun apply(settings: Settings) {
+            val flutterProjectRoot: File =
+                checkNotNull(settings.settingsDir.parentFile) {
+                    "Settings directory has no parent directory: ${settings.settingsDir.absolutePath}"
+                }
 
-        if (!settings.extraProperties.has(FLUTTER_SDK_PATH)) {
-            val properties = Properties()
-            val localPropertiesFile = File(settings.rootProject.projectDir, "local.properties")
-            localPropertiesFile.inputStream().use { properties.load(it) }
-            settings.extraProperties.set(FLUTTER_SDK_PATH, properties.getProperty("flutter.sdk"))
-            assert(
-                settings.extraProperties.get(FLUTTER_SDK_PATH) != null
-            ) { "flutter.sdk not set in local.properties" }
+            NativePluginLoader
+                .getPlugins(settings.providers, objects, flutterProjectRoot)
+                .forEach { androidPlugin ->
+                    val pluginDirectory = File(androidPlugin.path, "android")
+                    check(
+                        pluginDirectory.exists()
+                    ) { "Plugin directory does not exist: ${pluginDirectory.absolutePath}" }
+                    settings.include(":${androidPlugin.name}")
+                    settings.project(":${androidPlugin.name}").projectDir = pluginDirectory
+                }
         }
-
-        settings.apply {
-            from(
-                Paths.get(
-                    settings.extraProperties.get(FLUTTER_SDK_PATH) as String,
-                    "packages",
-                    "flutter_tools",
-                    "gradle",
-                    "src",
-                    "main",
-                    "scripts",
-                    "native_plugin_loader.gradle.kts"
-                )
-            )
-        }
-
-        NativePluginLoaderReflectionBridge
-            .getPlugins(settings.extraProperties, flutterProjectRoot)
-            .forEach { androidPlugin ->
-                val pluginDirectory = File(androidPlugin["path"] as String, "android")
-                check(
-                    pluginDirectory.exists()
-                ) { "Plugin directory does not exist: ${pluginDirectory.absolutePath}" }
-                val pluginName = androidPlugin["name"] as String
-                settings.include(":$pluginName")
-                settings.project(":$pluginName").projectDir = pluginDirectory
-            }
     }
-}

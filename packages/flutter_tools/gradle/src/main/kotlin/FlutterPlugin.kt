@@ -123,21 +123,6 @@ class FlutterPlugin : Plugin<Project> {
             }
         }
 
-        project.apply {
-            from(
-                Paths.get(
-                    flutterRoot!!.absolutePath,
-                    "packages",
-                    "flutter_tools",
-                    "gradle",
-                    "src",
-                    "main",
-                    "scripts",
-                    "native_plugin_loader.gradle.kts"
-                )
-            )
-        }
-
         val flutterExtension: FlutterExtension =
             project.extensions.create("flutter", FlutterExtension::class.java)
 

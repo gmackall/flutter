@@ -5,6 +5,7 @@
 package com.flutter.gradle.plugins
 
 import com.android.build.api.dsl.ApplicationBuildType
+import com.flutter.gradle.AndroidPluginMetadata
 import com.flutter.gradle.CompileSdkVersion
 import com.flutter.gradle.FlutterExtension
 import com.flutter.gradle.FlutterPluginUtils
@@ -13,9 +14,8 @@ import com.flutter.gradle.FlutterPluginUtils.buildModeFor
 import com.flutter.gradle.FlutterPluginUtils.getAndroidExtension
 import com.flutter.gradle.FlutterPluginUtils.getCompileSdkFromProject
 import com.flutter.gradle.FlutterPluginUtils.supportsBuildMode
-import com.flutter.gradle.NativePluginLoaderReflectionBridge
+import com.flutter.gradle.NativePluginLoader
 import org.gradle.api.Project
-import org.jetbrains.kotlin.gradle.plugin.extraProperties
 import java.io.File
 import com.android.build.api.dsl.BuildType as DslBuildType
 
@@ -27,28 +27,22 @@ import com.android.build.api.dsl.BuildType as DslBuildType
 class PluginHandler(
     val project: Project
 ) {
-    private var pluginList: List<Map<String?, Any?>>? = null
+    private var pluginList: List<AndroidPluginMetadata>? = null
     private var pluginDependencies: List<Map<String?, Any?>>? = null
 
     /**
-     * Gets the list of plugins (as map) that support the Android platform.
+     * Gets the list of plugins that support the Android platform and require a native build.
      *
-     * The map contains the following key - value pairs:
-     *  `name` - the plugins name (String),
-     *  `path` - it's path (String),
-     *  `dependencies` - a list of its dependencies names (List<String>)
-     *  `dev_dependency` - a boolean indicating whether the plugin is a dev dependency (Boolean)
-     *  `native_build` - a boolean indicating whether the plugin has native code (Boolean)
-     *
-     * This format is defined in packages/flutter_tools/lib/src/flutter_plugins.dart, in the
-     * _createPluginMapOfPlatform method.
-     * See also [NativePluginLoader#getPlugins] in packages/flutter_tools/gradle/src/main/scripts/native_plugin_loader.gradle.kts
+     * The underlying JSON format is defined in `packages/flutter_tools/lib/src/flutter_plugins.dart`,
+     * in `_createPluginMapOfPlatform`.
+     * See also [NativePluginLoader.getPlugins].
      */
-    internal fun getPluginList(): List<Map<String?, Any?>> {
+    internal fun getPluginList(): List<AndroidPluginMetadata> {
         if (pluginList == null) {
             pluginList =
-                NativePluginLoaderReflectionBridge.getPlugins(
-                    project.extraProperties,
+                NativePluginLoader.getPlugins(
+                    project.providers,
+                    project.objects,
                     FlutterPluginUtils.getFlutterSourceDirectory(project)
                 )
         }
@@ -56,29 +50,27 @@ class PluginHandler(
     }
 
     internal fun configurePlugins(engineVersionValue: String) {
-        val pluginList: List<Map<String?, Any?>> = getPluginList()
-        pluginList.forEach { plugin: Map<String?, Any?> ->
+        val pluginList: List<AndroidPluginMetadata> = getPluginList()
+        pluginList.forEach { plugin: AndroidPluginMetadata ->
             configurePluginProject(
                 project,
                 plugin,
                 engineVersionValue
             )
         }
-        pluginList.forEach { plugin: Map<String?, Any?> ->
+        pluginList.forEach { plugin: AndroidPluginMetadata ->
             configurePluginDependencies(project, plugin)
         }
     }
 
     /**
-     * Gets the list of plugins (as map) that support the Android platform and are dependencies of the
+     * Gets the list of plugins that support the Android platform and are dependencies of the
      * Android project excluding dev dependencies.
      *
-     * The map value contains either the plugins `name` (String),
-     * its `path` (String), or its `dependencies` (List<String>).
-     * See [NativePluginLoader#getPlugins] in packages/flutter_tools/gradle/src/main/scripts/native_plugin_loader.gradle.kts
+     * See [NativePluginLoader.getPlugins].
      */
-    internal fun getPluginListWithoutDevDependencies(): List<Map<String?, Any?>> =
-        getPluginList().filter { pluginObject -> pluginObject["dev_dependency"] == false }
+    internal fun getPluginListWithoutDevDependencies(): List<AndroidPluginMetadata> =
+        getPluginList().filter { plugin -> !plugin.devDependency }
 
     companion object {
         /**
@@ -101,11 +93,10 @@ class PluginHandler(
          */
         private fun configurePluginProject(
             project: Project,
-            pluginObject: Map<String?, Any?>,
+            pluginObject: AndroidPluginMetadata,
             engineVersion: String
         ) {
-            val pluginName =
-                requireNotNull(pluginObject["name"] as? String) { "Plugin name must be a string for plugin object: $pluginObject" }
+            val pluginName = pluginObject.name
             val pluginProject: Project = project.rootProject.findProject(":$pluginName") ?: return
 
             // Apply the "flutter" Gradle extension to plugins so that they can use it's vended
@@ -116,7 +107,7 @@ class PluginHandler(
             // for dev dependencies in non-release builds.
             project.afterEvaluate {
                 getAndroidExtension(project).buildTypes.forEach { buildType ->
-                    if (!(pluginObject["dev_dependency"] as Boolean) || buildType.name != "release") {
+                    if (!pluginObject.devDependency || buildType.name != "release") {
                         project.dependencies.add("${buildType.name}Api", pluginProject)
                     }
                 }
@@ -247,12 +238,9 @@ class PluginHandler(
          */
         private fun configurePluginDependencies(
             project: Project,
-            pluginObject: Map<String?, Any?>
+            pluginObject: AndroidPluginMetadata
         ) {
-            val pluginName: String =
-                requireNotNull(pluginObject["name"] as? String) {
-                    "Missing valid \"name\" property for plugin object: $pluginObject"
-                }
+            val pluginName: String = pluginObject.name
             val pluginProject: Project = project.rootProject.findProject(":$pluginName") ?: return
 
             // Warning: Iterating buildTypes causes the project-level 'implementation' dependency to be added multiple times.
@@ -260,14 +248,12 @@ class PluginHandler(
             // separate afterEvaluate actions adding the same dependencyProject.
             getAndroidExtension(project).buildTypes.forEach { buildType ->
                 val flutterBuildMode: String = buildModeFor(buildType)
-                if (flutterBuildMode == "release" && (pluginObject["dev_dependency"] as? Boolean == true)) {
+                if (flutterBuildMode == "release" && pluginObject.devDependency) {
                     // This plugin is a dev dependency will not be included in the
                     // release build, so no need to add its dependencies.
                     return@forEach
                 }
-                val dependencies = requireNotNull(pluginObject["dependencies"] as? List<*>)
-                dependencies.forEach innerForEach@{ pluginDependencyName ->
-                    check(pluginDependencyName is String)
+                pluginObject.dependencies.forEach innerForEach@{ pluginDependencyName ->
                     if (pluginDependencyName.isEmpty()) {
                         return@innerForEach
                     }
