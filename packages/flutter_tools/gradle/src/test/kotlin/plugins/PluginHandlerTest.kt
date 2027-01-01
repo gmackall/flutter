@@ -6,6 +6,7 @@ package com.flutter.gradle.plugins
 
 import com.android.build.api.dsl.ApplicationBuildType
 import com.android.build.api.dsl.LibraryBuildType
+import com.flutter.gradle.FlutterEngineRepository
 import com.flutter.gradle.FlutterExtension
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.EXAMPLE_ENGINE_VERSION
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.cameraDependency
@@ -22,15 +23,21 @@ import io.mockk.mockkObject
 import io.mockk.slot
 import io.mockk.verify
 import org.gradle.api.Action
+import org.gradle.api.GradleException
 import org.gradle.api.NamedDomainObjectContainer
 import org.gradle.api.Project
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+import org.gradle.api.initialization.resolve.RepositoriesMode
 import org.gradle.api.logging.Logger
+import org.gradle.testfixtures.ProjectBuilder
 import org.jetbrains.kotlin.gradle.plugin.extraProperties
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.net.URI
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -131,7 +138,8 @@ class PluginHandlerTest {
         val pluginHandler = PluginHandler(project)
         assertThrows<IllegalArgumentException> {
             pluginHandler.configurePlugins(
-                engineVersionValue = EXAMPLE_ENGINE_VERSION
+                engineVersionValue = EXAMPLE_ENGINE_VERSION,
+                engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
             )
         }
     }
@@ -172,7 +180,8 @@ class PluginHandlerTest {
 
         val pluginHandler = PluginHandler(project)
         pluginHandler.configurePlugins(
-            engineVersionValue = EXAMPLE_ENGINE_VERSION
+            engineVersionValue = EXAMPLE_ENGINE_VERSION,
+            engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
         )
 
         verify { project.afterEvaluate(capture(captureActionSlot)) }
@@ -219,7 +228,8 @@ class PluginHandlerTest {
         val pluginHandler = PluginHandler(project)
         assertThrows<IllegalArgumentException> {
             pluginHandler.configurePlugins(
-                engineVersionValue = EXAMPLE_ENGINE_VERSION
+                engineVersionValue = EXAMPLE_ENGINE_VERSION,
+                engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
             )
         }
     }
@@ -263,7 +273,8 @@ class PluginHandlerTest {
 
         val pluginHandler = PluginHandler(project)
         pluginHandler.configurePlugins(
-            engineVersionValue = EXAMPLE_ENGINE_VERSION
+            engineVersionValue = EXAMPLE_ENGINE_VERSION,
+            engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
         )
 
         val capturePluginActionSlot = mutableListOf<Action<Project>>()
@@ -360,7 +371,8 @@ class PluginHandlerTest {
 
         val pluginHandler = PluginHandler(project)
         pluginHandler.configurePlugins(
-            engineVersionValue = EXAMPLE_ENGINE_VERSION
+            engineVersionValue = EXAMPLE_ENGINE_VERSION,
+            engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
         )
 
         val capturePluginActionSlot = mutableListOf<Action<Project>>()
@@ -402,7 +414,8 @@ class PluginHandlerTest {
 
         val pluginHandler = PluginHandler(project)
         pluginHandler.configurePlugins(
-            engineVersionValue = EXAMPLE_ENGINE_VERSION
+            engineVersionValue = EXAMPLE_ENGINE_VERSION,
+            engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
         )
 
         val capturePluginActionSlot = mutableListOf<Action<Project>>()
@@ -437,7 +450,8 @@ class PluginHandlerTest {
 
         val pluginHandler = PluginHandler(project)
         pluginHandler.configurePlugins(
-            engineVersionValue = EXAMPLE_ENGINE_VERSION
+            engineVersionValue = EXAMPLE_ENGINE_VERSION,
+            engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
         )
 
         verify { pluginProject.afterEvaluate(capture(capturePluginActionSlot)) }
@@ -450,6 +464,107 @@ class PluginHandlerTest {
                 }
             )
         }
+    }
+
+    @Test
+    fun `configurePlugins adds engine Maven repository to plugin project when running standalone`(
+        @TempDir tempDir: Path
+    ) {
+        val realPluginProject = ProjectBuilder.builder().withProjectDir(tempDir.resolve("real-plugin").toFile()).build()
+        runConfigurePluginsWithRealPluginRepositories(tempDir, realPluginProject)
+
+        val mavenRepos = realPluginProject.repositories.filterIsInstance<MavenArtifactRepository>()
+        assertEquals(1, mavenRepos.size)
+        assertEquals(EXAMPLE_ENGINE_REPOSITORY_URI, mavenRepos.single().url)
+    }
+
+    @Test
+    fun `configurePlugins skips plugin Maven repository when settings already registered matching URI`(
+        @TempDir tempDir: Path
+    ) {
+        RepositoriesMode.entries.forEach { mode ->
+            val modeDir = tempDir.resolve(mode.name).apply { toFile().mkdirs() }
+            val realPluginProject = ProjectBuilder.builder().withProjectDir(modeDir.resolve("real-plugin").toFile()).build()
+            realPluginProject.gradle.extensions.extraProperties.set(
+                FlutterEngineRepository.PROP_REPOSITORIES_MODE,
+                mode.name
+            )
+            realPluginProject.gradle.extensions.extraProperties.set(
+                FlutterEngineRepository.PROP_SETTINGS_REPOSITORY_URI,
+                EXAMPLE_ENGINE_REPOSITORY_URI.toString()
+            )
+            if (mode == RepositoriesMode.PREFER_PROJECT) {
+                realPluginProject.repositories.mavenCentral()
+            }
+            val initialSize = realPluginProject.repositories.size
+            runConfigurePluginsWithRealPluginRepositories(modeDir, realPluginProject)
+
+            assertEquals(initialSize, realPluginProject.repositories.size, "Expected no direct mutation under $mode")
+        }
+    }
+
+    @Test
+    fun `configurePlugins fails fast on mismatched settings URI on plugin project under PREFER_PROJECT`(
+        @TempDir tempDir: Path
+    ) {
+        val differentSettingsUri = "https://other.example/download.flutter.io"
+        listOf(false, true).forEach { hasPluginRepos ->
+            val dir = tempDir.resolve("plugin-$hasPluginRepos").apply { toFile().mkdirs() }
+            val pluginProject = ProjectBuilder.builder().withProjectDir(dir.resolve("real-plugin").toFile()).build()
+            pluginProject.gradle.extensions.extraProperties.set(
+                FlutterEngineRepository.PROP_REPOSITORIES_MODE,
+                RepositoriesMode.PREFER_PROJECT.name
+            )
+            pluginProject.gradle.extensions.extraProperties.set(
+                FlutterEngineRepository.PROP_SETTINGS_REPOSITORY_URI,
+                differentSettingsUri
+            )
+            if (hasPluginRepos) {
+                pluginProject.repositories.mavenCentral()
+            }
+            val initialSize = pluginProject.repositories.size
+            val error =
+                assertThrows<GradleException> {
+                    runConfigurePluginsWithRealPluginRepositories(dir, pluginProject)
+                }
+            assertContains(error.message!!, differentSettingsUri)
+            assertContains(error.message!!, EXAMPLE_ENGINE_REPOSITORY_URI.toString())
+            assertEquals(initialSize, pluginProject.repositories.size)
+        }
+    }
+
+    private fun runConfigurePluginsWithRealPluginRepositories(
+        tempDir: Path,
+        realPluginProject: Project
+    ) {
+        val project = mockk<Project>()
+        val pluginProject = mockk<Project>()
+        val mockBuildType =
+            mockk<ApplicationBuildType> {
+                every { name } returns "debug"
+                every { isDebuggable } returns true
+                every { matchingFallbacks } returns mutableListOf()
+            }
+        every { project.logger } returns mockk(relaxed = true)
+        setupMockProjectDir(project, tempDir)
+        setupMockPluginProject(project, pluginProject)
+        every { pluginProject.path } returns ":camera"
+        every { pluginProject.extensions.extraProperties } returns realPluginProject.extensions.extraProperties
+        every { pluginProject.gradle.extensions.extraProperties } returns
+            realPluginProject.gradle.extensions.extraProperties
+        every { pluginProject.repositories } returns realPluginProject.repositories
+        setUpMockAndroidExtension(project, compileSdk = 35, buildTypes = listOf(mockBuildType))
+        setUpMockLibraryAndroidExtension(pluginProject, compileSdk = 35)
+        setupMockPluginLoader(project, listOf(cameraDependency))
+
+        PluginHandler(project).configurePlugins(
+            engineVersionValue = EXAMPLE_ENGINE_VERSION,
+            engineRepositoryUri = EXAMPLE_ENGINE_REPOSITORY_URI
+        )
+
+        val capturePluginActionSlot = mutableListOf<Action<Project>>()
+        verify { pluginProject.afterEvaluate(capture(capturePluginActionSlot)) }
+        capturePluginActionSlot.forEach { it.execute(pluginProject) }
     }
 
     private fun setupMockProjectDir(
@@ -483,6 +598,8 @@ class PluginHandlerTest {
     ) {
         every { pluginProject.hasProperty("local-engine-repo") } returns false
         every { pluginProject.hasProperty("android") } returns true
+        every { pluginProject.gradle.extensions.extraProperties } returns mockk(relaxed = true)
+        every { pluginProject.repositories } returns mockk(relaxed = true)
         every { project.rootProject.findProject(":$pluginName") } returns pluginProject
         if (dependencyProject != null) {
             every { project.rootProject.findProject(":${flutterPluginAndroidLifecycleDependency["name"]}") } returns dependencyProject
@@ -493,5 +610,9 @@ class PluginHandlerTest {
         every { pluginProject.configurations.named(any<String>()) } returns mockk()
         every { pluginProject.dependencies.add(any(), any()) } returns mockk()
         every { project.dependencies.add(any(), any()) } returns mockk()
+    }
+
+    companion object {
+        private val EXAMPLE_ENGINE_REPOSITORY_URI = URI("https://storage.googleapis.com/download.flutter.io")
     }
 }

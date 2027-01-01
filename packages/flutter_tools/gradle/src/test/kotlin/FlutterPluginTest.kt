@@ -44,8 +44,10 @@ import org.gradle.api.NamedDomainObjectContainer
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.Transformer
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
 import org.gradle.api.file.Directory
 import org.gradle.api.file.RegularFile
+import org.gradle.api.initialization.resolve.RepositoriesMode
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.specs.Spec
@@ -63,6 +65,7 @@ import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FlutterPluginTest {
@@ -243,11 +246,7 @@ class FlutterPluginTest {
         val env = setupTestProjectEnvironment(tempDir)
         val project = env.project
         // A single assembleDebug on the command line must not configure Flutter for androidTest.
-        val mockStartParameter = mockk<org.gradle.StartParameter>()
-        every { mockStartParameter.taskNames } returns listOf("assembleDebug")
-        val mockGradle = mockk<org.gradle.api.invocation.Gradle>()
-        every { mockGradle.startParameter } returns mockStartParameter
-        every { project.gradle } returns mockGradle
+        project.setCommandLineTasks("assembleDebug")
 
         val onVariant = applyPluginCapturingVariantCallback(env)
         onVariant(mockApplicationVariant(name = "androidTest"))
@@ -803,6 +802,147 @@ class FlutterPluginTest {
     }
 
     @Test
+    fun `apply configures repository on project only without calling rootProject allprojects`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val mockRootProject = mockk<Project>(relaxed = true)
+        every { env.project.rootProject } returns mockRootProject
+        every { env.project.providers.environmentVariable(FlutterPluginConstants.FLUTTER_STORAGE_BASE_URL) } returns
+            env.realProject.objects.property(String::class.java)
+        every { env.project.repositories } returns env.realProject.repositories
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+
+        FlutterPlugin().apply(env.project)
+
+        verify(exactly = 0) { mockRootProject.allprojects(any<Action<in Project>>()) }
+        val mavenRepos = env.realProject.repositories.filterIsInstance<MavenArtifactRepository>()
+        assertEquals(1, mavenRepos.size)
+        assertEquals("maven", mavenRepos.single().name)
+        assertEquals(
+            "https://storage.googleapis.com/$FAKE_ENGINE_REALM/download.flutter.io",
+            mavenRepos.single().url.toString()
+        )
+    }
+
+    @Test
+    fun `apply does not mutate project repositories when settings repositories mode governs the build`(
+        @TempDir tempDir: Path
+    ) {
+        listOf(RepositoriesMode.PREFER_SETTINGS, RepositoriesMode.FAIL_ON_PROJECT_REPOS).forEach { mode ->
+            val modeDir = tempDir.resolve(mode.name)
+            modeDir.toFile().mkdirs()
+            val env = setupTestProjectEnvironment(modeDir)
+            env.realProject.gradle.extensions.extraProperties.set(
+                FlutterEngineRepository.PROP_REPOSITORIES_MODE,
+                mode.name
+            )
+            env.realProject.gradle.extensions.extraProperties.set(
+                FlutterEngineRepository.PROP_SETTINGS_REPOSITORY_URI,
+                "https://storage.googleapis.com/$FAKE_ENGINE_REALM/download.flutter.io"
+            )
+            every { env.project.repositories } returns env.realProject.repositories
+            setupMockApplicationExtension(env.project)
+            setupMockComponentsExtension(env.project)
+            setupMockNativePluginLoader(env.project, env.flutterExtension)
+
+            FlutterPlugin().apply(env.project)
+
+            assertTrue(
+                env.realProject.repositories.isEmpty(),
+                "Expected no project repositories to be added under $mode"
+            )
+        }
+    }
+
+    @Test
+    fun `apply populates flutterExtension version fields from settings local properties`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        File(env.projectDir.parentFile, "local.properties").writeText(
+            "flutter.versionCode=42\nflutter.versionName=3.1.4\n"
+        )
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+
+        FlutterPlugin().apply(env.project)
+
+        assertEquals("42", env.flutterExtension.flutterVersionCode)
+        assertEquals("3.1.4", env.flutterExtension.flutterVersionName)
+    }
+
+    @Test
+    fun `apply passes resolved absolute flutterRoot path to forceNdkDownload for relative flutter sdk`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val settingsDir = env.realProject.layout.settingsDirectory.asFile
+        val relativeSdkPath = settingsDir.toPath().relativize(env.fakeFlutterSdkDir.toPath()).toString()
+        every { env.project.providers.gradleProperty("flutter.sdk") } returns
+            env.realProject.provider { relativeSdkPath }
+        setupMockApplicationExtension(env.project)
+        setupMockComponentsExtension(env.project)
+        setupMockNativePluginLoader(env.project, env.flutterExtension)
+        mockkStatic(FlutterPluginUtils::class)
+        every { FlutterPluginUtils.forceNdkDownload(env.project, any()) } just Runs
+
+        FlutterPlugin().apply(env.project)
+
+        verify {
+            FlutterPluginUtils.forceNdkDownload(
+                env.project,
+                env.fakeFlutterSdkDir.absoluteFile
+                    .normalize()
+                    .absolutePath
+            )
+        }
+    }
+
+    @Test
+    fun `registerFlutterCompileTask applies resolved SDK and local engine paths`(
+        @TempDir tempDir: Path
+    ) {
+        val env = setupTestProjectEnvironment(tempDir)
+        val localRepo = tempDir.resolve("local-repo").toFile().apply { mkdirs() }
+        val engineSrc = tempDir.resolve("engine-src").toFile()
+        val engineOut = File(engineSrc, "out/android_debug_unopt").apply { mkdirs() }
+        val engineHostOut = File(engineSrc, "out/host_debug_unopt").apply { mkdirs() }
+        every { env.project.hasProperty("local-engine-repo") } returns true
+        every { env.project.providers.gradleProperty("local-engine-repo") } returns
+            env.realProject.provider { localRepo.absolutePath }
+        every { env.project.providers.gradleProperty("local-engine-out") } returns
+            env.realProject.provider { engineOut.absolutePath }
+        every { env.project.providers.gradleProperty("local-engine-host-out") } returns
+            env.realProject.provider { engineHostOut.absolutePath }
+        every { env.project.file(engineOut.absolutePath) } returns engineOut
+        every { env.project.file(engineHostOut.absolutePath) } returns engineHostOut
+        every { env.project.hasProperty("local-engine-build-mode") } returns true
+        every { env.project.property("local-engine-build-mode") } returns "debug"
+        every { env.project.repositories } returns env.realProject.repositories
+
+        val configureCompileTask = env.project.captureTaskConfiguration<FlutterTask>("compileFlutterBuildDebug")
+        applyPluginCapturingVariantCallback(env)(mockApplicationVariant())
+        val task = configureCompileTask()
+
+        verify { task.flutterRoot = env.fakeFlutterSdkDir }
+        verify { task.localEngine = "android_debug_unopt" }
+        verify { task.localEngineHost = "host_debug_unopt" }
+        verify { task.localEngineSrcPath = engineSrc.absolutePath }
+        val mavenRepo =
+            env.realProject.repositories
+                .filterIsInstance<MavenArtifactRepository>()
+                .single()
+        assertEquals(
+            FlutterEngineRepository.normalizeRepositoryUri(localRepo.toURI()),
+            FlutterEngineRepository.normalizeRepositoryUri(mavenRepo.url)
+        )
+    }
+
+    @Test
     fun `apply leaves defaultConfig abiFilters unchanged when split-per-abi is true`(
         @TempDir tempDir: Path
     ) {
@@ -1026,6 +1166,7 @@ class FlutterPluginTest {
         val projectDir: File,
         val fakeFlutterSdkDir: File,
         val project: Project,
+        val realProject: Project,
         val flutterExtension: FlutterExtension
     )
 
@@ -1047,24 +1188,50 @@ class FlutterPluginTest {
         val fakeEngineRealmFile = fakeCacheDir.resolve("engine.realm")
         fakeEngineRealmFile.writeText(engineRealm)
 
+        val realRootProject = ProjectBuilder.builder().withProjectDir(projectDir.parent.toFile()).build()
+        val realProject =
+            ProjectBuilder
+                .builder()
+                .withName("app")
+                .withProjectDir(projectDir.toFile())
+                .withParent(realRootProject)
+                .build()
+
         val project = mockk<Project>(relaxed = true)
         every { project.projectDir } returns projectDir.toFile()
-        every { project.findProperty("flutter.sdk") } returns fakeFlutterSdkDir.toString()
+        every { project.path } returns ":app"
         every { project.file(fakeFlutterSdkDir.toString()) } returns fakeFlutterSdkDir.toFile()
         every { project.plugins.hasPlugin("com.android.application") } returns true
         every { project.rootProject } returns project
         every { project.state.failure as Throwable? } returns null
         every { project.configurations.named("api") } returns mockk()
         every { project.gradle.gradleVersion } returns DependencyVersionChecker.warnGradleVersion.toString()
+        every { project.gradle.extensions.extraProperties } returns realProject.gradle.extensions.extraProperties
+        every { project.layout.projectDirectory } returns realProject.layout.projectDirectory
+        every { project.layout.settingsDirectory } returns realProject.layout.settingsDirectory
+        every { project.providers.fileContents(any<RegularFile>()) } answers {
+            realProject.providers.fileContents(firstArg<RegularFile>())
+        }
+        every { project.providers.environmentVariable(any<String>()) } answers {
+            realProject.providers.environmentVariable(firstArg<String>())
+        }
+        every { project.providers.gradleProperty(any<String>()) } answers {
+            realProject.providers.gradleProperty(firstArg<String>())
+        }
+        every { project.providers.gradleProperty("flutter.sdk") } returns
+            realProject.provider { fakeFlutterSdkDir.toString() }
 
         val flutterExtension = FlutterExtension()
         every { project.extensions.create("flutter", any<Class<*>>()) } returns flutterExtension
         every { project.extensions.findByType(FlutterExtension::class.java) } returns flutterExtension
 
+        assertNull(flutterExtension.flutterVersionCode)
+
         return TestProjectEnvironment(
             projectDir.toFile(),
             fakeFlutterSdkDir.toFile(),
             project,
+            realProject,
             flutterExtension
         )
     }
@@ -1132,7 +1299,7 @@ class FlutterPluginTest {
     ) {
         mockkObject(NativePluginLoaderReflectionBridge)
         every { NativePluginLoaderReflectionBridge.getPlugins(any(), any()) } returns listOf()
-        every { project.extraProperties } returns mockk()
+        every { project.extraProperties } returns mockk(relaxed = true)
         every { project.file(flutterExtension.source!!) } returns mockk()
     }
 
