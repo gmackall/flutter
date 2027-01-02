@@ -46,6 +46,7 @@ static AHardwareBuffer_Desc ToAHardwareBufferDesc(
   if (desc.usage & HardwareBufferUsageFlags::kCPUWriteOften) {
     ahb_desc.usage |= AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
   }
+  ahb_desc.usage |= desc.additional_usage;
   return ahb_desc;
 }
 

@@ -4,9 +4,14 @@
 
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.h"
 
+#include <android/hardware_buffer.h>
+
 #include "fml/closure.h"
 #include "impeller/base/validation.h"
+#include "impeller/renderer/backend/vulkan/capabilities_vk.h"
 #include "impeller/renderer/backend/vulkan/command_buffer_vk.h"
+#include "impeller/renderer/backend/vulkan/context_vk.h"
+#include "impeller/renderer/backend/vulkan/formats_vk.h"
 #include "impeller/renderer/backend/vulkan/gpu_tracer_vk.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_formats.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/external_semaphore_vk.h"
@@ -29,6 +34,77 @@ static TextureDescriptor ToSwapchainTextureDescriptor(
   desc.sample_count = SampleCount::kCount1;
   desc.compression_type = CompressionType::kLossless;
   return desc;
+}
+
+// Queries the Vulkan driver's recommended AHardwareBuffer usage flags for a
+// swapchain image matching `desc`, matching recent Android WSI loaders. This
+// picks up vendor-specific compression flags such as Qualcomm UBWC without
+// hardcoding vendor IDs or private usage bits.
+static uint64_t QueryDriverSwapchainAHBUsage(
+    const ContextVK& context,
+    const android::HardwareBufferDescriptor& desc) {
+  if (!VULKAN_HPP_DEFAULT_DISPATCHER
+           .vkGetPhysicalDeviceImageFormatProperties2 ||
+      !CapabilitiesVK::Cast(*context.GetCapabilities())
+           .HasExtension(RequiredAndroidDeviceExtensionVK::
+                             kANDROIDExternalMemoryAndroidHardwareBuffer)) {
+    return 0u;
+  }
+  vk::ImageUsageFlags image_usage;
+  uint64_t base_usage = 0u;
+  if (desc.usage & android::HardwareBufferUsageFlags::kSampledImage) {
+    image_usage |= vk::ImageUsageFlagBits::eSampled;
+    base_usage |= AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+  }
+  if (desc.usage & android::HardwareBufferUsageFlags::kFrameBufferAttachment) {
+    image_usage |= vk::ImageUsageFlagBits::eColorAttachment |
+                   vk::ImageUsageFlagBits::eInputAttachment;
+    base_usage |= AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                  AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+  }
+  if (desc.usage & android::HardwareBufferUsageFlags::kCompositorOverlay) {
+    base_usage |= AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+  }
+  const vk::Format vk_format = ToVKImageFormat(ToPixelFormat(desc.format));
+  if (vk_format == vk::Format::eUndefined || !image_usage) {
+    return 0u;
+  }
+  vk::StructureChain<vk::PhysicalDeviceImageFormatInfo2,
+                     vk::PhysicalDeviceExternalImageFormatInfo>
+      format_chain;
+  auto& format_info = format_chain.get();
+  format_info.format = vk_format;
+  format_info.type = vk::ImageType::e2D;
+  format_info.tiling = vk::ImageTiling::eOptimal;
+  format_info.usage = image_usage;
+  format_chain.get<vk::PhysicalDeviceExternalImageFormatInfo>().handleType =
+      vk::ExternalMemoryHandleTypeFlagBits::eAndroidHardwareBufferANDROID;
+
+  const auto [result, properties] =
+      context.GetPhysicalDevice()
+          .getImageFormatProperties2<vk::ImageFormatProperties2,
+                                     vk::AndroidHardwareBufferUsageANDROID>(
+              format_chain.get());
+  if (result != vk::Result::eSuccess) {
+    return 0u;
+  }
+  // AHBTextureSourceVK re-parses the allocated AHB's usage flags when creating
+  // the VkImage and VkImageView, so strip standard flags that would alter image
+  // parameters (mip levels, protected memory, cubemap) or force linear CPU
+  // access, while keeping vendor compression/display bits. Also strip bits
+  // already covered by `desc.usage` so callers only probe genuinely new flags.
+  constexpr uint64_t kDisallowedSwapchainDriverUsage =
+      AHARDWAREBUFFER_USAGE_CPU_READ_MASK |
+      AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK |
+      AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT |
+      AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP |
+      AHARDWAREBUFFER_USAGE_GPU_MIPMAP_COMPLETE |
+      AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
+      AHARDWAREBUFFER_USAGE_SENSOR_DIRECT_DATA |
+      AHARDWAREBUFFER_USAGE_VIDEO_ENCODE;
+  return properties.get<vk::AndroidHardwareBufferUsageANDROID>()
+             .androidHardwareBufferUsage &
+         ~(kDisallowedSwapchainDriverUsage | base_usage);
 }
 
 AHBFrameSynchronizerVK::AHBFrameSynchronizerVK() = default;
@@ -68,6 +144,18 @@ AHBSwapchainImplVK::AHBSwapchainImplVK(
     bool enable_msaa)
     : surface_control_(std::move(surface_control)), cb_(cb) {
   desc_ = android::HardwareBufferDescriptor::MakeForSwapchainImage(size);
+  if (auto strong_context = context.lock();
+      strong_context && strong_context->IsValid()) {
+    const uint64_t driver_usage =
+        QueryDriverSwapchainAHBUsage(ContextVK::Cast(*strong_context), desc_);
+    if (driver_usage != 0u) {
+      android::HardwareBufferDescriptor candidate = desc_;
+      candidate.additional_usage = driver_usage;
+      if (candidate.IsAllocatable()) {
+        desc_ = candidate;
+      }
+    }
+  }
   pool_ = std::make_shared<AHBTexturePoolVK>(context, desc_);
   if (!pool_->IsValid()) {
     return;

@@ -5,6 +5,7 @@
 #ifndef FLUTTER_IMPELLER_TOOLKIT_ANDROID_HARDWARE_BUFFER_H_
 #define FLUTTER_IMPELLER_TOOLKIT_ANDROID_HARDWARE_BUFFER_H_
 
+#include <cstdint>
 #include <optional>
 
 #include "flutter/fml/unique_fd.h"
@@ -48,6 +49,10 @@ struct HardwareBufferDescriptor {
   HardwareBufferFormat format = HardwareBufferFormat::kR8G8B8A8UNormInt;
   ISize size;
   HardwareBufferUsage usage = HardwareBufferUsageFlags::kNone;
+  // Additional raw AHardwareBuffer_UsageFlags bits OR'd into the allocation
+  // descriptor (e.g., driver-recommended usage such as vendor compression bits
+  // returned by VkAndroidHardwareBufferUsageANDROID).
+  uint64_t additional_usage = 0u;
 
   //----------------------------------------------------------------------------
   /// @brief      Create a descriptor of the given size that is suitable for use
