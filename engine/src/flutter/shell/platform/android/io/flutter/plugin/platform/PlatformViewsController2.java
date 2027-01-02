@@ -1295,12 +1295,20 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
    * the input method, to the window a touch lands in.
    */
   private void scheduleUnderlayInputRegionUpdate() {
-    if (underlayInputRegionUpdateScheduled || flutterView == null) {
+    if (flutterView == null) {
       return;
     }
+    // Trailing-edge debounce: updating the touchable region makes the Activity's view root do a
+    // traversal and a binder call, which is wasted work on every frame of a scroll. A stale region
+    // only affects which window a *new* touch lands in (and so which window gets focus); both
+    // windows offer the touch to Flutter, so dispatch stays correct meanwhile.
+    flutterView.removeCallbacks(underlayInputRegionUpdate);
     underlayInputRegionUpdateScheduled = true;
-    flutterView.post(this::updateUnderlayInputRegion);
+    flutterView.postDelayed(underlayInputRegionUpdate, UNDERLAY_INPUT_REGION_DEBOUNCE_MS);
   }
+
+  private static final long UNDERLAY_INPUT_REGION_DEBOUNCE_MS = 100;
+  private final Runnable underlayInputRegionUpdate = this::updateUnderlayInputRegion;
 
   private void updateUnderlayInputRegion() {
     underlayInputRegionUpdateScheduled = false;
