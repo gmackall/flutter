@@ -258,6 +258,8 @@ struct MockVulkanState {
                      VkFormat format,
                      VkFormatProperties* pFormatProperties)>
       format_properties_callback;
+  GetPhysicalDeviceImageFormatProperties2Callback
+      image_format_properties2_callback;
   std::function<void(VkPhysicalDevice physicalDevice,
                      VkPhysicalDeviceProperties* pProperties)>
       physical_device_properties_callback;
@@ -422,6 +424,11 @@ VkResult vkGetPhysicalDeviceImageFormatProperties2(
     VkPhysicalDevice physicalDevice,
     const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
     VkImageFormatProperties2* pImageFormatProperties) {
+  if (g_mock_vulkan_state &&
+      g_mock_vulkan_state->image_format_properties2_callback) {
+    return g_mock_vulkan_state->image_format_properties2_callback(
+        physicalDevice, pImageFormatInfo, pImageFormatProperties);
+  }
   // Report fixed-rate compression support when it is queried (i.e. the input
   // carries a VkImageCompressionControlEXT and the output a
   // VkImageCompressionPropertiesEXT).
@@ -1592,6 +1599,8 @@ ContextVK::Settings MockVulkanContextBuilder::PrepareSettings() {
   g_mock_vulkan_state->instance_layers = instance_layers_;
   g_mock_vulkan_state->device_extensions = device_extensions_;
   g_mock_vulkan_state->format_properties_callback = format_properties_callback_;
+  g_mock_vulkan_state->image_format_properties2_callback =
+      image_format_properties2_callback_;
   g_mock_vulkan_state->physical_device_properties_callback =
       physical_properties_callback_;
   g_mock_vulkan_state->acquire_next_image_callback =

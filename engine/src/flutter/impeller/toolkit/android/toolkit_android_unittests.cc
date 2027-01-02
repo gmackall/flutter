@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <cstdint>
+
+#include "flutter/fml/closure.h"
 #include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/testing/testing.h"
 #include "impeller/toolkit/android/choreographer.h"
@@ -31,6 +34,28 @@ TEST(ToolkitAndroidTest, GuardsAgainstZeroSizedDescriptors) {
   auto desc = HardwareBufferDescriptor::MakeForSwapchainImage({0, 0});
   ASSERT_GT(desc.size.width, 0u);
   ASSERT_GT(desc.size.height, 0u);
+}
+
+TEST(ToolkitAndroidTest, AdditionalUsageIsIncludedInIsAllocatable) {
+  static uint64_t observed_usage = 0u;
+  observed_usage = 0u;
+  auto& proc = GetMutableProcTable().AHardwareBuffer_isSupported.proc;
+  auto* original = proc;
+  fml::ScopedCleanupClosure restore([&proc, original]() { proc = original; });
+  proc = [](const AHardwareBuffer_Desc* desc) -> int {
+    observed_usage = desc->usage;
+    return 1;
+  };
+  const auto base_desc =
+      HardwareBufferDescriptor::MakeForSwapchainImage({16, 16});
+  auto desc = base_desc;
+  desc.additional_usage = AHARDWAREBUFFER_USAGE_VENDOR_0;
+  EXPECT_NE(desc, base_desc);
+  ASSERT_TRUE(desc.IsAllocatable());
+  EXPECT_EQ(observed_usage & AHARDWAREBUFFER_USAGE_VENDOR_0,
+            AHARDWAREBUFFER_USAGE_VENDOR_0);
+  EXPECT_EQ(observed_usage & AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER,
+            AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER);
 }
 
 TEST(ToolkitAndroidTest, CanCreateHardwareBuffer) {

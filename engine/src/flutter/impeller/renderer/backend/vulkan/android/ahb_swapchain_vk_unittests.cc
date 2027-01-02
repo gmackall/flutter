@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 #include "fml/synchronization/count_down_latch.h"
@@ -14,6 +15,7 @@
 #include "impeller/renderer/backend/vulkan/command_buffer_vk.h"
 #include "impeller/renderer/backend/vulkan/fence_waiter_vk.h"
 #include "impeller/renderer/backend/vulkan/gpu_tracer_vk.h"
+#include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h"
 #include "impeller/renderer/backend/vulkan/test/mock_vulkan.h"
 #include "impeller/renderer/backend/vulkan/texture_vk.h"
@@ -624,6 +626,255 @@ TEST(AndroidAHBSwapchainTest, AHBSwapchainPresentFailureCompletesSubmission) {
   surface_control->valid = false;
   EXPECT_FALSE(frame0->Present());
   EXPECT_EQ(tracker->CompletedThrough(), 1u);
+}
+
+namespace {
+
+class ScopedFakeAHBIsSupported {
+ public:
+  explicit ScopedFakeAHBIsSupported(uint64_t reject_mask = 0u)
+      : table_(GetMutableProcTable()),
+        original_(table_.AHardwareBuffer_isSupported.proc),
+        reject_mask_(reject_mask) {
+    instance_ = this;
+    table_.AHardwareBuffer_isSupported.proc =
+        [](const AHardwareBuffer_Desc* desc) -> int {
+      instance_->queried_usages.push_back(desc->usage);
+      return (desc->usage & instance_->reject_mask_) == 0u ? 1 : 0;
+    };
+  }
+
+  ~ScopedFakeAHBIsSupported() {
+    table_.AHardwareBuffer_isSupported.proc = original_;
+    instance_ = nullptr;
+  }
+
+  ScopedFakeAHBIsSupported(const ScopedFakeAHBIsSupported&) = delete;
+  ScopedFakeAHBIsSupported& operator=(const ScopedFakeAHBIsSupported&) = delete;
+
+  std::vector<uint64_t> queried_usages;
+
+ private:
+  static inline ScopedFakeAHBIsSupported* instance_ = nullptr;
+  ProcTable& table_;
+  decltype(&AHardwareBuffer_isSupported) original_;
+  uint64_t reject_mask_;
+};
+
+}  // namespace
+
+TEST(AndroidAHBSwapchainTest, AHBSwapchainIncludesDriverRecommendedUsage) {
+  constexpr uint64_t kVendorBit = AHARDWAREBUFFER_USAGE_VENDOR_0;
+  constexpr uint64_t kDriverUsage = kVendorBit |
+                                    AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                                    AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+  bool saw_external_ahb_query = false;
+  VkFormat queried_format = VK_FORMAT_UNDEFINED;
+  VkImageType queried_type = VK_IMAGE_TYPE_MAX_ENUM;
+  VkImageTiling queried_tiling = VK_IMAGE_TILING_MAX_ENUM;
+  VkImageCreateFlags queried_flags = ~0u;
+  VkImageUsageFlags queried_usage = 0u;
+
+  const auto context =
+      MockVulkanContextBuilder()
+          .SetDeviceExtensions(kAndroidDeviceExtensions)
+          .SetPhysicalDeviceImageFormatProperties2Callback(
+              [&](VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* in,
+                  VkImageFormatProperties2* out) -> VkResult {
+                const auto* in_ext =
+                    reinterpret_cast<const VkBaseInStructure*>(in->pNext);
+                while (in_ext != nullptr) {
+                  if (in_ext->sType ==
+                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) {
+                    const auto* ext = reinterpret_cast<
+                        const VkPhysicalDeviceExternalImageFormatInfo*>(in_ext);
+                    if (ext->handleType ==
+                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+                      saw_external_ahb_query = true;
+                      queried_format = in->format;
+                      queried_type = in->type;
+                      queried_tiling = in->tiling;
+                      queried_flags = in->flags;
+                      queried_usage = in->usage;
+                    }
+                  }
+                  in_ext = in_ext->pNext;
+                }
+                auto* out_ext =
+                    reinterpret_cast<VkBaseOutStructure*>(out->pNext);
+                while (out_ext != nullptr) {
+                  if (out_ext->sType ==
+                      VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID) {
+                    reinterpret_cast<VkAndroidHardwareBufferUsageANDROID*>(
+                        out_ext)
+                        ->androidHardwareBufferUsage = kDriverUsage;
+                  }
+                  out_ext = out_ext->pNext;
+                }
+                return VK_SUCCESS;
+              })
+          .Build();
+
+  ScopedFakeAHBIsSupported fake_supported;
+  auto impl = AHBSwapchainImplVK::Create(
+      context, std::make_shared<FakeSurfaceControl>(), {}, {100, 100}, false);
+  ASSERT_NE(impl, nullptr);
+  EXPECT_TRUE(saw_external_ahb_query);
+  EXPECT_EQ(queried_format, VK_FORMAT_R8G8B8A8_UNORM);
+  EXPECT_EQ(queried_type, VK_IMAGE_TYPE_2D);
+  EXPECT_EQ(queried_tiling, VK_IMAGE_TILING_OPTIMAL);
+  EXPECT_EQ(queried_flags, 0u);
+  EXPECT_EQ(queried_usage,
+            static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                           VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                           VK_IMAGE_USAGE_SAMPLED_BIT));
+  EXPECT_EQ(impl->GetDescriptor().additional_usage, kVendorBit);
+  ASSERT_FALSE(fake_supported.queried_usages.empty());
+  EXPECT_EQ(fake_supported.queried_usages.back() & kVendorBit, kVendorBit);
+}
+
+TEST(AndroidAHBSwapchainTest, AHBSwapchainSanitizesAndDeduplicatesDriverUsage) {
+  constexpr uint64_t kVendorBit = AHARDWAREBUFFER_USAGE_VENDOR_0;
+  constexpr uint64_t kDriverUsage = kVendorBit |
+                                    AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                                    AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY |
+                                    AHARDWAREBUFFER_USAGE_GPU_MIPMAP_COMPLETE |
+                                    AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT |
+                                    AHARDWAREBUFFER_USAGE_GPU_CUBE_MAP |
+                                    AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
+                                    AHARDWAREBUFFER_USAGE_SENSOR_DIRECT_DATA |
+                                    AHARDWAREBUFFER_USAGE_VIDEO_ENCODE |
+                                    AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                                    AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                                    AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+  const auto context =
+      MockVulkanContextBuilder()
+          .SetDeviceExtensions(kAndroidDeviceExtensions)
+          .SetPhysicalDeviceImageFormatProperties2Callback(
+              [](VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2*,
+                 VkImageFormatProperties2* out) -> VkResult {
+                auto* out_ext =
+                    reinterpret_cast<VkBaseOutStructure*>(out->pNext);
+                while (out_ext != nullptr) {
+                  if (out_ext->sType ==
+                      VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID) {
+                    reinterpret_cast<VkAndroidHardwareBufferUsageANDROID*>(
+                        out_ext)
+                        ->androidHardwareBufferUsage = kDriverUsage;
+                  }
+                  out_ext = out_ext->pNext;
+                }
+                return VK_SUCCESS;
+              })
+          .Build();
+
+  ScopedFakeAHBIsSupported fake_supported;
+  auto impl = AHBSwapchainImplVK::Create(
+      context, std::make_shared<FakeSurfaceControl>(), {}, {100, 100}, false);
+  ASSERT_NE(impl, nullptr);
+  EXPECT_EQ(impl->GetDescriptor().additional_usage, kVendorBit);
+
+  // Returning only base/disallowed bits yields additional_usage == 0 and avoids
+  // a redundant second AHardwareBuffer_isSupported() call.
+  const auto base_only_context =
+      MockVulkanContextBuilder()
+          .SetDeviceExtensions(kAndroidDeviceExtensions)
+          .SetPhysicalDeviceImageFormatProperties2Callback(
+              [](VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2*,
+                 VkImageFormatProperties2* out) -> VkResult {
+                auto* out_ext =
+                    reinterpret_cast<VkBaseOutStructure*>(out->pNext);
+                while (out_ext != nullptr) {
+                  if (out_ext->sType ==
+                      VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID) {
+                    reinterpret_cast<VkAndroidHardwareBufferUsageANDROID*>(
+                        out_ext)
+                        ->androidHardwareBufferUsage =
+                        AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+                  }
+                  out_ext = out_ext->pNext;
+                }
+                return VK_SUCCESS;
+              })
+          .Build();
+  ScopedFakeAHBIsSupported base_only_supported;
+  auto base_only_impl = AHBSwapchainImplVK::Create(
+      base_only_context, std::make_shared<FakeSurfaceControl>(), {}, {100, 100},
+      false);
+  ASSERT_NE(base_only_impl, nullptr);
+  EXPECT_EQ(base_only_impl->GetDescriptor().additional_usage, 0u);
+  EXPECT_EQ(base_only_supported.queried_usages.size(), 1u);
+}
+
+TEST(AndroidAHBSwapchainTest, AHBSwapchainFallsBackWhenDriverUsageUnsupported) {
+  constexpr uint64_t kVendorBit = AHARDWAREBUFFER_USAGE_VENDOR_0;
+  const auto context =
+      MockVulkanContextBuilder()
+          .SetDeviceExtensions(kAndroidDeviceExtensions)
+          .SetPhysicalDeviceImageFormatProperties2Callback(
+              [](VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2*,
+                 VkImageFormatProperties2* out) -> VkResult {
+                auto* out_ext =
+                    reinterpret_cast<VkBaseOutStructure*>(out->pNext);
+                while (out_ext != nullptr) {
+                  if (out_ext->sType ==
+                      VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID) {
+                    reinterpret_cast<VkAndroidHardwareBufferUsageANDROID*>(
+                        out_ext)
+                        ->androidHardwareBufferUsage = kVendorBit;
+                  }
+                  out_ext = out_ext->pNext;
+                }
+                return VK_SUCCESS;
+              })
+          .Build();
+
+  ScopedFakeAHBIsSupported fake_supported(/*reject_mask=*/kVendorBit);
+  auto impl = AHBSwapchainImplVK::Create(
+      context, std::make_shared<FakeSurfaceControl>(), {}, {100, 100}, false);
+  ASSERT_NE(impl, nullptr);
+  EXPECT_EQ(impl->GetDescriptor().additional_usage, 0u);
+  ASSERT_GE(fake_supported.queried_usages.size(), 2u);
+  EXPECT_EQ(fake_supported.queried_usages.front() & kVendorBit, kVendorBit);
+  EXPECT_EQ(fake_supported.queried_usages.back() & kVendorBit, 0u);
+}
+
+TEST(AndroidAHBSwapchainTest, AHBSwapchainFallsBackWhenImageFormatQueryFails) {
+  constexpr uint64_t kVendorBit = AHARDWAREBUFFER_USAGE_VENDOR_0;
+  bool saw_query = false;
+  const auto context =
+      MockVulkanContextBuilder()
+          .SetDeviceExtensions(kAndroidDeviceExtensions)
+          .SetPhysicalDeviceImageFormatProperties2Callback(
+              [&](VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2*,
+                  VkImageFormatProperties2* out) -> VkResult {
+                auto* out_ext =
+                    reinterpret_cast<VkBaseOutStructure*>(out->pNext);
+                while (out_ext != nullptr) {
+                  if (out_ext->sType ==
+                      VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID) {
+                    saw_query = true;
+                    reinterpret_cast<VkAndroidHardwareBufferUsageANDROID*>(
+                        out_ext)
+                        ->androidHardwareBufferUsage = kVendorBit;
+                  }
+                  out_ext = out_ext->pNext;
+                }
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+              })
+          .Build();
+
+  ScopedFakeAHBIsSupported fake_supported;
+  auto impl = AHBSwapchainImplVK::Create(
+      context, std::make_shared<FakeSurfaceControl>(), {}, {100, 100}, false);
+  ASSERT_NE(impl, nullptr);
+  EXPECT_TRUE(saw_query);
+  EXPECT_EQ(impl->GetDescriptor().additional_usage, 0u);
+  ASSERT_EQ(fake_supported.queried_usages.size(), 1u);
+  for (uint64_t usage : fake_supported.queried_usages) {
+    EXPECT_EQ(usage & kVendorBit, 0u);
+  }
 }
 
 }  // namespace impeller::android::testing

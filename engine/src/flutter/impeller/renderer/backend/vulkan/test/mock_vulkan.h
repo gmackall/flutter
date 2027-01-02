@@ -35,6 +35,10 @@ using QueueSubmitCallback =
 using ImportSemaphoreFdCallback =
     std::function<std::remove_pointer_t<PFN_vkImportSemaphoreFdKHR>>;
 
+/// A replacement implementation of `vkGetPhysicalDeviceImageFormatProperties2`.
+using GetPhysicalDeviceImageFormatProperties2Callback = std::function<
+    std::remove_pointer_t<PFN_vkGetPhysicalDeviceImageFormatProperties2>>;
+
 std::shared_ptr<std::vector<std::string>> GetMockVulkanFunctions(
     VkDevice device);
 
@@ -132,6 +136,18 @@ class MockVulkanContextBuilder {
     return *this;
   }
 
+  /// Sets the callback that implements
+  /// `vkGetPhysicalDeviceImageFormatProperties2` for the mocked physical
+  /// device. Stored in thread-local mock state and invoked only on the thread
+  /// that built the context.
+  MockVulkanContextBuilder& SetPhysicalDeviceImageFormatProperties2Callback(
+      GetPhysicalDeviceImageFormatProperties2Callback
+          image_format_properties2_callback) {
+    image_format_properties2_callback_ =
+        std::move(image_format_properties2_callback);
+    return *this;
+  }
+
   MockVulkanContextBuilder& SetPhysicalPropertiesCallback(
       std::function<void(VkPhysicalDevice device,
                          VkPhysicalDeviceProperties* physicalProperties)>
@@ -217,6 +233,8 @@ class MockVulkanContextBuilder {
                      VkFormat format,
                      VkFormatProperties* pFormatProperties)>
       format_properties_callback_;
+  GetPhysicalDeviceImageFormatProperties2Callback
+      image_format_properties2_callback_;
   std::function<void(VkPhysicalDevice device,
                      VkPhysicalDeviceProperties* physicalProperties)>
       physical_properties_callback_;
