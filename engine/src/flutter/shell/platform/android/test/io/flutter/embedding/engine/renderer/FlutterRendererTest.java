@@ -607,9 +607,26 @@ public class FlutterRendererTest {
     assertEquals(2, texture.numImages());
     assertEquals(0, texture.pendingDequeuedImages());
 
-    // Render a new frame with the current size.
+    // Create the new 4x4 reader without producing a frame on it yet.
     surface = texture.getSurface();
     assertNotNull(surface);
+    assertEquals(2, texture.numImageReaders());
+    assertEquals(2, texture.numImages());
+    assertEquals(0, texture.pendingDequeuedImages());
+
+    // Acquire first frame before the new reader produces one. The old reader's queued frame is
+    // still delivered so frames are not dropped while the resize is in flight.
+    Image produced = texture.acquireLatestImage();
+    assertNotNull(produced);
+    assertEquals(1, produced.getWidth());
+    assertEquals(1, produced.getHeight());
+    assertEquals(2, texture.numImageReaders());
+    assertEquals(1, texture.numImages());
+    assertEquals(1, texture.pendingDequeuedImages());
+
+    // Render a new frame at the current size (4x4). This supersedes the old reader's remaining
+    // queued 1x1 frame, while keeping the old reader open because it still owns the last dequeued
+    // image.
     canvas = surface.lockHardwareCanvas();
     canvas.drawARGB(255, 255, 0, 0);
     surface.unlockCanvasAndPost(canvas);
@@ -618,42 +635,405 @@ public class FlutterRendererTest {
     shadowMainLooper().idle();
 
     assertEquals(2, texture.numImageReaders());
-    assertEquals(3, texture.numImages());
-    assertEquals(0, texture.pendingDequeuedImages());
-
-    // Acquire first frame.
-    Image produced = texture.acquireLatestImage();
-    assertNotNull(produced);
-    assertEquals(1, produced.getWidth());
-    assertEquals(1, produced.getHeight());
-    assertEquals(2, texture.numImageReaders());
-    assertEquals(2, texture.numImages());
+    assertEquals(1, texture.numImages());
     assertEquals(1, texture.pendingDequeuedImages());
 
-    // Acquire second frame. This won't result in the first reader being closed because it has
-    // an active image from it.
-    produced = texture.acquireLatestImage();
-    assertNotNull(produced);
-    assertEquals(1, produced.getWidth());
-    assertEquals(1, produced.getHeight());
-    assertEquals(2, texture.numImageReaders());
-    assertEquals(1, texture.numImages());
-    assertEquals(2, texture.pendingDequeuedImages());
-
-    // Acquire third frame. We will now close the first reader.
+    // Acquire next frame: returns the 4x4 frame immediately and prunes the first reader.
     produced = texture.acquireLatestImage();
     assertNotNull(produced);
     assertEquals(4, produced.getWidth());
     assertEquals(4, produced.getHeight());
     assertEquals(1, texture.numImageReaders());
     assertEquals(0, texture.numImages());
-    assertEquals(3, texture.pendingDequeuedImages());
+    assertEquals(2, texture.pendingDequeuedImages());
 
     // Returns null image when no more images are queued.
     assertNull(texture.acquireLatestImage());
     assertEquals(1, texture.numImageReaders());
     assertEquals(0, texture.numImages());
-    assertEquals(3, texture.pendingDequeuedImages());
+    assertEquals(2, texture.pendingDequeuedImages());
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerDropsStaleFramesAndReadersAfterHiddenResizes() {
+    // Regression test for https://github.com/flutter/flutter/issues/197098.
+    FlutterRenderer flutterRenderer = engineRule.getFlutterEngine().getRenderer();
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        (FlutterRenderer.ImageReaderSurfaceProducer) producer;
+    texture.disableFenceForTest();
+
+    // Render and display an initial 10x10 frame (pins the initial reader in
+    // lastReaderDequeuedFrom, matching a view visible before being covered by another route).
+    texture.setSize(10, 10);
+    Surface initialSurface = texture.getSurface();
+    Canvas canvas = initialSurface.lockHardwareCanvas();
+    canvas.drawARGB(255, 255, 0, 0);
+    initialSurface.unlockCanvasAndPost(canvas);
+    shadowMainLooper().idle();
+
+    Image initial = texture.acquireLatestImage();
+    assertNotNull(initial);
+    assertEquals(10, initial.getWidth());
+    assertEquals(10, initial.getHeight());
+    assertEquals(1, texture.numImageReaders());
+
+    // Simulate the view being hidden under an opaque route while resizing 10 times, producing 2
+    // frames at each intermediate size without acquireLatestImage() being called.
+    for (int i = 1; i <= 10; i++) {
+      int size = 10 + i * 10;
+      texture.setSize(size, size);
+      Surface s = texture.getSurface();
+      for (int f = 0; f < 2; f++) {
+        canvas = s.lockHardwareCanvas();
+        canvas.drawARGB(255, 0, 255, 0);
+        s.unlockCanvasAndPost(canvas);
+        shadowMainLooper().idle();
+      }
+    }
+
+    // Intermediate readers must have been pruned even though the initial reader is still pinned
+    // by lastReaderDequeuedFrom, and only the newest reader's frames remain queued.
+    assertEquals(2, texture.numImageReaders());
+    assertEquals(2, texture.numImages());
+
+    // Pop the covering route: the very first acquired frame is at the final 110x110 size, and
+    // the pinned initial reader is now pruned.
+    Image latest1 = texture.acquireLatestImage();
+    assertNotNull(latest1);
+    assertEquals(110, latest1.getWidth());
+    assertEquals(110, latest1.getHeight());
+    assertEquals(1, texture.numImageReaders());
+    assertEquals(1, texture.numImages());
+
+    Image latest2 = texture.acquireLatestImage();
+    assertNotNull(latest2);
+    assertEquals(110, latest2.getWidth());
+    assertEquals(110, latest2.getHeight());
+    assertEquals(1, texture.numImageReaders());
+    assertEquals(0, texture.numImages());
+
+    assertNull(texture.acquireLatestImage());
+    texture.release();
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerPrunesSupersededReaderImmediatelyWhenNeverDequeued() {
+    FlutterRenderer flutterRenderer = engineRule.getFlutterEngine().getRenderer();
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        (FlutterRenderer.ImageReaderSurfaceProducer) producer;
+    texture.disableFenceForTest();
+
+    texture.setSize(2, 2);
+    Surface oldSurface = texture.getSurface();
+    for (int i = 0; i < 2; i++) {
+      Canvas canvas = oldSurface.lockHardwareCanvas();
+      canvas.drawARGB(255, 255, 0, 0);
+      oldSurface.unlockCanvasAndPost(canvas);
+      shadowMainLooper().idle();
+    }
+    assertEquals(1, texture.numImageReaders());
+    assertEquals(2, texture.numImages());
+
+    texture.setSize(6, 6);
+    Surface newSurface = texture.getSurface();
+    Canvas canvas = newSurface.lockHardwareCanvas();
+    canvas.drawARGB(255, 0, 0, 255);
+    newSurface.unlockCanvasAndPost(canvas);
+    shadowMainLooper().idle();
+
+    // Old reader had never been dequeued from, so it is pruned immediately once the 6x6 frame
+    // arrives.
+    assertEquals(1, texture.numImageReaders());
+    assertEquals(1, texture.numImages());
+
+    Image produced = texture.acquireLatestImage();
+    assertNotNull(produced);
+    assertEquals(6, produced.getWidth());
+    assertEquals(6, produced.getHeight());
+    assertNull(texture.acquireLatestImage());
+    texture.release();
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerDropsLateFrameFromSupersededReader() {
+    FlutterRenderer flutterRenderer = spy(engineRule.getFlutterEngine().getRenderer());
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        (FlutterRenderer.ImageReaderSurfaceProducer) producer;
+    texture.disableFenceForTest();
+
+    // Dequeue from the 1x1 reader so it stays open in imageReaderQueue.
+    texture.setSize(1, 1);
+    Surface oldSurface = texture.getSurface();
+    Canvas canvas = oldSurface.lockHardwareCanvas();
+    canvas.drawARGB(255, 255, 0, 0);
+    oldSurface.unlockCanvasAndPost(canvas);
+    shadowMainLooper().idle();
+    Image first = texture.acquireLatestImage();
+    assertNotNull(first);
+    assertEquals(1, first.getWidth());
+
+    // Resize to 4x4 and produce a frame on the new reader.
+    texture.setSize(4, 4);
+    Surface newSurface = texture.getSurface();
+    canvas = newSurface.lockHardwareCanvas();
+    canvas.drawARGB(255, 0, 255, 0);
+    newSurface.unlockCanvasAndPost(canvas);
+    shadowMainLooper().idle();
+    verify(flutterRenderer, times(2)).scheduleEngineFrame();
+
+    // A late frame arrives on the superseded 1x1 surface after the 4x4 reader already produced.
+    canvas = oldSurface.lockHardwareCanvas();
+    canvas.drawARGB(255, 255, 0, 0);
+    oldSurface.unlockCanvasAndPost(canvas);
+    shadowMainLooper().idle();
+
+    // The late 1x1 frame must be dropped without queueing or scheduling an engine frame.
+    verify(flutterRenderer, times(2)).scheduleEngineFrame();
+    assertEquals(1, texture.numImages());
+
+    Image next = texture.acquireLatestImage();
+    assertNotNull(next);
+    assertEquals(4, next.getWidth());
+    assertEquals(4, next.getHeight());
+    assertNull(texture.acquireLatestImage());
+    texture.release();
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerIgnoresLateFrameOnAlreadyPrunedReader() {
+    FlutterRenderer flutterRenderer = spy(engineRule.getFlutterEngine().getRenderer());
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        spy((FlutterRenderer.ImageReaderSurfaceProducer) producer);
+    texture.disableFenceForTest();
+
+    ImageReader reader1 = mock(ImageReader.class);
+    Surface surface1 = mock(Surface.class);
+    when(surface1.isValid()).thenReturn(true);
+    when(reader1.getSurface()).thenReturn(surface1);
+
+    ImageReader reader2 = mock(ImageReader.class);
+    Surface surface2 = mock(Surface.class);
+    when(surface2.isValid()).thenReturn(true);
+    when(reader2.getSurface()).thenReturn(surface2);
+
+    when(texture.createImageReader()).thenReturn(reader1).thenReturn(reader2);
+
+    // Register reader1 and enqueue a stale frame without dequeuing it.
+    texture.setSize(2, 2);
+    texture.getSurface();
+    Image staleImage = mock(Image.class);
+    texture.onImage(reader1, staleImage);
+    assertEquals(1, texture.numImageReaders());
+    assertEquals(1, texture.numImages());
+
+    // Resize to reader2 and produce a frame; staleImage must be closed and reader1 pruned.
+    texture.setSize(4, 4);
+    texture.getSurface();
+    Image freshImage = mock(Image.class);
+    texture.onImage(reader2, freshImage);
+    verify(staleImage, times(1)).close();
+    verify(reader1, times(1)).close();
+    assertEquals(1, texture.numImageReaders());
+    assertEquals(1, texture.numImages());
+    verify(flutterRenderer, times(2)).scheduleEngineFrame();
+
+    // A late frame arriving for the already-pruned registered reader1 must be closed without
+    // resurrecting reader1 or scheduling a frame.
+    Image lateImage = mock(Image.class);
+    texture.onImage(reader1, lateImage);
+    verify(lateImage, times(1)).close();
+    assertEquals(1, texture.numImageReaders());
+    assertEquals(1, texture.numImages());
+    verify(flutterRenderer, times(2)).scheduleEngineFrame();
+    texture.release();
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerClosesLateImageFromPinnedSupersededReader() {
+    FlutterRenderer flutterRenderer = spy(engineRule.getFlutterEngine().getRenderer());
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        spy((FlutterRenderer.ImageReaderSurfaceProducer) producer);
+    texture.disableFenceForTest();
+
+    ImageReader reader1 = mock(ImageReader.class);
+    Surface surface1 = mock(Surface.class);
+    when(surface1.isValid()).thenReturn(true);
+    when(reader1.getSurface()).thenReturn(surface1);
+
+    ImageReader reader2 = mock(ImageReader.class);
+    Surface surface2 = mock(Surface.class);
+    when(surface2.isValid()).thenReturn(true);
+    when(reader2.getSurface()).thenReturn(surface2);
+
+    when(texture.createImageReader()).thenReturn(reader1).thenReturn(reader2);
+
+    // Produce and dequeue on reader1 so reader1 stays pinned in imageReaderQueue.
+    texture.setSize(2, 2);
+    texture.getSurface();
+    Image firstImage = mock(Image.class);
+    texture.onImage(reader1, firstImage);
+    assertEquals(firstImage, texture.acquireLatestImage());
+
+    // Produce on reader2 so reader1 is superseded while still pinned in imageReaderQueue.
+    texture.setSize(4, 4);
+    texture.getSurface();
+    Image secondImage = mock(Image.class);
+    texture.onImage(reader2, secondImage);
+    assertEquals(2, texture.numImageReaders());
+    verify(flutterRenderer, times(2)).scheduleEngineFrame();
+
+    // Deliver a late frame on the still-pinned superseded reader1: must close without queueing.
+    Image lateImage = mock(Image.class);
+    texture.onImage(reader1, lateImage);
+    verify(lateImage, times(1)).close();
+    verify(flutterRenderer, times(2)).scheduleEngineFrame();
+    assertEquals(1, texture.numImages());
+    assertEquals(secondImage, texture.acquireLatestImage());
+    texture.release();
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerPreservesNewerInFlightReaderWhenOlderCallbackRuns() {
+    FlutterRenderer flutterRenderer = engineRule.getFlutterEngine().getRenderer();
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        (FlutterRenderer.ImageReaderSurfaceProducer) producer;
+    texture.disableFenceForTest();
+
+    // Post 10x10 on reader A and 20x20 on reader B without idling the looper, then create tail C.
+    texture.setSize(10, 10);
+    Surface surfaceA = texture.getSurface();
+    Canvas canvasA = surfaceA.lockHardwareCanvas();
+    canvasA.drawARGB(255, 255, 0, 0);
+    surfaceA.unlockCanvasAndPost(canvasA);
+
+    texture.setSize(20, 20);
+    Surface surfaceB = texture.getSurface();
+    Canvas canvasB = surfaceB.lockHardwareCanvas();
+    canvasB.drawARGB(255, 0, 255, 0);
+    surfaceB.unlockCanvasAndPost(canvasB);
+
+    texture.setSize(30, 30);
+    Surface surfaceC = texture.getSurface();
+    assertEquals(3, texture.numImageReaders());
+
+    // A's callback runs first and must not prune empty B; B's callback then supersedes A.
+    shadowMainLooper().idle();
+
+    Image produced = texture.acquireLatestImage();
+    assertNotNull(produced);
+    assertEquals(20, produced.getWidth());
+    assertEquals(20, produced.getHeight());
+    assertNull(texture.acquireLatestImage());
+
+    // Tail reader C must still be open and usable.
+    Canvas canvasC = surfaceC.lockHardwareCanvas();
+    canvasC.drawARGB(255, 0, 0, 255);
+    surfaceC.unlockCanvasAndPost(canvasC);
+    shadowMainLooper().idle();
+
+    Image producedC = texture.acquireLatestImage();
+    assertNotNull(producedC);
+    assertEquals(30, producedC.getWidth());
+    assertEquals(30, producedC.getHeight());
+    texture.release();
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerPreservesInFlightReaderAcrossDequeue() {
+    FlutterRenderer flutterRenderer = engineRule.getFlutterEngine().getRenderer();
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        (FlutterRenderer.ImageReaderSurfaceProducer) producer;
+    texture.disableFenceForTest();
+
+    // Reader A produces and delivers its callback.
+    texture.setSize(10, 10);
+    Surface surfaceA = texture.getSurface();
+    Canvas canvasA = surfaceA.lockHardwareCanvas();
+    canvasA.drawARGB(255, 255, 0, 0);
+    surfaceA.unlockCanvasAndPost(canvasA);
+    shadowMainLooper().idle();
+
+    // Reader B has a frame in flight (callback not yet delivered) and reader C is created as tail.
+    texture.setSize(20, 20);
+    Surface surfaceB = texture.getSurface();
+    Canvas canvasB = surfaceB.lockHardwareCanvas();
+    canvasB.drawARGB(255, 0, 255, 0);
+    surfaceB.unlockCanvasAndPost(canvasB);
+
+    texture.setSize(30, 30);
+    texture.getSurface();
+    assertEquals(3, texture.numImageReaders());
+
+    // Dequeue A (pinning A) and attempt another dequeue returning null while B is still in flight.
+    Image producedA = texture.acquireLatestImage();
+    assertNotNull(producedA);
+    assertEquals(10, producedA.getWidth());
+    assertNull(texture.acquireLatestImage());
+    assertEquals(3, texture.numImageReaders());
+
+    // Once B's callback runs, B must still be open and deliver its 20x20 frame.
+    shadowMainLooper().idle();
+    Image producedB = texture.acquireLatestImage();
+    assertNotNull(producedB);
+    assertEquals(20, producedB.getWidth());
+    assertEquals(20, producedB.getHeight());
+    texture.release();
+  }
+
+  @Test
+  public void ImageReaderSurfaceProducerDoesNotStarveDuringContinuousResize() {
+    FlutterRenderer flutterRenderer = engineRule.getFlutterEngine().getRenderer();
+    TextureRegistry.SurfaceProducer producer = flutterRenderer.createSurfaceProducer();
+    FlutterRenderer.ImageReaderSurfaceProducer texture =
+        (FlutterRenderer.ImageReaderSurfaceProducer) producer;
+    texture.disableFenceForTest();
+
+    // Establish an initial pinned reader.
+    texture.setSize(10, 10);
+    Surface initialSurface = texture.getSurface();
+    Canvas initialCanvas = initialSurface.lockHardwareCanvas();
+    initialCanvas.drawARGB(255, 255, 0, 0);
+    initialSurface.unlockCanvasAndPost(initialCanvas);
+    shadowMainLooper().idle();
+    Image initial = texture.acquireLatestImage();
+    assertNotNull(initial);
+    assertEquals(10, initial.getWidth());
+
+    // Simulate 10 continuous resize steps where each frame's callback arrives 1 resize step late
+    // (after the next size's reader is already queued and an intervening acquire returns null).
+    int shownFrames = 0;
+    for (int step = 1; step <= 10; step++) {
+      int size = 10 + step;
+      texture.setSize(size, size);
+      Surface currentSurface = texture.getSurface();
+      Canvas canvas = currentSurface.lockHardwareCanvas();
+      canvas.drawARGB(255, 0, 255, 0);
+      currentSurface.unlockCanvasAndPost(canvas);
+
+      // Next resize starts before currentSurface's callback runs.
+      texture.setSize(size + 1, size + 1);
+      texture.getSurface();
+
+      // An engine frame ticks while currentSurface's image is still in flight.
+      assertNull(texture.acquireLatestImage());
+
+      // Now currentSurface's callback delivers its image and must not have been pruned.
+      shadowMainLooper().idle();
+      Image frame = texture.acquireLatestImage();
+      assertNotNull("Frame dropped at resize step " + step, frame);
+      assertEquals(size, frame.getWidth());
+      assertEquals(size, frame.getHeight());
+      shownFrames++;
+    }
+    assertEquals(10, shownFrames);
+    texture.release();
   }
 
   @Test
