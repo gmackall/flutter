@@ -5,6 +5,7 @@
 package com.flutter.gradle.plugins
 
 import com.android.build.api.dsl.ApplicationBuildType
+import com.android.build.api.variant.AndroidComponentsExtension
 import com.flutter.gradle.CompileSdkVersion
 import com.flutter.gradle.FlutterExtension
 import com.flutter.gradle.FlutterPluginUtils
@@ -137,10 +138,57 @@ class PluginHandler(
                 }
 
                 copyAppBuildTypesToPlugin(project, pluginProject)
+                configurePluginCmakeStagingDirectory(project, pluginProject, pluginName)
 
                 getAndroidExtension(project).buildTypes.forEach { buildType ->
                     addEmbeddingDependencyToPlugin(project, pluginProject, buildType, engineVersion)
                 }
+            }
+        }
+
+        /**
+         * Redirects a plugin's default CMake staging directory out of the plugin's source directory
+         * (e.g., the shared Pub cache) and into a plugin-scoped directory under the consuming app's
+         * root build directory so builds do not mutate hosted Pub packages. For standard Flutter
+         * apps, `flutter clean` deletes the root build directory and these staging outputs with it
+         * (in add-to-app with an external host, the host build directory owns their lifecycle).
+         *
+         * Placed under `.cxx-plugins/<pluginName>` rather than inside `pluginProject`'s own build
+         * directory so AGP does not emit its `buildStagingDirectory`-inside-build-folder warning,
+         * and kept disjoint from the app's synthetic `.cxx` directory. Only CMake needs redirection
+         * because AGP already stages `ndkBuild` under `<pluginBuildDir>/.cxx`. Respects any
+         * explicit `buildStagingDirectory` configured by the plugin itself, including in
+         * `androidComponents.finalizeDsl`.
+         */
+        private fun configurePluginCmakeStagingDirectory(
+            project: Project,
+            pluginProject: Project,
+            pluginName: String
+        ) {
+            if (!pluginProject.hasProperty("android")) {
+                return
+            }
+            val redirectStagingDirectory = {
+                val cmake = getAndroidExtension(pluginProject).externalNativeBuild.cmake
+                if (cmake.path != null && cmake.buildStagingDirectory == null) {
+                    cmake.buildStagingDirectory(
+                        project.rootProject.layout.buildDirectory.dir(".cxx-plugins/$pluginName")
+                    )
+                }
+            }
+            val androidComponents =
+                pluginProject.extensions.findByType(AndroidComponentsExtension::class.java)
+            if (androidComponents != null) {
+                // Defer to finalizeDsl so plugins that configure externalNativeBuild.cmake inside
+                // their own finalizeDsl callback are redirected and any explicit
+                // buildStagingDirectory set there is respected. Ignore the callback argument and
+                // look up the extension via getAndroidExtension() so no CommonExtension reference
+                // enters FGP bytecode (see BytecodeValidatorTest).
+                androidComponents.finalizeDsl { _ ->
+                    redirectStagingDirectory()
+                }
+            } else {
+                redirectStagingDirectory()
             }
         }
 
