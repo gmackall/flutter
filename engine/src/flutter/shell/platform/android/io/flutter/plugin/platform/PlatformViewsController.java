@@ -1153,8 +1153,17 @@ public class PlatformViewsController implements PlatformViewsAccessibilityDelega
   // Called after the application has been resumed.
   // This is where we undo whatever may have been done in onTrimMemory.
   public void onResume() {
+    if (vdControllers.isEmpty()) {
+      return;
+    }
+    // Older Android versions reset the image on context loss. Skia releases the GL texture
+    // backing the image even when the image itself is retained. Both need a new frame.
+    final boolean canRetainImage =
+        Build.VERSION.SDK_INT >= API_LEVELS.API_35
+            && flutterJNI != null
+            && flutterJNI.getIsImpellerEnabled();
     for (VirtualDisplayController vdc : vdControllers.values()) {
-      vdc.resetSurface();
+      vdc.resetSurface(canRetainImage);
     }
   }
 

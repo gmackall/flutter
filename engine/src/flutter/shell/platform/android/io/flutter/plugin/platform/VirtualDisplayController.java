@@ -288,7 +288,13 @@ class VirtualDisplayController {
     virtualDisplay.setSurface(null);
   }
 
-  public void resetSurface() {
+  public void resetSurface(boolean canRetainImage) {
+    // Avoid reconnecting a live Surface: teardown of the old display can disconnect the new one.
+    // clearSurface() detaches the Surface, and the render target replaces invalid surfaces.
+    if (canRetainImage && virtualDisplay.getSurface() == renderTarget.getSurface()) {
+      return;
+    }
+
     final int width = getRenderTargetWidth();
     final int height = getRenderTargetHeight();
     final boolean isFocused = getView().isFocused();

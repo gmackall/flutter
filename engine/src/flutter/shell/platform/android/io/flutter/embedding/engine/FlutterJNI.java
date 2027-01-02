@@ -431,6 +431,14 @@ public class FlutterJNI {
     return nativeGetIsSoftwareRenderingEnabled();
   }
 
+  private native boolean nativeGetIsImpellerEnabled();
+
+  /** Returns whether the engine selected Impeller, including any device-specific fallback. */
+  @UiThread
+  public boolean getIsImpellerEnabled() {
+    return nativeGetIsImpellerEnabled();
+  }
+
   /**
    * VM Service URI for the VM instance.
    *
