@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 
+#include <vector>
+
 #include "flutter/impeller/core/allocator.h"
 #include "flutter/impeller/core/device_buffer.h"
 #include "flutter/impeller/core/formats.h"
@@ -74,6 +76,12 @@ class TestImpellerAllocator : public impeller::Allocator {
     return created_textures_;
   }
 
+  const std::vector<DeviceBufferDescriptor>& created_buffers() const {
+    return created_buffers_;
+  }
+
+  void set_fail_create_buffer(bool fail) { fail_create_buffer_ = fail; }
+
   std::shared_ptr<TestImpellerTexture> last_created_texture() const {
     if (created_textures_.empty()) {
       return nullptr;
@@ -90,6 +98,10 @@ class TestImpellerAllocator : public impeller::Allocator {
 
   std::shared_ptr<DeviceBuffer> OnCreateBuffer(
       const DeviceBufferDescriptor& desc) override {
+    if (fail_create_buffer_) {
+      return nullptr;
+    }
+    created_buffers_.push_back(desc);
     return std::make_shared<TestImpellerDeviceBuffer>(desc);
   }
 
@@ -101,6 +113,8 @@ class TestImpellerAllocator : public impeller::Allocator {
   }
 
   std::vector<std::shared_ptr<TestImpellerTexture>> created_textures_;
+  std::vector<DeviceBufferDescriptor> created_buffers_;
+  bool fail_create_buffer_ = false;
 };
 
 }  // namespace impeller
