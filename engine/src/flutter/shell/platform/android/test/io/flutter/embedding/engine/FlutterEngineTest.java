@@ -22,9 +22,12 @@ import android.content.pm.PackageManager.NameNotFoundException;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.os.LocaleList;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import io.flutter.FlutterInjector;
+import io.flutter.embedding.android.AndroidTouchProcessor;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.embedding.engine.FlutterEngine.EngineLifecycleListener;
 import io.flutter.embedding.engine.FlutterEngineGroup;
@@ -34,6 +37,7 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.PluginRegistry;
 import io.flutter.plugin.platform.PlatformViewsController;
 import io.flutter.plugins.GeneratedPluginRegistrant;
+import java.nio.ByteBuffer;
 import java.util.List;
 import org.junit.After;
 import org.junit.Before;
@@ -236,6 +240,90 @@ public class FlutterEngineTest {
     // Verify that FlutterEngine notified PlatformViewsController of the pre-engine restart,
     // AKA hot restart.
     verify(platformViewsController, times(1)).onPreEngineRestart();
+  }
+
+  @Test
+  public void itResetsRendererPointerStateWhenDevHotRestart() {
+    FlutterJNI mockFlutterJNI = mock(FlutterJNI.class);
+    when(mockFlutterJNI.isAttached()).thenReturn(true);
+
+    ArgumentCaptor<FlutterEngine.EngineLifecycleListener> engineLifecycleListenerArgumentCaptor =
+        ArgumentCaptor.forClass(FlutterEngine.EngineLifecycleListener.class);
+
+    FlutterEngine flutterEngine =
+        new FlutterEngine(
+            ctx,
+            mock(FlutterLoader.class),
+            mockFlutterJNI,
+            mock(PlatformViewsController.class),
+            /*dartVmArgs=*/ new String[] {},
+            /*automaticallyRegisterPlugins=*/ false);
+
+    verify(mockFlutterJNI)
+        .addEngineLifecycleListener(engineLifecycleListenerArgumentCaptor.capture());
+    FlutterEngine.EngineLifecycleListener engineLifecycleListener =
+        engineLifecycleListenerArgumentCaptor.getValue();
+    assertNotNull(engineLifecycleListener);
+
+    AndroidTouchProcessor touchProcessor =
+        new AndroidTouchProcessor(flutterEngine.getRenderer(), false);
+    MotionEvent.PointerProperties[] touchpadProps = {new MotionEvent.PointerProperties()};
+    touchpadProps[0].id = 0;
+    touchpadProps[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+    MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+    coords[0].x = 10f;
+    coords[0].y = 20f;
+    MotionEvent touchpadHover =
+        MotionEvent.obtain(
+            100L,
+            100L,
+            MotionEvent.ACTION_HOVER_MOVE,
+            1,
+            touchpadProps,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            1,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0);
+    MotionEvent.PointerProperties[] mouseProps = {new MotionEvent.PointerProperties()};
+    mouseProps[0].id = 0;
+    mouseProps[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+    MotionEvent mouseHover =
+        MotionEvent.obtain(
+            200L,
+            200L,
+            MotionEvent.ACTION_HOVER_MOVE,
+            1,
+            mouseProps,
+            coords,
+            0,
+            0,
+            1f,
+            1f,
+            2,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0);
+    try {
+      assertTrue(touchProcessor.onGenericMotionEvent(touchpadHover, ctx));
+
+      engineLifecycleListener.onPreEngineRestart();
+
+      assertTrue(touchProcessor.onGenericMotionEvent(mouseHover, ctx));
+      ArgumentCaptor<ByteBuffer> packetCaptor = ArgumentCaptor.forClass(ByteBuffer.class);
+      ArgumentCaptor<Integer> sizeCaptor = ArgumentCaptor.forClass(Integer.class);
+      verify(mockFlutterJNI, times(2))
+          .dispatchPointerDataPacket(packetCaptor.capture(), sizeCaptor.capture());
+      // Second packet after hot restart must contain only the mouse HOVER, not a stale REMOVE.
+      assertEquals(sizeCaptor.getAllValues().get(0), sizeCaptor.getAllValues().get(1));
+    } finally {
+      touchpadHover.recycle();
+      mouseHover.recycle();
+    }
   }
 
   @Test
