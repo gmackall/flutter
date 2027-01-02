@@ -770,6 +770,21 @@ public class FlutterJNI {
     return null;
   }
 
+  /**
+   * Returns the EXIF orientation tag for an encoded image, or {@code 0} if unavailable.
+   *
+   * <p>Called on a worker thread by {@code AndroidImageGenerator} on API levels prior to 36 to
+   * preserve HEIF mirroring when decoding via NDK {@code AImageDecoder}.
+   */
+  @SuppressWarnings("unused")
+  @VisibleForTesting
+  public static int getImageExifOrientation(@NonNull ByteBuffer buffer) {
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_28) {
+      return FlutterImageDecoder.getExifOrientation(buffer);
+    }
+    return 0;
+  }
+
   // Called by native to notify first Flutter frame rendered.
   @SuppressWarnings("unused")
   @VisibleForTesting

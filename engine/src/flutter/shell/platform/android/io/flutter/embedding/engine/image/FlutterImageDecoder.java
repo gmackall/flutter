@@ -10,6 +10,8 @@ import android.graphics.Bitmap;
 import android.os.Build;
 import androidx.annotation.NonNull;
 import androidx.annotation.RequiresApi;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 
 interface ImageDecoder {
@@ -58,5 +60,82 @@ public class FlutterImageDecoder {
       impl = new ImageDecoderDefaultImpl(headerListener);
     }
     return impl.decodeImage(buffer, metadata);
+  }
+
+  /**
+   * Returns the EXIF orientation for the given encoded image buffer, or {@code 0} if it cannot be
+   * read.
+   */
+  public static int getExifOrientation(@NonNull ByteBuffer buffer) {
+    Metadata metadata = new Metadata();
+    try (InputStream stream = new ByteBufferInputStream(buffer.duplicate())) {
+      ExifMetadataReader.read(stream, metadata);
+    } catch (IOException | RuntimeException e) {
+      return 0;
+    }
+    return metadata.orientation;
+  }
+
+  static final class ByteBufferInputStream extends InputStream {
+    private final ByteBuffer buffer;
+    private int markPosition = -1;
+
+    ByteBufferInputStream(@NonNull ByteBuffer buffer) {
+      this.buffer = buffer;
+    }
+
+    @Override
+    public int available() {
+      return buffer.remaining();
+    }
+
+    @Override
+    public int read() {
+      return buffer.hasRemaining() ? (buffer.get() & 0xFF) : -1;
+    }
+
+    @Override
+    public int read(@NonNull byte[] b, int off, int len) {
+      if (off < 0 || len < 0 || len > b.length - off) {
+        throw new IndexOutOfBoundsException();
+      }
+      if (len == 0) {
+        return 0;
+      }
+      if (!buffer.hasRemaining()) {
+        return -1;
+      }
+      int count = Math.min(len, buffer.remaining());
+      buffer.get(b, off, count);
+      return count;
+    }
+
+    @Override
+    public long skip(long n) {
+      if (n <= 0) {
+        return 0;
+      }
+      int count = (int) Math.min(n, buffer.remaining());
+      buffer.position(buffer.position() + count);
+      return count;
+    }
+
+    @Override
+    public boolean markSupported() {
+      return true;
+    }
+
+    @Override
+    public synchronized void mark(int readlimit) {
+      markPosition = buffer.position();
+    }
+
+    @Override
+    public synchronized void reset() throws IOException {
+      if (markPosition < 0) {
+        throw new IOException("Mark not set");
+      }
+      buffer.position(markPosition);
+    }
   }
 }

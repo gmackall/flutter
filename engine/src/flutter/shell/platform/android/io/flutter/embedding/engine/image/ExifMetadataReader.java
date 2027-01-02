@@ -27,13 +27,19 @@ class ExifMetadataReader {
    * @param metadata The {@link Metadata} object to populate.
    */
   static void read(byte[] bytes, @NonNull Metadata metadata) {
+    try (InputStream inputStream = new ByteArrayInputStream(bytes)) {
+      read(inputStream, metadata);
+    } catch (IOException e) {
+      Log.e(TAG, "Failed to read EXIF metadata", e);
+    }
+  }
+
+  static void read(@NonNull InputStream inputStream, @NonNull Metadata metadata) {
     try {
-      try (InputStream inputStream = new ByteArrayInputStream(bytes)) {
-        ExifInterface exifInterface = new ExifInterface(inputStream);
-        metadata.orientation =
-            exifInterface.getAttributeInt(
-                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
-      }
+      ExifInterface exifInterface = new ExifInterface(inputStream);
+      metadata.orientation =
+          exifInterface.getAttributeInt(
+              ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
     } catch (IOException e) {
       Log.e(TAG, "Failed to read EXIF metadata", e);
     }
