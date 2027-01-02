@@ -4,6 +4,9 @@ import static io.flutter.Build.API_LEVELS;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalMatchers.aryEq;
@@ -1366,6 +1369,180 @@ public class TextInputPluginTest {
     verify(textInputChannel, times(1)).setTextInputMethodHandler(isNull());
   }
 
+  private class RestartFixture {
+    final FlutterView view = spy(new FlutterView(ctx));
+    final PlatformViewsController views = spy(new PlatformViewsController());
+    final FlutterEngine engine =
+        new FlutterEngine(ctx, mockFlutterLoader, mockFlutterJni, views, null, false);
+    final TestImm imm = Shadow.extract(ctx.getSystemService(InputMethodManager.class));
+    final TextInputPlugin plugin;
+
+    RestartFixture() {
+      when(view.hasWindowFocus()).thenReturn(true);
+      view.attachToFlutterEngine(engine);
+      ArgumentCaptor<TextInputPlugin> captor = ArgumentCaptor.forClass(TextInputPlugin.class);
+      verify(views).attachTextInputPlugin(captor.capture());
+      plugin = captor.getValue();
+    }
+
+    InputConnection openEditor(String text) {
+      plugin.setTextInputClient(
+          1,
+          new TextInputChannel.Configuration(
+              false,
+              false,
+              true,
+              true,
+              false,
+              TextInputChannel.TextCapitalization.NONE,
+              new TextInputChannel.InputType(
+                  TextInputChannel.TextInputType.TEXT, false, false, false),
+              null,
+              null,
+              null,
+              null,
+              null,
+              null));
+      plugin.setTextInputEditingState(view, new TextEditState(text, 0, 0, -1, -1));
+      plugin.showTextInput(view);
+      assertTrue(imm.isSoftInputVisible());
+      assertTrue(view.onCheckIsTextEditor());
+      InputConnection connection = view.onCreateInputConnection(new EditorInfo());
+      assertNotNull(connection);
+      return connection;
+    }
+
+    void restart() {
+      ArgumentCaptor<FlutterEngine.EngineLifecycleListener> listener =
+          ArgumentCaptor.forClass(FlutterEngine.EngineLifecycleListener.class);
+      verify(mockFlutterJni).addEngineLifecycleListener(listener.capture());
+      listener.getValue().onPreEngineRestart();
+    }
+  }
+
+  @Test
+  @Config(sdk = {API_LEVELS.API_28, API_LEVELS.API_37})
+  public void hotRestart_invalidatesOldConnectionWithoutWaitingForAnImeAnimation() {
+    RestartFixture f = new RestartFixture();
+    InputConnection oldConnection = f.openEditor("before");
+    int previousRestarts = f.imm.getRestartCount(f.view);
+    f.restart();
+
+    assertFalse(f.imm.isSoftInputVisible());
+    assertEquals(previousRestarts + 1, f.imm.getRestartCount(f.view));
+    assertFalse(f.view.onCheckIsTextEditor());
+    assertNull(f.plugin.getLastInputConnection());
+    assertNull(f.view.onCreateInputConnection(new EditorInfo()));
+    // The new isolate can reuse the client ID.
+    assertNotSame(oldConnection, f.openEditor("after"));
+    assertEquals("after", f.plugin.getEditable().toString());
+    f.view.detachFromFlutterEngine();
+  }
+
+  @Test
+  public void hotRestart_clearsUnfocusedClientWithoutHidingAnotherViewsKeyboard() {
+    RestartFixture f = new RestartFixture();
+    f.openEditor("before");
+    f.view.clearFocus();
+    assertFalse(f.view.isFocused());
+    int previousRestarts = f.imm.getRestartCount(f.view);
+    f.restart();
+    assertTrue(f.imm.isSoftInputVisible());
+    assertEquals(previousRestarts, f.imm.getRestartCount(f.view));
+    assertFalse(f.view.onCheckIsTextEditor());
+    assertNull(f.plugin.getLastInputConnection());
+    f.view.detachFromFlutterEngine();
+  }
+
+  @Test
+  public void hotRestart_doesNotHideKeyboardInAnotherWindow() {
+    RestartFixture f = new RestartFixture();
+    f.openEditor("before");
+    when(f.view.hasWindowFocus()).thenReturn(false);
+    f.restart();
+    assertTrue(f.imm.isSoftInputVisible());
+    assertFalse(f.view.onCheckIsTextEditor());
+    f.view.detachFromFlutterEngine();
+  }
+
+  @Test
+  public void hotRestart_hostCanDetachViewBeforeInputReset() {
+    RestartFixture f = new RestartFixture();
+    f.openEditor("before");
+    f.engine.addEngineLifecycleListener(
+        new FlutterEngine.EngineLifecycleListener() {
+          @Override
+          public void onPreEngineRestart() {
+            f.view.detachFromFlutterEngine();
+          }
+
+          @Override
+          public void onEngineWillDestroy() {}
+        });
+    f.restart();
+    assertFalse(f.view.isAttachedToFlutterEngine());
+    assertTrue(f.imm.isSoftInputVisible());
+  }
+
+  @Test
+  public void engineWillDestroy_hostCanDetachViewDuringDispatch() {
+    RestartFixture f = new RestartFixture();
+    f.openEditor("before");
+    f.engine.addEngineLifecycleListener(
+        new FlutterEngine.EngineLifecycleListener() {
+          @Override
+          public void onPreEngineRestart() {}
+
+          @Override
+          public void onEngineWillDestroy() {
+            f.view.detachFromFlutterEngine();
+          }
+        });
+    f.engine.destroy();
+    assertFalse(f.view.isAttachedToFlutterEngine());
+    assertTrue(f.imm.isSoftInputVisible());
+  }
+
+  @Test
+  public void hotRestart_resetsOnlyProxiedPlatformViewConnections() {
+    FlutterView view = spy(new FlutterView(ctx));
+    when(view.hasWindowFocus()).thenReturn(true);
+    TextInputChannel channel = spy(new TextInputChannel(mock(DartExecutor.class)));
+    PlatformViewsController views = mock(PlatformViewsController.class);
+    TextInputPlugin plugin =
+        new TextInputPlugin(
+            view, channel, mock(ScribeChannel.class), views, mock(PlatformViewsController2.class));
+    ArgumentCaptor<TextInputChannel.TextInputMethodHandler> captor =
+        ArgumentCaptor.forClass(TextInputChannel.TextInputMethodHandler.class);
+    verify(channel).setTextInputMethodHandler(captor.capture());
+    TextInputChannel.TextInputMethodHandler handler = captor.getValue();
+    TestImm imm = Shadow.extract(ctx.getSystemService(InputMethodManager.class));
+    View embedded = mock(View.class);
+    when(views.getPlatformViewById(3)).thenReturn(embedded);
+    InputConnection connection = mock(InputConnection.class);
+    when(embedded.onCreateInputConnection(any())).thenReturn(connection);
+    KeyboardManager keyboard = mock(KeyboardManager.class);
+    handler.setPlatformViewClient(3, true);
+    handler.show();
+    assertSame(connection, plugin.createInputConnection(view, keyboard, new EditorInfo()));
+    plugin.lockPlatformViewInputConnection();
+    channel.onPreEngineRestart();
+    assertFalse(imm.isSoftInputVisible());
+    assertNull(plugin.getLastInputConnection());
+    assertNull(plugin.createInputConnection(view, keyboard, new EditorInfo()));
+
+    // A new virtual display can reuse the ID without inheriting the old connection lock.
+    handler.setPlatformViewClient(3, true);
+    assertSame(connection, plugin.createInputConnection(view, keyboard, new EditorInfo()));
+    handler.setPlatformViewClient(4, false);
+    handler.show();
+    channel.onPreEngineRestart();
+    assertTrue(imm.isSoftInputVisible());
+    plugin.clearPlatformViewClient(4);
+    assertFalse(imm.isSoftInputVisible());
+    plugin.destroy();
+  }
+
   @Test
   public void isTextEditor_reflectsInputTarget() {
     View testView = new View(ctx);
@@ -2323,6 +2500,13 @@ public class TextInputPluginTest {
             assertEquals(testAfm.empty, testAfm.exitId);
             textInputPlugin.clearTextInputClient();
             assertEquals("1".hashCode(), testAfm.exitId);
+
+            // A restart exits the active autofill field without committing it.
+            testAfm.resetStates();
+            textInputPlugin.setTextInputClient(3, autofillConfiguration);
+            textInputChannel.onPreEngineRestart();
+            assertEquals("1".hashCode(), testAfm.exitId);
+            assertNull(testAfm.finishState);
 
             // TextInputPlugin#destroy calls notifyViewExited.
             testAfm.resetStates();

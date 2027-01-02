@@ -89,6 +89,7 @@
 /dev/devicelab/bin/tasks/hybrid_android_views_integration_test.dart @gmackall @flutter/android
 /dev/devicelab/bin/tasks/image_list_jit_reported_duration.dart @jtmcdole @flutter/engine
 /dev/devicelab/bin/tasks/image_list_reported_duration.dart @jtmcdole @flutter/engine
+/dev/devicelab/bin/tasks/keyboard_hot_restart_android.dart @gmackall @flutter/android
 /dev/devicelab/bin/tasks/large_image_changer_perf_android.dart @jtmcdole @flutter/engine
 /dev/devicelab/bin/tasks/linux_chrome_dev_mode.dart @bkonyi @flutter/tool
 /dev/devicelab/bin/tasks/linux_semantics_test.dart @robert-ancell @flutter/canonical

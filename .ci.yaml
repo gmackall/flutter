@@ -2592,6 +2592,16 @@ targets:
         ["devicelab", "android", "linux", "pixel", "7pro"]
       task_name: android_verified_input_test
 
+  - name: Linux_pixel_7pro keyboard_hot_restart_android
+    recipe: devicelab/devicelab_drone
+    presubmit: false
+    bringup: true
+    timeout: 60
+    properties:
+      tags: >
+        ["devicelab", "android", "linux", "pixel", "7pro"]
+      task_name: keyboard_hot_restart_android
+
   - name: Linux_pixel_7pro channels_integration_test
     recipe: devicelab/devicelab_drone
     presubmit: false
