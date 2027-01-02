@@ -2524,6 +2524,40 @@ public class AccessibilityBridgeTest {
   }
 
   @Test
+  public void adjustableNodeSendsSelectionForAdjustmentsButNotForFocus() {
+    View rootView = mock(View.class);
+    when(rootView.getContext()).thenReturn(ApplicationProvider.getApplicationContext());
+    ViewParent parent = mock(ViewParent.class);
+    when(rootView.getParent()).thenReturn(parent);
+    AccessibilityManager manager = mock(AccessibilityManager.class);
+    AccessibilityChannel channel =
+        new AccessibilityChannel(mock(DartExecutor.class), mock(FlutterJNI.class));
+    AccessibilityBridge bridge = setUpBridge(rootView, channel, manager, null, null, null);
+    TestSemanticsNode node = new TestSemanticsNode();
+    node.addAction(Action.INCREASE);
+    node.addAction(Action.DECREASE);
+    node.value = "50%";
+    node.increasedValue = "60%";
+    node.decreasedValue = "40%";
+    node.toUpdate().sendUpdateToBridge(bridge);
+    when(manager.isEnabled()).thenReturn(true);
+
+    ArgumentCaptor<AccessibilityEvent> event = ArgumentCaptor.forClass(AccessibilityEvent.class);
+    assertTrue(bridge.performAction(0, AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null));
+    verify(parent).requestSendAccessibilityEvent(eq(rootView), event.capture());
+    assertEquals(
+        AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED, event.getValue().getEventType());
+    assertTrue(bridge.createAccessibilityNodeInfo(0).isAccessibilityFocused());
+
+    assertTrue(bridge.performAction(0, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null));
+    verify(parent, times(2)).requestSendAccessibilityEvent(eq(rootView), event.capture());
+    assertEquals(AccessibilityEvent.TYPE_VIEW_SELECTED, event.getValue().getEventType());
+    assertTrue(bridge.performAction(0, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null));
+    verify(parent, times(3)).requestSendAccessibilityEvent(eq(rootView), event.capture());
+    assertEquals(AccessibilityEvent.TYPE_VIEW_SELECTED, event.getValue().getEventType());
+  }
+
+  @Test
   public void itAddsClickActionToSliderNodeInfo() {
     AccessibilityBridge accessibilityBridge = setUpBridge();
 
