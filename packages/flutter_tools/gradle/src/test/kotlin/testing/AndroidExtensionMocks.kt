@@ -8,6 +8,7 @@ import com.android.build.api.dsl.ApplicationBuildType
 import com.android.build.api.dsl.ApplicationExtension
 import com.android.build.api.dsl.ApplicationProductFlavor
 import com.android.build.api.dsl.Cmake
+import com.android.build.api.dsl.ExternalNativeBuild
 import com.android.build.api.dsl.LibraryBuildType
 import com.android.build.api.dsl.LibraryExtension
 import com.android.build.api.dsl.NdkBuild
@@ -82,7 +83,9 @@ fun setUpMockLibraryAndroidExtension(
     compileSdk: Int? = 35,
     compileSdkPreview: String? = null,
     ndkVersion: String? = "29.0.13846066",
-    buildTypes: List<LibraryBuildType> = emptyList()
+    buildTypes: List<LibraryBuildType> = emptyList(),
+    cmakePath: File? = null,
+    cmakeBuildStagingDirectory: File? = null
 ): LibraryExtension {
     val mockLibraryExtension = mockk<LibraryExtension>()
 
@@ -91,6 +94,17 @@ fun setUpMockLibraryAndroidExtension(
     if (ndkVersion != null) {
         every { mockLibraryExtension.ndkVersion } returns ndkVersion
     }
+
+    val mockCmake =
+        mockk<Cmake>(relaxed = true) {
+            every { path } returns cmakePath
+            every { buildStagingDirectory } returns cmakeBuildStagingDirectory
+        }
+    val mockExternalNativeBuild =
+        mockk<ExternalNativeBuild>(relaxed = true) {
+            every { cmake } returns mockCmake
+        }
+    every { mockLibraryExtension.externalNativeBuild } returns mockExternalNativeBuild
 
     val container = mockk<NamedDomainObjectContainer<LibraryBuildType>>()
     // A fresh iterator per call: the container is iterated by multiple loops.

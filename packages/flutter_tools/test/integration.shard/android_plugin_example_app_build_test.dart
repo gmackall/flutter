@@ -114,6 +114,23 @@ android {
     );
     expect(exampleApk, exists);
 
+    // For CMake-based FFI plugins, verify that CMake staging outputs are placed
+    // under the consuming app's build directory rather than the plugin's own
+    // android/ directory (https://github.com/flutter/flutter/issues/198019).
+    final Directory pluginCxxDir = tempDir
+        .childDirectory(testName)
+        .childDirectory('android')
+        .childDirectory('.cxx');
+    final Directory stagedPluginCxxDir = exampleAppDir
+        .childDirectory('build')
+        .childDirectory('.cxx-plugins')
+        .childDirectory(testName);
+    if (template == 'plugin_ffi') {
+      expect(result.stderr, isNot(contains('buildStagingDirectory')));
+      expect(pluginCxxDir, isNot(exists));
+      expect(stagedPluginCxxDir, exists);
+    }
+
     // Plugins with an Android Gradle subproject (android/build.gradle.kts) have
     // compiled plugin classes and BuildConfig tasks to verify.
     if (hasAndroidGradleSubproject) {
@@ -188,6 +205,10 @@ android {
       throw Exception(
         'flutter clean failed: ${result.exitCode}\n${result.stderr}\n${result.stdout}',
       );
+    }
+    if (template == 'plugin_ffi') {
+      expect(pluginCxxDir, isNot(exists));
+      expect(stagedPluginCxxDir, isNot(exists));
     }
 
     // Remove Gradle wrapper

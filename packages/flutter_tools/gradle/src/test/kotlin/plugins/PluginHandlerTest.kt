@@ -6,6 +6,9 @@ package com.flutter.gradle.plugins
 
 import com.android.build.api.dsl.ApplicationBuildType
 import com.android.build.api.dsl.LibraryBuildType
+import com.android.build.api.dsl.LibraryExtension
+import com.android.build.api.variant.AndroidComponentsExtension
+import com.android.build.api.variant.LibraryAndroidComponentsExtension
 import com.flutter.gradle.FlutterExtension
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.EXAMPLE_ENGINE_VERSION
 import com.flutter.gradle.FlutterPluginUtilsTest.Companion.cameraDependency
@@ -24,7 +27,10 @@ import io.mockk.verify
 import org.gradle.api.Action
 import org.gradle.api.NamedDomainObjectContainer
 import org.gradle.api.Project
+import org.gradle.api.file.Directory
+import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.logging.Logger
+import org.gradle.api.provider.Provider
 import org.jetbrains.kotlin.gradle.plugin.extraProperties
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
@@ -452,6 +458,273 @@ class PluginHandlerTest {
         }
     }
 
+    @Test
+    fun `configurePlugins redirects default CMake staging directory when androidComponents is absent`(
+        @TempDir tempDir: Path
+    ) {
+        val project = mockk<Project>()
+        val pluginProject = mockk<Project>()
+        val mockBuildType =
+            mockk<ApplicationBuildType> {
+                every { name } returns "debug"
+                every { isDebuggable } returns true
+                every { matchingFallbacks } returns mutableListOf()
+            }
+        every { project.logger } returns mockk(relaxed = true)
+
+        setupMockProjectDir(project, tempDir)
+        setupMockPluginProject(project, pluginProject)
+        val expectedProvider =
+            setupMockRootBuildDirectory(
+                project,
+                pluginName = "camera_android_camerax"
+            )
+
+        setUpMockAndroidExtension(project, compileSdk = 35, buildTypes = listOf(mockBuildType))
+        val mockLibraryExtension =
+            setUpMockLibraryAndroidExtension(
+                pluginProject,
+                compileSdk = 35,
+                cmakePath = File("../src/CMakeLists.txt"),
+                cmakeBuildStagingDirectory = null
+            )
+        setupMockPluginLoader(project, listOf(cameraDependency))
+
+        val pluginHandler = PluginHandler(project)
+        pluginHandler.configurePlugins(engineVersionValue = EXAMPLE_ENGINE_VERSION)
+
+        val capturePluginActionSlot = mutableListOf<Action<Project>>()
+        verify { pluginProject.afterEvaluate(capture(capturePluginActionSlot)) }
+        capturePluginActionSlot.forEach { it.execute(pluginProject) }
+
+        val mockCmake = mockLibraryExtension.externalNativeBuild.cmake
+        verify(exactly = 1) {
+            mockCmake.buildStagingDirectory(expectedProvider)
+        }
+        verify(exactly = 0) {
+            expectedProvider.get()
+        }
+    }
+
+    @Test
+    fun `configurePlugins redirects CMake staging directory configured in finalizeDsl`(
+        @TempDir tempDir: Path
+    ) {
+        val project = mockk<Project>()
+        val pluginProject = mockk<Project>()
+        val mockBuildType =
+            mockk<ApplicationBuildType> {
+                every { name } returns "debug"
+                every { isDebuggable } returns true
+                every { matchingFallbacks } returns mutableListOf()
+            }
+        every { project.logger } returns mockk(relaxed = true)
+
+        val finalizeDslCallbacks = mutableListOf<(LibraryExtension) -> Unit>()
+        val mockAndroidComponents =
+            mockk<LibraryAndroidComponentsExtension> {
+                every { finalizeDsl(capture(finalizeDslCallbacks)) } returns Unit
+            }
+
+        setupMockProjectDir(project, tempDir)
+        setupMockPluginProject(
+            project,
+            pluginProject,
+            androidComponents = mockAndroidComponents
+        )
+        val expectedProvider =
+            setupMockRootBuildDirectory(
+                project,
+                pluginName = "camera_android_camerax"
+            )
+
+        setUpMockAndroidExtension(project, compileSdk = 35, buildTypes = listOf(mockBuildType))
+        // Plugin has no cmake.path during afterEvaluate; it configures cmake.path inside its own
+        // finalizeDsl callback before FGP's finalizeDsl callback runs.
+        val mockLibraryExtension =
+            setUpMockLibraryAndroidExtension(
+                pluginProject,
+                compileSdk = 35,
+                cmakePath = null,
+                cmakeBuildStagingDirectory = null
+            )
+        setupMockPluginLoader(project, listOf(cameraDependency))
+
+        val pluginHandler = PluginHandler(project)
+        pluginHandler.configurePlugins(engineVersionValue = EXAMPLE_ENGINE_VERSION)
+
+        val capturePluginActionSlot = mutableListOf<Action<Project>>()
+        verify { pluginProject.afterEvaluate(capture(capturePluginActionSlot)) }
+        capturePluginActionSlot.forEach { it.execute(pluginProject) }
+
+        val mockCmake = mockLibraryExtension.externalNativeBuild.cmake
+        // Nothing set eagerly during afterEvaluate before finalizeDsl runs.
+        verify(exactly = 0) {
+            mockCmake.buildStagingDirectory(any())
+        }
+        assertEquals(1, finalizeDslCallbacks.size)
+
+        // Simulate the plugin's own finalizeDsl setting cmake.path, then AGP running FGP's hook.
+        every { mockCmake.path } returns File("../src/CMakeLists.txt")
+        finalizeDslCallbacks.single().invoke(mockLibraryExtension)
+
+        verify(exactly = 1) {
+            mockCmake.buildStagingDirectory(expectedProvider)
+        }
+        verify(exactly = 0) {
+            expectedProvider.get()
+        }
+    }
+
+    @Test
+    fun `configurePlugins preserves explicit CMake buildStagingDirectory set in finalizeDsl`(
+        @TempDir tempDir: Path
+    ) {
+        val project = mockk<Project>()
+        val pluginProject = mockk<Project>()
+        val mockBuildType =
+            mockk<ApplicationBuildType> {
+                every { name } returns "debug"
+                every { isDebuggable } returns true
+                every { matchingFallbacks } returns mutableListOf()
+            }
+        every { project.logger } returns mockk(relaxed = true)
+
+        val finalizeDslCallbacks = mutableListOf<(LibraryExtension) -> Unit>()
+        val mockAndroidComponents =
+            mockk<LibraryAndroidComponentsExtension> {
+                every { finalizeDsl(capture(finalizeDslCallbacks)) } returns Unit
+            }
+
+        setupMockProjectDir(project, tempDir)
+        setupMockPluginProject(
+            project,
+            pluginProject,
+            androidComponents = mockAndroidComponents
+        )
+        setUpMockAndroidExtension(project, compileSdk = 35, buildTypes = listOf(mockBuildType))
+        val mockLibraryExtension =
+            setUpMockLibraryAndroidExtension(
+                pluginProject,
+                compileSdk = 35,
+                cmakePath = File("../src/CMakeLists.txt"),
+                cmakeBuildStagingDirectory = null
+            )
+        setupMockPluginLoader(project, listOf(cameraDependency))
+
+        val pluginHandler = PluginHandler(project)
+        pluginHandler.configurePlugins(engineVersionValue = EXAMPLE_ENGINE_VERSION)
+
+        val capturePluginActionSlot = mutableListOf<Action<Project>>()
+        verify { pluginProject.afterEvaluate(capture(capturePluginActionSlot)) }
+        capturePluginActionSlot.forEach { it.execute(pluginProject) }
+
+        val mockCmake = mockLibraryExtension.externalNativeBuild.cmake
+        // Simulate the plugin's own finalizeDsl setting an explicit buildStagingDirectory.
+        val customStagingDir = tempDir.resolve("custom-cxx").toFile()
+        every { mockCmake.buildStagingDirectory } returns customStagingDir
+        finalizeDslCallbacks.single().invoke(mockLibraryExtension)
+
+        verify(exactly = 0) {
+            mockCmake.buildStagingDirectory(any())
+            mockCmake.buildStagingDirectory = any()
+        }
+    }
+
+    @Test
+    fun `configurePlugins preserves explicit CMake buildStagingDirectory on plugin`(
+        @TempDir tempDir: Path
+    ) {
+        val project = mockk<Project>()
+        val pluginProject = mockk<Project>()
+        val mockBuildType =
+            mockk<ApplicationBuildType> {
+                every { name } returns "debug"
+                every { isDebuggable } returns true
+                every { matchingFallbacks } returns mutableListOf()
+            }
+        every { project.logger } returns mockk(relaxed = true)
+
+        setupMockProjectDir(project, tempDir)
+        setupMockPluginProject(project, pluginProject)
+        setUpMockAndroidExtension(project, compileSdk = 35, buildTypes = listOf(mockBuildType))
+        val customStagingDir = tempDir.resolve("custom-cxx").toFile()
+        val mockLibraryExtension =
+            setUpMockLibraryAndroidExtension(
+                pluginProject,
+                compileSdk = 35,
+                cmakePath = File("../src/CMakeLists.txt"),
+                cmakeBuildStagingDirectory = customStagingDir
+            )
+        setupMockPluginLoader(project, listOf(cameraDependency))
+
+        val pluginHandler = PluginHandler(project)
+        pluginHandler.configurePlugins(engineVersionValue = EXAMPLE_ENGINE_VERSION)
+
+        val capturePluginActionSlot = mutableListOf<Action<Project>>()
+        verify { pluginProject.afterEvaluate(capture(capturePluginActionSlot)) }
+        capturePluginActionSlot.forEach { it.execute(pluginProject) }
+
+        val mockCmake = mockLibraryExtension.externalNativeBuild.cmake
+        verify(exactly = 0) {
+            mockCmake.buildStagingDirectory(any())
+            mockCmake.buildStagingDirectory = any()
+        }
+    }
+
+    @Test
+    fun `configurePlugins does not set CMake buildStagingDirectory when plugin has no CMake path`(
+        @TempDir tempDir: Path
+    ) {
+        val project = mockk<Project>()
+        val pluginProject = mockk<Project>()
+        val mockBuildType =
+            mockk<ApplicationBuildType> {
+                every { name } returns "debug"
+                every { isDebuggable } returns true
+                every { matchingFallbacks } returns mutableListOf()
+            }
+        every { project.logger } returns mockk(relaxed = true)
+
+        setupMockProjectDir(project, tempDir)
+        setupMockPluginProject(project, pluginProject)
+        setUpMockAndroidExtension(project, compileSdk = 35, buildTypes = listOf(mockBuildType))
+        val mockLibraryExtension =
+            setUpMockLibraryAndroidExtension(
+                pluginProject,
+                compileSdk = 35,
+                cmakePath = null,
+                cmakeBuildStagingDirectory = null
+            )
+        setupMockPluginLoader(project, listOf(cameraDependency))
+
+        val pluginHandler = PluginHandler(project)
+        pluginHandler.configurePlugins(engineVersionValue = EXAMPLE_ENGINE_VERSION)
+
+        val capturePluginActionSlot = mutableListOf<Action<Project>>()
+        verify { pluginProject.afterEvaluate(capture(capturePluginActionSlot)) }
+        capturePluginActionSlot.forEach { it.execute(pluginProject) }
+
+        val mockCmake = mockLibraryExtension.externalNativeBuild.cmake
+        verify(exactly = 0) {
+            mockCmake.buildStagingDirectory(any())
+            mockCmake.buildStagingDirectory = any()
+        }
+    }
+
+    private fun setupMockRootBuildDirectory(
+        project: Project,
+        pluginName: String
+    ): Provider<Directory> {
+        val mockProvider = mockk<Provider<Directory>>()
+        val mockBuildDir =
+            mockk<DirectoryProperty> {
+                every { dir(".cxx-plugins/$pluginName") } returns mockProvider
+            }
+        every { project.rootProject.layout.buildDirectory } returns mockBuildDir
+        return mockProvider
+    }
+
     private fun setupMockProjectDir(
         project: Project,
         tempDir: Path,
@@ -479,7 +752,8 @@ class PluginHandlerTest {
         project: Project,
         pluginProject: Project,
         pluginName: String = cameraDependency["name"] as String,
-        dependencyProject: Project? = null
+        dependencyProject: Project? = null,
+        androidComponents: AndroidComponentsExtension<*, *, *>? = null
     ) {
         every { pluginProject.hasProperty("local-engine-repo") } returns false
         every { pluginProject.hasProperty("android") } returns true
@@ -488,6 +762,9 @@ class PluginHandlerTest {
             every { project.rootProject.findProject(":${flutterPluginAndroidLifecycleDependency["name"]}") } returns dependencyProject
         }
         every { pluginProject.extensions.create(any(), any<Class<Any>>()) } returns mockk()
+        every {
+            pluginProject.extensions.findByType(AndroidComponentsExtension::class.java)
+        } returns androidComponents
         every { project.afterEvaluate(any<Action<Project>>()) } returns Unit
         every { pluginProject.afterEvaluate(any<Action<Project>>()) } returns Unit
         every { pluginProject.configurations.named(any<String>()) } returns mockk()
