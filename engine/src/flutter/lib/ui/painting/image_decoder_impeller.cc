@@ -179,14 +179,20 @@ absl::StatusOr<DecodedBitmap> DecodeToBitmap(
     ImageDescriptor* descriptor,
     const SkImageInfo& image_info,
     const SkImageInfo& base_image_info,
-    const std::shared_ptr<impeller::Allocator>& allocator) {
+    const std::shared_ptr<impeller::Allocator>& allocator,
+    bool use_device_buffer) {
   std::shared_ptr<SkBitmap> bitmap = std::make_shared<SkBitmap>();
   bitmap->setInfo(image_info);
   std::shared_ptr<ImpellerAllocator> bitmap_allocator =
-      std::make_shared<ImpellerAllocator>(allocator);
+      use_device_buffer ? std::make_shared<ImpellerAllocator>(allocator)
+                        : nullptr;
+  auto alloc_pixels = [&]() {
+    return bitmap_allocator ? bitmap->tryAllocPixels(bitmap_allocator.get())
+                            : bitmap->tryAllocPixels();
+  };
 
   if (descriptor->is_compressed()) {
-    if (!bitmap->tryAllocPixels(bitmap_allocator.get())) {
+    if (!alloc_pixels()) {
       std::string error =
           "Could not allocate intermediate for image decompression.";
       FML_DLOG(ERROR) << error;
@@ -198,19 +204,28 @@ absl::StatusOr<DecodedBitmap> DecodeToBitmap(
       return absl::InvalidArgumentError(error);
     }
   } else {
-    std::shared_ptr<SkBitmap> temp_bitmap = std::make_shared<SkBitmap>();
-    temp_bitmap->setInfo(base_image_info);
     sk_sp<SkPixelRef> pixel_ref = SkMallocPixelRef::MakeWithData(
         base_image_info, descriptor->row_bytes(), descriptor->data());
-    temp_bitmap->setPixelRef(pixel_ref, 0, 0);
+    if (!pixel_ref) {
+      std::string error = "Could not create pixel ref for pixel conversion.";
+      FML_DLOG(ERROR) << error;
+      return absl::InvalidArgumentError(error);
+    }
+    std::shared_ptr<SkBitmap> temp_bitmap = std::make_shared<SkBitmap>();
+    temp_bitmap->setInfo(base_image_info);
+    temp_bitmap->setPixelRef(std::move(pixel_ref), 0, 0);
 
-    if (!bitmap->tryAllocPixels(bitmap_allocator.get())) {
+    if (!alloc_pixels()) {
       std::string error =
           "Could not allocate intermediate for pixel conversion.";
       FML_DLOG(ERROR) << error;
       return absl::ResourceExhaustedError(error);
     }
-    temp_bitmap->readPixels(bitmap->pixmap());
+    if (!temp_bitmap->readPixels(bitmap->pixmap())) {
+      std::string error = "Could not convert image pixels.";
+      FML_DLOG(ERROR) << error;
+      return absl::InvalidArgumentError(error);
+    }
     bitmap->setImmutable();
   }
   return DecodedBitmap{.bitmap = bitmap, .allocator = bitmap_allocator};
@@ -219,23 +234,33 @@ absl::StatusOr<DecodedBitmap> DecodeToBitmap(
 absl::StatusOr<DecodedBitmap> HandlePremultiplication(
     const std::shared_ptr<SkBitmap>& bitmap,
     std::shared_ptr<ImpellerAllocator> bitmap_allocator,
-    const std::shared_ptr<impeller::Allocator>& allocator) {
+    const std::shared_ptr<impeller::Allocator>& allocator,
+    bool use_device_buffer) {
   if (bitmap->alphaType() != SkAlphaType::kUnpremul_SkAlphaType) {
+    FML_DCHECK(!use_device_buffer || bitmap_allocator);
     return DecodedBitmap{.bitmap = bitmap,
                          .allocator = std::move(bitmap_allocator)};
   }
 
   std::shared_ptr<ImpellerAllocator> premul_allocator =
-      std::make_shared<ImpellerAllocator>(allocator);
+      use_device_buffer ? std::make_shared<ImpellerAllocator>(allocator)
+                        : nullptr;
   std::shared_ptr<SkBitmap> premul_bitmap = std::make_shared<SkBitmap>();
   premul_bitmap->setInfo(bitmap->info().makeAlphaType(kPremul_SkAlphaType));
-  if (!premul_bitmap->tryAllocPixels(premul_allocator.get())) {
+  const bool allocated =
+      premul_allocator ? premul_bitmap->tryAllocPixels(premul_allocator.get())
+                       : premul_bitmap->tryAllocPixels();
+  if (!allocated) {
     std::string error =
         "Could not allocate intermediate for premultiplication conversion.";
     FML_DLOG(ERROR) << error;
     return absl::ResourceExhaustedError(error);
   }
-  bitmap->readPixels(premul_bitmap->pixmap());
+  if (!bitmap->readPixels(premul_bitmap->pixmap())) {
+    std::string error = "Could not premultiply image pixels.";
+    FML_DLOG(ERROR) << error;
+    return absl::InternalError(error);
+  }
   premul_bitmap->setImmutable();
   return DecodedBitmap{.bitmap = premul_bitmap, .allocator = premul_allocator};
 }
@@ -261,7 +286,9 @@ absl::StatusOr<ImageDecoderImpeller::DecompressResult> ResizeOnCpu(
   if (!bitmap->pixmap().scalePixels(
           scaled_bitmap->pixmap(),
           SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone))) {
-    FML_LOG(ERROR) << "Could not scale decoded bitmap data.";
+    std::string error = "Could not scale decoded bitmap data.";
+    FML_LOG(ERROR) << error;
+    return absl::InternalError(error);
   }
   scaled_bitmap->setImmutable();
 
@@ -437,14 +464,44 @@ ImageDecoderImpeller::DecompressTexture(
     return absl::InvalidArgumentError(decode_error);
   }
 
+  // Uncompressed descriptors are converted via SkBitmap::readPixels, which can
+  // premultiply in the same pass for float destinations. Normalized formats
+  // must clamp out-of-gamut colors before premultiplying, or a channel can
+  // exceed alpha.
+  SkImageInfo decode_info = image_info.value();
+  const bool is_float_destination =
+      decode_info.colorType() == kRGBA_F16_SkColorType ||
+      decode_info.colorType() == kRGBA_F32_SkColorType;
+  if (!descriptor->is_compressed() && is_float_destination &&
+      decode_info.alphaType() == SkAlphaType::kUnpremul_SkAlphaType) {
+    decode_info = decode_info.makeAlphaType(SkAlphaType::kPremul_SkAlphaType);
+  }
+  const bool needs_cpu_premul =
+      decode_info.alphaType() == SkAlphaType::kUnpremul_SkAlphaType;
+  const bool needs_cpu_resize =
+      decode_size != target_size &&
+      (source_size.width() > max_texture_size.width ||
+       source_size.height() > max_texture_size.height ||
+       decode_size.width() > max_texture_size.width ||
+       decode_size.height() > max_texture_size.height ||
+       !capabilities->SupportsTextureToTextureBlits());
+
+  // Only allocate a GPU staging DeviceBuffer for the final CPU-written buffer.
+  // Intermediates read back by HandlePremultiplication or ResizeOnCpu stay on
+  // the heap: non-readback kHostVisible staging buffers are optimized for
+  // sequential CPU writes and may be mapped write-combined or uncached, making
+  // CPU reads very slow on some drivers and costing an extra allocation.
   absl::StatusOr<DecodedBitmap> decoded = DecodeToBitmap(
-      descriptor, image_info.value(), base_image_info, allocator);
+      descriptor, decode_info, base_image_info, allocator,
+      /*use_device_buffer=*/!needs_cpu_premul && !needs_cpu_resize);
   if (!decoded.ok()) {
     return decoded.status();
   }
 
   absl::StatusOr<DecodedBitmap> premultiplied =
-      HandlePremultiplication(decoded->bitmap, decoded->allocator, allocator);
+      HandlePremultiplication(decoded->bitmap, decoded->allocator, allocator,
+                              /*use_device_buffer=*/!needs_cpu_resize);
+  decoded->bitmap.reset();
   if (!premultiplied.ok()) {
     return premultiplied.status();
   }
@@ -452,14 +509,13 @@ ImageDecoderImpeller::DecompressTexture(
   std::shared_ptr<ImpellerAllocator> bitmap_allocator =
       premultiplied->allocator;
 
-  if (source_size.width() > max_texture_size.width ||
-      source_size.height() > max_texture_size.height ||
-      !capabilities->SupportsTextureToTextureBlits()) {
+  if (needs_cpu_resize) {
     return ResizeOnCpu(bitmap, target_size, allocator);
   }
 
+  FML_DCHECK(bitmap_allocator);
   std::shared_ptr<impeller::DeviceBuffer> buffer =
-      bitmap_allocator->GetDeviceBuffer();
+      bitmap_allocator ? bitmap_allocator->GetDeviceBuffer() : nullptr;
   if (!buffer) {
     return absl::InternalError("Unable to get device buffer");
   }
@@ -469,7 +525,7 @@ ImageDecoderImpeller::DecompressTexture(
       bitmap->dimensions() == target_size
           ? std::nullopt
           : std::optional<SkImageInfo>(
-                image_info.value().makeDimensions(target_size));
+                bitmap->info().makeDimensions(target_size));
 
   absl::StatusOr<ImageDecoderImpeller::ImageInfo> decoded_image_info =
       ToImageInfo(bitmap->info());
