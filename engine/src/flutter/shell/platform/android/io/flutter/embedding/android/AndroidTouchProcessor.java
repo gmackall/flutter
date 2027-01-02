@@ -20,8 +20,14 @@ import androidx.annotation.VisibleForTesting;
 import io.flutter.embedding.engine.renderer.FlutterRenderer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 /** Sends touch information from Android to Flutter in a format that Flutter understands. */
 public class AndroidTouchProcessor {
@@ -88,7 +94,9 @@ public class AndroidTouchProcessor {
     int UNKNOWN = 4;
   }
 
-  // We need 3 bits to represent 6 possible tool types.
+  // We need 3 bits to represent 6 possible tool types, plus 1 flag bit to distinguish
+  // uncaptured touchpad mouse pointers (TOOL_TYPE_FINGER mapped to PointerDeviceKind.MOUSE) from
+  // touch/fake-finger pointers (TOOL_TYPE_FINGER mapped to PointerDeviceKind.TOUCH).
   // See uniquePointerIdByType().
   private static final int TOOL_TYPE_BITS = 3;
 
@@ -96,6 +104,18 @@ public class AndroidTouchProcessor {
   // For TOOL_TYPE_BITS = 3, this is (1 << 3) - 1 = 8 - 1 = 7 (binary 111).
   // See uniquePointerIdByType().
   private static final int TOOL_TYPE_MASK = (1 << TOOL_TYPE_BITS) - 1;
+
+  private static final int POINTER_ID_TYPE_BITS = TOOL_TYPE_BITS + 1;
+  private static final int TOUCHPAD_MOUSE_FLAG = 1 << TOOL_TYPE_BITS;
+
+  // Bitmask for Android mouse button states (PRIMARY | SECONDARY | TERTIARY | BACK | FORWARD).
+  private static final int MOUSE_BUTTON_MASK = 0x1F;
+
+  // Matches AOSP TouchCursorInputMapperCommon.cpp / Android 17 Input.cpp isPointerDown(): only
+  // primary, secondary, and tertiary buttons start a mouse pointer-down stream on an uncaptured
+  // touchpad.
+  private static final int MOUSE_POINTER_DOWN_BUTTON_MASK =
+      MotionEvent.BUTTON_PRIMARY | MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY;
 
   // This value must match kPointerDataFieldCount in pointer_data.cc. (The
   // pointer_data.cc also lists other locations that must be kept consistent.)
@@ -126,10 +146,73 @@ public class AndroidTouchProcessor {
 
   private final boolean trackMotionEvents;
 
-  private final Map<Integer, float[]> ongoingPans = new HashMap<>();
+  // FlutterView, PlatformViewsController, and PlatformViewsController2 each construct their own
+  // AndroidTouchProcessor feeding the same FlutterRenderer / PointerDataPacketConverter. Share
+  // mouse/touchpad pointer state per FlutterRenderer so cursor handoff, live-drag protection, and
+  // hot-restart resets stay consistent across root and platform-view touch dispatch.
+  private static final Map<FlutterRenderer, MouseCursorState> rendererMouseStates =
+      new WeakHashMap<>();
+
+  private static final class MouseCursorState {
+    final Map<Integer, float[]> ongoingPans = new HashMap<>();
+
+    // Tracks raw Android pointer IDs whose active touch stream (ACTION_DOWN..ACTION_UP/CANCEL)
+    // started as an uncaptured touchpad button press (SOURCE_MOUSE + TOOL_TYPE_FINGER with a
+    // primary/secondary/tertiary mouse button pressed), so ACTION_MOVE and ACTION_UP (where Android
+    // clears buttonState after ACTION_BUTTON_RELEASE) stay consistently classified as
+    // PointerDeviceKind.MOUSE.
+    final Set<Integer> activeTouchpadMousePointers = new HashSet<>();
+
+    // Encoded unique device IDs of PointerDeviceKind.MOUSE streams currently down (excluding
+    // ongoingPans), so cursor handoff never removes a mouse cursor with a live drag.
+    final Set<Integer> activeDownMouseDevices = new HashSet<>();
+
+    // Encoded unique device IDs of PointerDeviceKind.MOUSE cursors known to have been added in
+    // PointerDataPacketConverter, mapped to their last finite screen coordinates. On handoff
+    // between distinct mouse cursors (e.g., touchpad <-> USB/BT mouse), any idle previous cursor is
+    // removed so MouseTracker does not leave stale hover state.
+    final Map<Integer, float[]> activeMouseCursors = new HashMap<>();
+
+    void clear() {
+      ongoingPans.clear();
+      activeTouchpadMousePointers.clear();
+      activeDownMouseDevices.clear();
+      activeMouseCursors.clear();
+    }
+  }
+
+  @NonNull private final MouseCursorState mouseState;
 
   // Only used on api 25 and below to avoid requerying display metrics.
   private int cachedVerticalScrollFactor;
+
+  private static MouseCursorState getOrCreateMouseCursorState(@NonNull FlutterRenderer renderer) {
+    synchronized (rendererMouseStates) {
+      MouseCursorState state = rendererMouseStates.get(renderer);
+      if (state == null) {
+        state = new MouseCursorState();
+        rendererMouseStates.put(renderer, state);
+      }
+      return state;
+    }
+  }
+
+  /**
+   * Clears tracked mouse/touchpad pointer state shared across {@link AndroidTouchProcessor}
+   * instances bound to {@code renderer}. Called on engine hot restart when the native pointer
+   * converter resets its device map.
+   */
+  public static void clearStateForRenderer(@NonNull FlutterRenderer renderer) {
+    if (renderer == null) {
+      return;
+    }
+    synchronized (rendererMouseStates) {
+      MouseCursorState state = rendererMouseStates.get(renderer);
+      if (state != null) {
+        state.clear();
+      }
+    }
+  }
 
   /**
    * Constructs an {@code AndroidTouchProcessor} that will send touch event data to the Flutter
@@ -144,6 +227,7 @@ public class AndroidTouchProcessor {
     this.renderer = renderer;
     this.motionEventTracker = MotionEventTracker.getInstance();
     this.trackMotionEvents = trackMotionEvents;
+    this.mouseState = getOrCreateMouseCursorState(renderer);
   }
 
   public boolean onTouchEvent(@NonNull MotionEvent event) {
@@ -168,20 +252,52 @@ public class AndroidTouchProcessor {
             && (maskedAction == MotionEvent.ACTION_UP
                 || maskedAction == MotionEvent.ACTION_POINTER_UP);
 
-    int deviceType = getPointerDeviceTypeForToolType(event.getToolType(event.getActionIndex()));
+    if (updateForSinglePointer) {
+      int actionIndex = event.getActionIndex();
+      if (isTouchpadPointer(event, actionIndex)) {
+        int rawPointerId = event.getPointerId(actionIndex);
+        if ((event.getButtonState() & MOUSE_POINTER_DOWN_BUTTON_MASK) != 0
+            && !isTouchpadGestureClassification(event)) {
+          mouseState.activeTouchpadMousePointers.add(rawPointerId);
+        } else {
+          mouseState.activeTouchpadMousePointers.remove(rawPointerId);
+        }
+      }
+    }
+
+    int deviceType = getPointerDeviceKind(event, event.getActionIndex());
     boolean shouldRemovePointer =
         updateForMultiplePointers && (deviceType == PointerDeviceKind.TOUCH);
     int originalPointerCount = event.getPointerCount();
+
+    List<Map.Entry<Integer, float[]>> staleMouseCursors =
+        collectStaleMouseCursorsForTouchEvent(
+            event,
+            maskedAction,
+            pointerChange,
+            updateForSinglePointer,
+            updateForMultiplePointers,
+            originalPointerCount,
+            transformMatrix);
+    List<Integer> cancelledOverlappingMouseDevices =
+        collectCancelledOverlappingMouseDevices(event, maskedAction, originalPointerCount);
 
     // The following packing code must match the struct in pointer_data.h.
 
     // Prepare a data packet of the appropriate size and order.
     // Allocate space for an additional pointer if this is an ACTION_UP or ACTION_POINTER_UP
-    // event taken with device type touch, to handle the synthesized PointerChange.REMOVE event.
-    int totalPointerCount = originalPointerCount + (shouldRemovePointer ? 1 : 0);
+    // event taken with device type touch, to handle the synthesized PointerChange.REMOVE event,
+    // plus any idle previous mouse cursors being removed on cursor handoff or overlapping cancel.
+    int totalPointerCount =
+        originalPointerCount
+            + (shouldRemovePointer ? 1 : 0)
+            + staleMouseCursors.size()
+            + cancelledOverlappingMouseDevices.size();
     ByteBuffer packet =
         ByteBuffer.allocateDirect(totalPointerCount * POINTER_DATA_FIELD_COUNT * BYTES_PER_FIELD);
     packet.order(ByteOrder.LITTLE_ENDIAN);
+
+    removeStaleMouseCursors(staleMouseCursors, event.getEventTime(), packet);
 
     if (updateForSinglePointer) {
       // ACTION_DOWN and ACTION_POINTER_DOWN always apply to a single pointer only.
@@ -192,7 +308,8 @@ public class AndroidTouchProcessor {
       // We also mark these events with a flag in order to help the framework reassemble
       // the original Android event later, should it need to forward it to a PlatformView.
       for (int p = 0; p < originalPointerCount; p++) {
-        if (p != event.getActionIndex() && event.getToolType(p) == MotionEvent.TOOL_TYPE_FINGER) {
+        if (p != event.getActionIndex()
+            && getPointerDeviceKind(event, p) == PointerDeviceKind.TOUCH) {
           addPointerForIndex(
               event, p, PointerChange.MOVE, POINTER_DATA_FLAG_BATCHED, transformMatrix, packet);
         }
@@ -222,6 +339,27 @@ public class AndroidTouchProcessor {
             POINTER_DATA_FLAG_MULTIPLE
                 | (originalPointerCount << POINTER_DATA_MULTIPLE_POINTER_COUNT_SHIFT);
         addPointerForIndex(event, p, pointerChange, pointerData, transformMatrix, packet);
+      }
+    }
+
+    if (!cancelledOverlappingMouseDevices.isEmpty()) {
+      long timeStamp = event.getEventTime() * 1000;
+      for (int i = 0; i < cancelledOverlappingMouseDevices.size(); i++) {
+        int deviceId = cancelledOverlappingMouseDevices.get(i);
+        float[] coords = mouseState.activeMouseCursors.remove(deviceId);
+        if (coords != null) {
+          addSynthesizedMouseRemove(deviceId, coords[0], coords[1], timeStamp, packet);
+        }
+      }
+    }
+
+    if (updateForMultiplePointers && isTouchpadPointer(event, event.getActionIndex())) {
+      mouseState.activeTouchpadMousePointers.remove(event.getPointerId(event.getActionIndex()));
+    } else if (maskedAction == MotionEvent.ACTION_CANCEL) {
+      for (int p = 0; p < originalPointerCount; p++) {
+        if (isTouchpadPointer(event, p)) {
+          mouseState.activeTouchpadMousePointers.remove(event.getPointerId(p));
+        }
       }
     }
 
@@ -259,14 +397,25 @@ public class AndroidTouchProcessor {
     }
 
     int pointerChange = getPointerChangeForAction(event.getActionMasked());
+    int actionIndex = event.getActionIndex();
+    if (event.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE
+        && isTouchpadPointer(event, actionIndex)) {
+      mouseState.activeTouchpadMousePointers.remove(event.getPointerId(actionIndex));
+    }
+
+    List<Map.Entry<Integer, float[]>> staleMouseCursors =
+        collectStaleMouseCursorsForGenericMotionEvent(event, actionIndex, pointerChange);
     ByteBuffer packet =
         ByteBuffer.allocateDirect(
-            event.getPointerCount() * POINTER_DATA_FIELD_COUNT * BYTES_PER_FIELD);
+            (event.getPointerCount() + staleMouseCursors.size())
+                * POINTER_DATA_FIELD_COUNT
+                * BYTES_PER_FIELD);
     packet.order(ByteOrder.LITTLE_ENDIAN);
 
+    removeStaleMouseCursors(staleMouseCursors, event.getEventTime(), packet);
+
     // ACTION_HOVER_MOVE always applies to a single pointer only.
-    addPointerForIndex(
-        event, event.getActionIndex(), pointerChange, 0, IDENTITY_TRANSFORM, packet, context);
+    addPointerForIndex(event, actionIndex, pointerChange, 0, IDENTITY_TRANSFORM, packet, context);
     if (packet.position() % (POINTER_DATA_FIELD_COUNT * BYTES_PER_FIELD) != 0) {
       throw new AssertionError("Packet position is not on field boundary.");
     }
@@ -290,14 +439,24 @@ public class AndroidTouchProcessor {
 
   // Some screen mirroring tools will occasionally report the same ID as having different associated
   // tool types across different events, which breaks Flutter's internal handling of pointer events.
-  // Instead give each (pointerId, toolType) pair a unique ID. Technically this could break when
-  // handling a pointer of id 2^29, but that seems unlikely. Flutter's internal handling uses a
-  // long, so we can convert this method to return a long if needed.
-  // See https://github.com/flutter/flutter/issues/160144.
-  private int uniquePointerIdByType(MotionEvent event, int pointerIndex) {
-    assert (event.getToolType(pointerIndex) & ~TOOL_TYPE_MASK) == 0;
-    return (event.getPointerId(pointerIndex) << TOOL_TYPE_BITS)
-        | (event.getToolType(pointerIndex) & TOOL_TYPE_MASK);
+  // Additionally, uncaptured Android touchpads report TOOL_TYPE_FINGER with SOURCE_MOUSE, where
+  // hover/click events map to PointerDeviceKind.MOUSE while multi-finger swipe/pinch gestures stay
+  // PointerDeviceKind.TOUCH. Give each (pointerId, toolType, isTouchpadMouse) tuple a unique ID so
+  // PointerDataPacketConverter and MouseTracker never mix lifecycles across device kinds.
+  // Technically this could break when handling a pointer of id 2^27, but that seems unlikely.
+  // Flutter's internal handling uses a long, so we can convert this method to return a long if
+  // needed.
+  // See https://github.com/flutter/flutter/issues/160144 and
+  // https://github.com/flutter/flutter/issues/196657.
+  private int uniquePointerIdByType(
+      MotionEvent event, int pointerIndex, @PointerDeviceKind int pointerKind) {
+    int toolType = event.getToolType(pointerIndex);
+    assert (toolType & ~TOOL_TYPE_MASK) == 0;
+    int typeTag = toolType & TOOL_TYPE_MASK;
+    if (toolType == MotionEvent.TOOL_TYPE_FINGER && pointerKind == PointerDeviceKind.MOUSE) {
+      typeTag |= TOUCHPAD_MOUSE_FLAG;
+    }
+    return (event.getPointerId(pointerIndex) << POINTER_ID_TYPE_BITS) | typeTag;
   }
 
   // TODO: consider creating a PointerPacket class instead of using a procedure that
@@ -317,23 +476,22 @@ public class AndroidTouchProcessor {
     // multiple views.
     // https://github.com/flutter/flutter/issues/134405
     final int viewId = IMPLICIT_VIEW_ID;
-    final int pointerId = uniquePointerIdByType(event, pointerIndex);
-
-    int pointerKind = getPointerDeviceTypeForToolType(event.getToolType(pointerIndex));
+    int pointerKind = getPointerDeviceKind(event, pointerIndex);
+    final int pointerId = uniquePointerIdByType(event, pointerIndex, pointerKind);
     // We use this in lieu of using event.getRawX and event.getRawY as we wish to support
     // earlier versions than API level 29.
     float[] viewToScreenCoords = {event.getX(pointerIndex), event.getY(pointerIndex)};
     transformMatrix.mapPoints(viewToScreenCoords);
     long buttons;
     if (pointerKind == PointerDeviceKind.MOUSE) {
-      buttons = event.getButtonState() & 0x1F;
+      buttons = event.getButtonState() & MOUSE_BUTTON_MASK;
       if (buttons == 0
           && event.getSource() == InputDevice.SOURCE_MOUSE
           && pointerChange == PointerChange.DOWN) {
         // Some implementations translate trackpad scrolling into a mouse down-move-up event
         // sequence with buttons: 0, such as ARC on a Chromebook. See #11420, a legacy
         // implementation that uses the same condition but converts differently.
-        ongoingPans.put(pointerId, viewToScreenCoords);
+        mouseState.ongoingPans.put(pointerId, viewToScreenCoords);
       }
     } else if (pointerKind == PointerDeviceKind.STYLUS) {
       // Returns converted android button state into flutter framework normalized state
@@ -347,7 +505,7 @@ public class AndroidTouchProcessor {
     }
 
     int panZoomType = -1;
-    boolean isTrackpadPan = ongoingPans.containsKey(pointerId);
+    boolean isTrackpadPan = mouseState.ongoingPans.containsKey(pointerId);
     if (isTrackpadPan) {
       panZoomType = getPointerChangeForPanZoom(pointerChange);
       if (panZoomType == -1) {
@@ -383,7 +541,7 @@ public class AndroidTouchProcessor {
     packet.putLong(0); // pointer_identifier, will be generated in pointer_data_packet_converter.cc.
 
     if (isTrackpadPan) {
-      float[] panStart = ongoingPans.get(pointerId);
+      float[] panStart = mouseState.ongoingPans.get(pointerId);
       packet.putDouble(panStart[0]); // physical_x
       packet.putDouble(panStart[1]); // physical_y
     } else {
@@ -465,7 +623,7 @@ public class AndroidTouchProcessor {
     }
 
     if (isTrackpadPan) {
-      float[] panStart = ongoingPans.get(pointerId);
+      float[] panStart = mouseState.ongoingPans.get(pointerId);
       packet.putDouble(viewToScreenCoords[0] - panStart[0]);
       packet.putDouble(viewToScreenCoords[1] - panStart[1]);
     } else {
@@ -479,7 +637,321 @@ public class AndroidTouchProcessor {
     packet.putLong(viewId); // view_id
 
     if (isTrackpadPan && (panZoomType == PointerChange.PAN_ZOOM_END)) {
-      ongoingPans.remove(pointerId);
+      mouseState.ongoingPans.remove(pointerId);
+    }
+
+    updateMouseCursorTracking(
+        pointerKind,
+        isTrackpadPan,
+        panZoomType,
+        pointerChange,
+        signalKind,
+        pointerId,
+        viewToScreenCoords);
+  }
+
+  private static boolean areCoordsFinite(float[] coords) {
+    return Float.isFinite(coords[0]) && Float.isFinite(coords[1]);
+  }
+
+  private static boolean areTransformedCoordsFinite(
+      MotionEvent event, int pointerIndex, Matrix transformMatrix) {
+    float x = event.getX(pointerIndex);
+    float y = event.getY(pointerIndex);
+    if (transformMatrix == IDENTITY_TRANSFORM) {
+      return Float.isFinite(x) && Float.isFinite(y);
+    }
+    float[] coords = {x, y};
+    transformMatrix.mapPoints(coords);
+    return areCoordsFinite(coords);
+  }
+
+  private boolean willStartOrContinueTrackpadPan(
+      MotionEvent event, int pointerChange, int pointerId) {
+    if (mouseState.ongoingPans.containsKey(pointerId)) {
+      return true;
+    }
+    long buttons = event.getButtonState() & MOUSE_BUTTON_MASK;
+    return buttons == 0
+        && event.getSource() == InputDevice.SOURCE_MOUSE
+        && pointerChange == PointerChange.DOWN;
+  }
+
+  private List<Map.Entry<Integer, float[]>> collectIdleOtherMouseCursors(int excludedDeviceId) {
+    List<Map.Entry<Integer, float[]>> stale = null;
+    for (Map.Entry<Integer, float[]> entry : mouseState.activeMouseCursors.entrySet()) {
+      int deviceId = entry.getKey();
+      if (deviceId != excludedDeviceId
+          && !mouseState.activeDownMouseDevices.contains(deviceId)
+          && !mouseState.ongoingPans.containsKey(deviceId)) {
+        if (stale == null) {
+          stale = new ArrayList<>();
+        }
+        stale.add(entry);
+      }
+    }
+    return stale != null ? stale : Collections.emptyList();
+  }
+
+  private List<Map.Entry<Integer, float[]>> collectIdleOtherMouseCursors(
+      Set<Integer> incomingMouseDevices) {
+    List<Map.Entry<Integer, float[]>> stale = null;
+    for (Map.Entry<Integer, float[]> entry : mouseState.activeMouseCursors.entrySet()) {
+      int deviceId = entry.getKey();
+      if (!incomingMouseDevices.contains(deviceId)
+          && !mouseState.activeDownMouseDevices.contains(deviceId)
+          && !mouseState.ongoingPans.containsKey(deviceId)) {
+        if (stale == null) {
+          stale = new ArrayList<>();
+        }
+        stale.add(entry);
+      }
+    }
+    return stale != null ? stale : Collections.emptyList();
+  }
+
+  @VisibleForTesting
+  List<Map.Entry<Integer, float[]>> collectStaleMouseCursorsForGenericMotionEvent(
+      MotionEvent event, int actionIndex, int pointerChange) {
+    if (mouseState.activeMouseCursors.isEmpty()
+        || pointerChange == -1
+        || pointerChange == PointerChange.REMOVE) {
+      return Collections.emptyList();
+    }
+    int pointerKind = getPointerDeviceKind(event, actionIndex);
+    if (pointerKind != PointerDeviceKind.MOUSE) {
+      return Collections.emptyList();
+    }
+    int pointerId = uniquePointerIdByType(event, actionIndex, pointerKind);
+    if (mouseState.activeMouseCursors.size() == 1
+        && mouseState.activeMouseCursors.containsKey(pointerId)) {
+      return Collections.emptyList();
+    }
+    if (mouseState.ongoingPans.containsKey(pointerId)) {
+      return Collections.emptyList();
+    }
+    if (!Float.isFinite(event.getX(actionIndex)) || !Float.isFinite(event.getY(actionIndex))) {
+      return Collections.emptyList();
+    }
+    return collectIdleOtherMouseCursors(pointerId);
+  }
+
+  private List<Map.Entry<Integer, float[]>> collectStaleMouseCursorsForTouchEvent(
+      MotionEvent event,
+      int maskedAction,
+      int pointerChange,
+      boolean updateForSinglePointer,
+      boolean updateForMultiplePointers,
+      int originalPointerCount,
+      Matrix transformMatrix) {
+    if (mouseState.activeMouseCursors.isEmpty()
+        || pointerChange == -1
+        || pointerChange == PointerChange.REMOVE
+        || maskedAction == MotionEvent.ACTION_CANCEL) {
+      return Collections.emptyList();
+    }
+    boolean singlePointer =
+        updateForSinglePointer || updateForMultiplePointers || originalPointerCount == 1;
+    if (singlePointer) {
+      int p = (updateForSinglePointer || updateForMultiplePointers) ? event.getActionIndex() : 0;
+      int pointerKind = getPointerDeviceKind(event, p);
+      if (pointerKind != PointerDeviceKind.MOUSE) {
+        return Collections.emptyList();
+      }
+      int pointerId = uniquePointerIdByType(event, p, pointerKind);
+      if (mouseState.activeMouseCursors.size() == 1
+          && mouseState.activeMouseCursors.containsKey(pointerId)) {
+        return Collections.emptyList();
+      }
+      if (willStartOrContinueTrackpadPan(event, pointerChange, pointerId)) {
+        return Collections.emptyList();
+      }
+      // MOVE and UP are dropped downstream unless the pointer is currently down.
+      if ((pointerChange == PointerChange.MOVE || pointerChange == PointerChange.UP)
+          && !mouseState.activeDownMouseDevices.contains(pointerId)) {
+        return Collections.emptyList();
+      }
+      if (!areTransformedCoordsFinite(event, p, transformMatrix)) {
+        return Collections.emptyList();
+      }
+      return collectIdleOtherMouseCursors(pointerId);
+    }
+
+    Set<Integer> incomingMouseDevices = null;
+    for (int p = 0; p < originalPointerCount; p++) {
+      int pointerKind = getPointerDeviceKind(event, p);
+      if (pointerKind != PointerDeviceKind.MOUSE) {
+        continue;
+      }
+      int pointerId = uniquePointerIdByType(event, p, pointerKind);
+      if (willStartOrContinueTrackpadPan(event, pointerChange, pointerId)) {
+        continue;
+      }
+      // MOVE and UP are dropped downstream unless the pointer is currently down.
+      if ((pointerChange == PointerChange.MOVE || pointerChange == PointerChange.UP)
+          && !mouseState.activeDownMouseDevices.contains(pointerId)) {
+        continue;
+      }
+      if (!areTransformedCoordsFinite(event, p, transformMatrix)) {
+        continue;
+      }
+      if (incomingMouseDevices == null) {
+        incomingMouseDevices = new HashSet<>();
+      }
+      incomingMouseDevices.add(pointerId);
+    }
+    if (incomingMouseDevices == null) {
+      return Collections.emptyList();
+    }
+    return collectIdleOtherMouseCursors(incomingMouseDevices);
+  }
+
+  private List<Integer> collectCancelledOverlappingMouseDevices(
+      MotionEvent event, int maskedAction, int originalPointerCount) {
+    if (maskedAction != MotionEvent.ACTION_CANCEL || mouseState.activeMouseCursors.size() <= 1) {
+      return Collections.emptyList();
+    }
+    List<Integer> cancelled = null;
+    for (int p = 0; p < originalPointerCount; p++) {
+      int pointerKind = getPointerDeviceKind(event, p);
+      if (pointerKind != PointerDeviceKind.MOUSE) {
+        continue;
+      }
+      int pointerId = uniquePointerIdByType(event, p, pointerKind);
+      if (mouseState.ongoingPans.containsKey(pointerId)
+          || !mouseState.activeDownMouseDevices.contains(pointerId)
+          || !mouseState.activeMouseCursors.containsKey(pointerId)) {
+        continue;
+      }
+      if (cancelled == null) {
+        cancelled = new ArrayList<>();
+      }
+      if (!cancelled.contains(pointerId)) {
+        cancelled.add(pointerId);
+      }
+    }
+    if (cancelled == null || mouseState.activeMouseCursors.size() <= cancelled.size()) {
+      return Collections.emptyList();
+    }
+    return cancelled;
+  }
+
+  private void removeStaleMouseCursors(
+      List<Map.Entry<Integer, float[]>> staleMouseCursors,
+      long eventTimeMilliseconds,
+      ByteBuffer packet) {
+    if (staleMouseCursors.isEmpty()) {
+      return;
+    }
+    long timeStamp = eventTimeMilliseconds * 1000;
+    for (int i = 0; i < staleMouseCursors.size(); i++) {
+      Map.Entry<Integer, float[]> entry = staleMouseCursors.get(i);
+      int deviceId = entry.getKey();
+      float[] coords = entry.getValue();
+      mouseState.activeMouseCursors.remove(deviceId);
+      addSynthesizedMouseRemove(deviceId, coords[0], coords[1], timeStamp, packet);
+    }
+  }
+
+  private void addSynthesizedMouseRemove(
+      int pointerId, float physicalX, float physicalY, long timeStamp, ByteBuffer packet) {
+    packet.putLong(0); // motionEventId
+    packet.putLong(timeStamp); // time_stamp
+    packet.putLong(PointerChange.REMOVE); // change
+    packet.putLong(PointerDeviceKind.MOUSE); // kind
+    packet.putLong(PointerSignalKind.NONE); // signal_kind
+    packet.putLong(pointerId); // device
+    packet.putLong(0); // pointer_identifier
+    packet.putDouble(physicalX); // physical_x
+    packet.putDouble(physicalY); // physical_y
+    packet.putDouble(0.0); // physical_delta_x
+    packet.putDouble(0.0); // physical_delta_y
+    packet.putLong(0); // buttons
+    packet.putLong(0); // obscured
+    packet.putLong(1); // synthesized
+    packet.putDouble(0.0); // pressure
+    packet.putDouble(0.0); // pressure_min
+    packet.putDouble(1.0); // pressure_max
+    packet.putDouble(0.0); // distance
+    packet.putDouble(0.0); // distance_max
+    packet.putDouble(0.0); // size
+    packet.putDouble(0.0); // radius_major
+    packet.putDouble(0.0); // radius_minor
+    packet.putDouble(0.0); // radius_min
+    packet.putDouble(0.0); // radius_max
+    packet.putDouble(0.0); // orientation
+    packet.putDouble(0.0); // tilt
+    packet.putLong(0); // platformData
+    packet.putDouble(0.0); // scroll_delta_x
+    packet.putDouble(0.0); // scroll_delta_y
+    packet.putDouble(0.0); // pan_x
+    packet.putDouble(0.0); // pan_y
+    packet.putDouble(0.0); // pan_delta_x
+    packet.putDouble(0.0); // pan_delta_y
+    packet.putDouble(1.0); // scale
+    packet.putDouble(0.0); // rotation
+    packet.putLong(IMPLICIT_VIEW_ID); // view_id
+  }
+
+  private void updateCursorCoords(int pointerId, float x, float y) {
+    float[] existing = mouseState.activeMouseCursors.get(pointerId);
+    if (existing != null) {
+      existing[0] = x;
+      existing[1] = y;
+    } else {
+      mouseState.activeMouseCursors.put(pointerId, new float[] {x, y});
+    }
+  }
+
+  @VisibleForTesting
+  void updateMouseCursorTracking(
+      int pointerKind,
+      boolean isTrackpadPan,
+      int panZoomType,
+      int pointerChange,
+      int signalKind,
+      int pointerId,
+      float[] viewToScreenCoords) {
+    if (pointerKind != PointerDeviceKind.MOUSE) {
+      return;
+    }
+    if (pointerChange == PointerChange.REMOVE) {
+      mouseState.activeDownMouseDevices.remove(pointerId);
+      mouseState.activeMouseCursors.remove(pointerId);
+      return;
+    }
+    boolean coordsFinite = areCoordsFinite(viewToScreenCoords);
+    if (isTrackpadPan) {
+      if (panZoomType == PointerChange.PAN_ZOOM_START
+          && mouseState.activeMouseCursors.containsKey(pointerId)
+          && coordsFinite) {
+        updateCursorCoords(pointerId, viewToScreenCoords[0], viewToScreenCoords[1]);
+      }
+      return;
+    }
+    if (pointerChange == PointerChange.DOWN) {
+      if (coordsFinite) {
+        mouseState.activeDownMouseDevices.add(pointerId);
+        updateCursorCoords(pointerId, viewToScreenCoords[0], viewToScreenCoords[1]);
+      }
+    } else if (pointerChange == PointerChange.HOVER) {
+      if (signalKind == PointerSignalKind.NONE) {
+        mouseState.activeDownMouseDevices.remove(pointerId);
+      }
+      if (coordsFinite) {
+        updateCursorCoords(pointerId, viewToScreenCoords[0], viewToScreenCoords[1]);
+      }
+    } else if (pointerChange == PointerChange.UP || pointerChange == PointerChange.CANCEL) {
+      boolean wasDown = mouseState.activeDownMouseDevices.remove(pointerId);
+      if (coordsFinite && wasDown && mouseState.activeMouseCursors.containsKey(pointerId)) {
+        updateCursorCoords(pointerId, viewToScreenCoords[0], viewToScreenCoords[1]);
+      }
+    } else if (pointerChange == PointerChange.MOVE) {
+      if (coordsFinite
+          && mouseState.activeDownMouseDevices.contains(pointerId)
+          && mouseState.activeMouseCursors.containsKey(pointerId)) {
+        updateCursorCoords(pointerId, viewToScreenCoords[0], viewToScreenCoords[1]);
+      }
     }
   }
 
@@ -563,6 +1035,45 @@ public class AndroidTouchProcessor {
       return PointerChange.PAN_ZOOM_END;
     }
     return -1;
+  }
+
+  private static boolean isTouchpadPointer(@NonNull MotionEvent event, int pointerIndex) {
+    return event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_FINGER
+        && event.isFromSource(InputDevice.SOURCE_MOUSE);
+  }
+
+  private static boolean isTouchpadGestureClassification(@NonNull MotionEvent event) {
+    if (Build.VERSION.SDK_INT < API_LEVELS.API_34) {
+      return false;
+    }
+    return isTouchpadGestureClassificationAbove34(event);
+  }
+
+  @RequiresApi(API_LEVELS.API_34)
+  private static boolean isTouchpadGestureClassificationAbove34(@NonNull MotionEvent event) {
+    int classification = event.getClassification();
+    return classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE
+        || classification == MotionEvent.CLASSIFICATION_PINCH;
+  }
+
+  private static boolean isHoverOrScrollAction(int maskedAction) {
+    return maskedAction == MotionEvent.ACTION_HOVER_MOVE
+        || maskedAction == MotionEvent.ACTION_HOVER_ENTER
+        || maskedAction == MotionEvent.ACTION_HOVER_EXIT
+        || maskedAction == MotionEvent.ACTION_SCROLL;
+  }
+
+  @PointerDeviceKind
+  private int getPointerDeviceKind(@NonNull MotionEvent event, int pointerIndex) {
+    int toolType = event.getToolType(pointerIndex);
+    if (isTouchpadPointer(event, pointerIndex)) {
+      int maskedAction = event.getActionMasked();
+      if (isHoverOrScrollAction(maskedAction)
+          || mouseState.activeTouchpadMousePointers.contains(event.getPointerId(pointerIndex))) {
+        return PointerDeviceKind.MOUSE;
+      }
+    }
+    return getPointerDeviceTypeForToolType(toolType);
   }
 
   @PointerDeviceKind

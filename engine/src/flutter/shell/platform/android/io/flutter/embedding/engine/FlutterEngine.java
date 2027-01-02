@@ -13,6 +13,7 @@ import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import io.flutter.FlutterInjector;
 import io.flutter.Log;
+import io.flutter.embedding.android.AndroidTouchProcessor;
 import io.flutter.embedding.engine.dart.DartExecutor;
 import io.flutter.embedding.engine.dart.DartExecutor.DartEntrypoint;
 import io.flutter.embedding.engine.deferredcomponents.DeferredComponentManager;
@@ -146,6 +147,7 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
             lifecycleListener.onPreEngineRestart();
           }
 
+          AndroidTouchProcessor.clearStateForRenderer(renderer);
           platformViewsController.onPreEngineRestart();
           platformViewsController2.onPreEngineRestart();
           restorationChannel.clearData();
