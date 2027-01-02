@@ -10,6 +10,7 @@ import static org.mockito.Mockito.*;
 import static org.robolectric.shadows.ShadowLooper.shadowMainLooper;
 
 import android.app.Presentation;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.MutableContextWrapper;
 import android.content.res.AssetManager;
@@ -1136,6 +1137,95 @@ public class PlatformViewsControllerTest {
     assertEquals(1, ShadowFlutterJNI.getResponses().size());
 
     assertFalse(platformViewsController.initializePlatformViewIfNeeded(platformViewId));
+  }
+
+  private VirtualDisplayController createVirtualDisplay(PlatformViewRenderTarget target) {
+    Context context = ApplicationProvider.getApplicationContext();
+    when(target.getWidth()).thenReturn(320);
+    when(target.getHeight()).thenReturn(240);
+    Surface surface = mock(Surface.class);
+    when(surface.isValid()).thenReturn(true);
+    when(target.getSurface()).thenReturn(surface);
+    return VirtualDisplayController.create(
+        context,
+        new AccessibilityEventsDelegate(),
+        new CountingPlatformView(context),
+        target,
+        320,
+        240,
+        0,
+        null,
+        null);
+  }
+
+  @Test
+  @Config(sdk = 34, shadows = ShadowPresentation.class)
+  public void onResume_recreatesVirtualDisplayAfterFlutterViewHandoffOnAndroid14() {
+    checkRecreatedAfterHandoff(/* impeller= */ true);
+  }
+
+  @Test
+  @Config(sdk = 35, shadows = ShadowPresentation.class)
+  public void onResume_recreatesVirtualDisplayAfterFlutterViewHandoffOnSkia() {
+    checkRecreatedAfterHandoff(/* impeller= */ false);
+  }
+
+  private void checkRecreatedAfterHandoff(boolean impeller) {
+    Context context = ApplicationProvider.getApplicationContext();
+    PlatformViewsController platformViews = new PlatformViewsController();
+    FlutterJNI jni = mock(FlutterJNI.class);
+    when(jni.getIsImpellerEnabled()).thenReturn(impeller);
+    platformViews.setFlutterJNI(jni);
+    VirtualDisplayController controller =
+        createVirtualDisplay(mock(PlatformViewRenderTarget.class));
+    platformViews.vdControllers.put(0, controller);
+    try {
+      SingleViewPresentation original = controller.presentation;
+      platformViews.attachToView(new FlutterView(context));
+      platformViews.detachFromView();
+      platformViews.attachToView(new FlutterView(context));
+      // A cached engine can lose the texture's last frame without a trim or a new Surface.
+      platformViews.onResume();
+      assertNotSame(original, controller.presentation);
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  @Test
+  @Config(
+      sdk = {35, 37},
+      shadows = ShadowPresentation.class)
+  @SuppressWarnings("deprecation") // TRIM_MEMORY_BACKGROUND and TRIM_MEMORY_UI_HIDDEN.
+  public void onResume_keepsVirtualDisplayUnlessSurfaceWasClearedOrReplaced() {
+    PlatformViewRenderTarget target = mock(PlatformViewRenderTarget.class);
+    VirtualDisplayController controller = createVirtualDisplay(target);
+    PlatformViewsController platformViews = new PlatformViewsController();
+    FlutterJNI jni = mock(FlutterJNI.class);
+    when(jni.getIsImpellerEnabled()).thenReturn(true);
+    platformViews.setFlutterJNI(jni);
+    platformViews.vdControllers.put(0, controller);
+    try {
+      SingleViewPresentation original = controller.presentation;
+      platformViews.onResume();
+      assertSame(original, controller.presentation);
+
+      Surface replacement = mock(Surface.class);
+      when(replacement.isValid()).thenReturn(true);
+      when(target.getSurface()).thenReturn(replacement);
+      platformViews.onResume();
+      SingleViewPresentation restored = controller.presentation;
+      assertNotSame(original, restored);
+      platformViews.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+      platformViews.onResume();
+      assertSame(restored, controller.presentation);
+
+      platformViews.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+      platformViews.onResume();
+      assertNotSame(restored, controller.presentation);
+    } finally {
+      controller.dispose();
+    }
   }
 
   @Test
