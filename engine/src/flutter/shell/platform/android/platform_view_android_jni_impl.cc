@@ -28,6 +28,7 @@
 #include "flutter/shell/platform/android/flutter_main.h"
 #include "flutter/shell/platform/android/jni/platform_view_android_jni.h"
 #include "flutter/shell/platform/android/platform_view_android.h"
+#include "flutter/shell/platform/android/surface/platform_view_underlays.h"
 
 #define ANDROID_SHELL_HOLDER \
   (reinterpret_cast<AndroidShellHolder*>(shell_holder))
@@ -421,6 +422,24 @@ static bool IsSurfaceControlEnabled(JNIEnv* env,
                                     jobject jcaller,
                                     jlong shell_holder) {
   return ANDROID_SHELL_HOLDER->IsSurfaceControlEnabled();
+}
+
+// EXPERIMENTAL ("Pattern U"): see |PlatformViewUnderlays|.
+static jboolean IsPlatformViewUnderlayEnabled(JNIEnv* env, jobject jcaller) {
+  return PlatformViewUnderlays::IsEnabled();
+}
+
+static void RegisterPlatformViewUnderlay(JNIEnv* env,
+                                         jobject jcaller,
+                                         jint view_id,
+                                         jobject surface_control) {
+  PlatformViewUnderlays::GetInstance().Register(env, view_id, surface_control);
+}
+
+static void UnregisterPlatformViewUnderlay(JNIEnv* env,
+                                           jobject jcaller,
+                                           jint view_id) {
+  PlatformViewUnderlays::GetInstance().Unregister(view_id);
 }
 
 static jobject GetBitmap(JNIEnv* env, jobject jcaller, jlong shell_holder) {
@@ -933,6 +952,21 @@ bool RegisterApi(JNIEnv* env) {
           .name = "nativeIsSurfaceControlEnabled",
           .signature = "(J)Z",
           .fnPtr = reinterpret_cast<void*>(&IsSurfaceControlEnabled),
+      },
+      {
+          .name = "nativeIsPlatformViewUnderlayEnabled",
+          .signature = "()Z",
+          .fnPtr = reinterpret_cast<void*>(&IsPlatformViewUnderlayEnabled),
+      },
+      {
+          .name = "nativeRegisterPlatformViewUnderlay",
+          .signature = "(ILandroid/view/SurfaceControl;)V",
+          .fnPtr = reinterpret_cast<void*>(&RegisterPlatformViewUnderlay),
+      },
+      {
+          .name = "nativeUnregisterPlatformViewUnderlay",
+          .signature = "(I)V",
+          .fnPtr = reinterpret_cast<void*>(&UnregisterPlatformViewUnderlay),
       }};
 
   if (env->RegisterNatives(g_flutter_jni_class->obj(), flutter_jni_methods,

@@ -122,6 +122,15 @@ public class FlutterView extends FrameLayout
 
   // Internal view hierarchy references.
   @Nullable private FlutterSurfaceView flutterSurfaceView;
+
+  /**
+   * The {@link FlutterSurfaceView} this view renders to, if any. Used by the experimental platform
+   * view underlay mode to parent platform view surfaces underneath the Flutter surface.
+   */
+  @Nullable
+  public FlutterSurfaceView getFlutterSurfaceView() {
+    return flutterSurfaceView;
+  }
   @Nullable private FlutterTextureView flutterTextureView;
   @Nullable private FlutterImageView flutterImageView;
 

@@ -11,6 +11,7 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Region;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -28,6 +29,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityEvent;
 import android.widget.FrameLayout;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -79,6 +81,12 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
 
   private final SparseArray<PlatformView> platformViews;
   private final SparseArray<FlutterMutatorView> platformViewParent;
+
+  // EXPERIMENTAL ("Pattern U"): platform views presented in their own SurfaceControl underneath the
+  // Flutter surface. See PlatformViewUnderlayHost.
+  private final SparseArray<PlatformViewUnderlayHost> underlayHosts = new SparseArray<>();
+  @Nullable private Boolean underlaysEnabled;
+  private boolean underlayInputRegionUpdateScheduled = false;
   private final MotionEventTracker motionEventTracker;
 
   // Guarded by transactionLock: the raster thread appends to pendingRasterTransactions during a
@@ -316,6 +324,11 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       final FlutterMutatorView view = platformViewParent.valueAt(index);
       flutterView.addView(view);
     }
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+      for (int index = 0; index < underlayHosts.size(); index++) {
+        underlayHosts.valueAt(index).attachToFlutterView(flutterView);
+      }
+    }
     // Notify platform views that they are now attached to a FlutterView.
     for (int index = 0; index < platformViews.size(); index++) {
       final PlatformView view = platformViews.valueAt(index);
@@ -338,6 +351,14 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     }
 
     destroyOverlaySurface();
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+      for (int index = 0; index < underlayHosts.size(); index++) {
+        underlayHosts.valueAt(index).detachFromFlutterView();
+      }
+      if (underlayHosts.size() > 0 && flutterView.getRootSurfaceControl() != null) {
+        flutterView.getRootSurfaceControl().setTouchableRegion(null);
+      }
+    }
     flutterView = null;
 
     if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
@@ -599,6 +620,10 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       int viewWidth,
       int viewHeight,
       @NonNull FlutterMutatorsStack mutatorsStack) {
+    if (useUnderlays()) {
+      displayUnderlay(viewId, x, y, viewWidth, viewHeight);
+      return;
+    }
     flushCompletedTraversalIfNeeded();
     if (frameStagedForTraversal) {
       pendingViewOps.add(
@@ -759,6 +784,14 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
   }
 
   public void hidePlatformView(int viewId) {
+    if (useUnderlays()) {
+      final PlatformViewUnderlayHost host = underlayHosts.get(viewId);
+      if (host != null) {
+        host.hide();
+        scheduleUnderlayInputRegionUpdate();
+      }
+      return;
+    }
     if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
       flushCompletedTraversalIfNeeded();
     }
@@ -1186,6 +1219,117 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     return flutterJNI.IsSurfaceControlEnabled();
   }
 
+  //// Experimental platform view underlays ("Pattern U") ///////
+
+  private boolean useUnderlays() {
+    if (underlaysEnabled == null) {
+      if (flutterJNI == null) {
+        return false;
+      }
+      underlaysEnabled =
+          Build.VERSION.SDK_INT >= API_LEVELS.API_34 && flutterJNI.isPlatformViewUnderlayEnabled();
+    }
+    return underlaysEnabled;
+  }
+
+  private final PlatformViewUnderlayHost.Delegate underlayDelegate =
+      new PlatformViewUnderlayHost.Delegate() {
+        @Override
+        public void onFocusChanged(int viewId, boolean hasFocus) {
+          if (hasFocus) {
+            if (platformViewsChannel != null) {
+              platformViewsChannel.invokeViewFocused(viewId);
+            }
+          } else if (textInputPlugin != null) {
+            textInputPlugin.clearPlatformViewClient(viewId);
+          }
+        }
+
+        @Override
+        public boolean requestSendAccessibilityEvent(
+            @NonNull View embeddedView,
+            @NonNull View eventOrigin,
+            @NonNull AccessibilityEvent event) {
+          return accessibilityEventsDelegate.requestSendAccessibilityEvent(
+              embeddedView, eventOrigin, event);
+        }
+      };
+
+  @RequiresApi(API_LEVELS.API_34)
+  private void displayUnderlay(int viewId, int x, int y, int viewWidth, int viewHeight) {
+    final PlatformView platformView = platformViews.get(viewId);
+    if (platformView == null || flutterView == null || androidTouchProcessor == null) {
+      return;
+    }
+    PlatformViewUnderlayHost host = underlayHosts.get(viewId);
+    if (host == null) {
+      final View embeddedView = platformView.getView();
+      if (embeddedView == null) {
+        throw new IllegalStateException(
+            "PlatformView#getView() returned null, but an Android view reference was expected.");
+      }
+      if (embeddedView.getParent() != null) {
+        throw new IllegalStateException(
+            "The Android view returned from PlatformView#getView() was already added to a parent"
+                + " view.");
+      }
+      // See initializePlatformViewIfNeeded() for why accessibility starts out disabled.
+      embeddedView.setImportantForAccessibility(
+          View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+      host =
+          new PlatformViewUnderlayHost(
+              viewId, embeddedView, androidTouchProcessor, flutterJNI, underlayDelegate);
+      underlayHosts.put(viewId, host);
+    }
+    host.display(flutterView, x, y, viewWidth, viewHeight);
+    scheduleUnderlayInputRegionUpdate();
+  }
+
+  /**
+   * Routes touches that land on a platform view to the platform view's own window, by removing its
+   * rectangle from the Activity window's touchable region.
+   *
+   * <p>The platform view's window sits below the Activity's window, which would otherwise receive
+   * every touch. Routing natively matters for focus rather than for dispatch (the platform view's
+   * root still offers every touch to Flutter first): the system gives window focus, and with it
+   * the input method, to the window a touch lands in.
+   */
+  private void scheduleUnderlayInputRegionUpdate() {
+    if (underlayInputRegionUpdateScheduled || flutterView == null) {
+      return;
+    }
+    underlayInputRegionUpdateScheduled = true;
+    flutterView.post(this::updateUnderlayInputRegion);
+  }
+
+  private void updateUnderlayInputRegion() {
+    underlayInputRegionUpdateScheduled = false;
+    if (flutterView == null || Build.VERSION.SDK_INT < API_LEVELS.API_34) {
+      return;
+    }
+    final AttachedSurfaceControl rootSurfaceControl = flutterView.getRootSurfaceControl();
+    if (rootSurfaceControl == null) {
+      return;
+    }
+    final View rootView = flutterView.getRootView();
+    final int[] flutterViewInWindow = new int[2];
+    flutterView.getLocationInWindow(flutterViewInWindow);
+    Region touchable = null;
+    for (int index = 0; index < underlayHosts.size(); index++) {
+      final Rect rect = underlayHosts.valueAt(index).getVisibleRect();
+      if (rect == null) {
+        continue;
+      }
+      if (touchable == null) {
+        touchable = new Region(0, 0, rootView.getWidth(), rootView.getHeight());
+      }
+      rect.offset(flutterViewInWindow[0], flutterViewInWindow[1]);
+      touchable.op(rect, Region.Op.DIFFERENCE);
+    }
+    // A null region restores the default (the whole window).
+    rootSurfaceControl.setTouchableRegion(touchable);
+  }
+
   //// Message Handler ///////
 
   final PlatformViewsChannel2.PlatformViewsHandler channelHandler =
@@ -1215,6 +1359,12 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
             }
           }
           platformViews.remove(viewId);
+          final PlatformViewUnderlayHost underlayHost = underlayHosts.get(viewId);
+          if (underlayHost != null && Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+            underlayHost.release();
+            underlayHosts.remove(viewId);
+            scheduleUnderlayInputRegionUpdate();
+          }
           try {
             platformView.dispose();
           } catch (RuntimeException exception) {
@@ -1294,6 +1444,10 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
           final FlutterMutatorView parentView = platformViewParent.get(viewId);
           if (parentView != null) {
             parentView.onFlutterWonGesture(event.getDownTime());
+          }
+          final PlatformViewUnderlayHost underlayHost = underlayHosts.get(viewId);
+          if (underlayHost != null && Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+            underlayHost.onFlutterWonGesture(event.getDownTime());
           }
         }
 

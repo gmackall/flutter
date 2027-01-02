@@ -162,6 +162,24 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   // Whether the layer tree in the current frame has platform layers.
   bool FrameHasPlatformLayers();
 
+  // EXPERIMENTAL ("Pattern U"): presents the frame as one hole-punched Flutter
+  // surface with the platform views positioned underneath it in the same
+  // transaction. See |PlatformViewUnderlays|.
+  void SubmitFlutterViewWithUnderlays(std::unique_ptr<SurfaceFrame> frame);
+
+  // The platform view geometry last sent to the platform thread in underlay
+  // mode, so that only changes are forwarded.
+  struct UnderlayGeometry {
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t view_width = 0;
+    int32_t view_height = 0;
+    bool operator==(const UnderlayGeometry& other) const = default;
+  };
+  std::unordered_map<int64_t, UnderlayGeometry> underlay_geometry_;
+
   // Shows the overlay layer if it is currently hidden.
   static void ShowOverlayLayerIfNeeded(PlatformViewAndroidJNI* jni_facade,
                                        OverlayLayerState* state);

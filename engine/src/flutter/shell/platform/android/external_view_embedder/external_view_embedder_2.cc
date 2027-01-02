@@ -4,6 +4,7 @@
 
 #include "flutter/shell/platform/android/external_view_embedder/external_view_embedder_2.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "display_list/dl_color.h"
@@ -11,6 +12,7 @@
 #include "flutter/fml/logging.h"
 #include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/fml/trace_event.h"
+#include "flutter/shell/platform/android/surface/platform_view_underlays.h"
 #include "fml/make_copyable.h"
 
 namespace flutter {
@@ -31,6 +33,84 @@ namespace {
 // See https://github.com/flutter/flutter/issues/189834.
 int32_t ToPhysicalPixels(DlScalar size_points, double device_pixel_ratio) {
   return static_cast<int32_t>(std::round(size_points * device_pixel_ratio));
+}
+
+// Erases the part of the Flutter frame that the platform view shows through.
+//
+// The platform view is composited by the system *underneath* the Flutter
+// surface, so everything Flutter needs from the mutator stack is expressed by
+// the shape and opacity of this hole: clips (of any shape, antialiased) remove
+// coverage, and opacity leaves `1 - opacity` of the Flutter content that was
+// painted below the platform view. For an opaque platform view this is exactly
+// `flutter_above OVER (platform_view * opacity OVER flutter_below)`.
+void PunchPlatformViewHole(DlCanvas* canvas,
+                           const EmbeddedViewParams& params,
+                           const DlIRect& snapped_view_rect) {
+  DlAutoCanvasRestore save(canvas, /*do_save=*/true);
+  DlScalar opacity = 1.0f;
+  // The accumulated transform of the mutators applied so far.
+  DlMatrix transform;
+  const MutatorsStack& mutators = params.mutatorsStack();
+  for (auto it = mutators.Begin(); it != mutators.End(); ++it) {
+    const Mutator& mutator = **it;
+    switch (mutator.GetType()) {
+      case MutatorType::kClipRect:
+        if (transform.IsAligned2D()) {
+          // The platform view's surface can only sit on whole pixels, so an
+          // antialiased rect clip that lands mid-pixel (typically the platform
+          // view's own bounds at a fractional scroll offset) would leave a
+          // partially punched row or column along its edge. Snap such clips to
+          // the same pixel grid the surface is rounded onto.
+          const DlIRect device_clip = DlIRect::Round(
+              mutator.GetRect().TransformAndClipBounds(transform));
+          canvas->TransformReset();
+          canvas->ClipRect(DlRect::Make(device_clip), DlClipOp::kIntersect,
+                           /*is_aa=*/false);
+          canvas->Transform(transform);
+        } else {
+          canvas->ClipRect(mutator.GetRect(), DlClipOp::kIntersect,
+                           /*is_aa=*/true);
+        }
+        break;
+      case MutatorType::kClipRRect:
+        canvas->ClipRoundRect(mutator.GetRRect(), DlClipOp::kIntersect,
+                              /*is_aa=*/true);
+        break;
+      case MutatorType::kClipRSE:
+        canvas->ClipRoundSuperellipse(mutator.GetRSE(), DlClipOp::kIntersect,
+                                      /*is_aa=*/true);
+        break;
+      case MutatorType::kClipPath:
+        canvas->ClipPath(mutator.GetPath(), DlClipOp::kIntersect,
+                         /*is_aa=*/true);
+        break;
+      case MutatorType::kTransform:
+        canvas->Transform(mutator.GetMatrix());
+        transform = transform * mutator.GetMatrix();
+        break;
+      case MutatorType::kOpacity:
+        opacity *= mutator.GetAlphaFloat();
+        break;
+      case MutatorType::kBackdropFilter:
+      case MutatorType::kBackdropClipRect:
+      case MutatorType::kBackdropClipRRect:
+      case MutatorType::kBackdropClipRSuperellipse:
+      case MutatorType::kBackdropClipPath:
+        break;
+    }
+  }
+  const bool axis_aligned = transform.IsAligned2D();
+  DlPaint paint;
+  paint.setBlendMode(DlBlendMode::kDstOut);
+  paint.setColor(DlColor::kBlack().withAlphaF(opacity));
+  if (axis_aligned) {
+    // The SurfaceControl can only be placed on whole pixels. Punch exactly
+    // the pixels it covers so no seam can open up along its edges.
+    canvas->TransformReset();
+    canvas->DrawRect(DlRect::Make(snapped_view_rect), paint);
+  } else {
+    canvas->DrawRect(DlRect::MakeSize(params.sizePoints()), paint);
+  }
 }
 
 }  // namespace
@@ -93,7 +173,18 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
     std::unique_ptr<SurfaceFrame> frame) {
   TRACE_EVENT0("flutter", "AndroidExternalViewEmbedder2::SubmitFlutterView");
 
+  const bool use_underlays = PlatformViewUnderlays::IsEnabled();
+  if (use_underlays && FrameHasPlatformLayers()) {
+    SubmitFlutterViewWithUnderlays(std::move(frame));
+    return;
+  }
+
   if (!FrameHasPlatformLayers()) {
+    if (use_underlays) {
+      // Hide every underlay in the transaction that presents this frame.
+      PlatformViewUnderlays::GetInstance().SetFramePlacements({});
+      underlay_geometry_.clear();
+    }
     frame->Submit();
     jni_facade_->sealFrameTransactions();
     // This task must not use `this`: the embedder may be destroyed before the
@@ -232,6 +323,103 @@ void AndroidExternalViewEmbedder2::SubmitFlutterView(
   views_visible_last_frame_.clear();
   views_visible_last_frame_.insert(composition_order_.begin(),
                                    composition_order_.end());
+}
+
+void AndroidExternalViewEmbedder2::SubmitFlutterViewWithUnderlays(
+    std::unique_ptr<SurfaceFrame> frame) {
+  TRACE_EVENT0("flutter",
+               "AndroidExternalViewEmbedder2::SubmitFlutterViewWithUnderlays");
+  PlatformViewUnderlays& underlays = PlatformViewUnderlays::GetInstance();
+  DlCanvas* canvas = frame->Canvas();
+
+  struct Notification {
+    int64_t view_id;
+    UnderlayGeometry geometry;
+    MutatorsStack mutators;
+  };
+  std::vector<Notification> notifications;
+  std::vector<PlatformViewUnderlays::Placement> placements;
+  placements.reserve(composition_order_.size());
+
+  for (int64_t view_id : composition_order_) {
+    const EmbeddedViewParams& params = view_params_.at(view_id);
+    // Round, rather than truncate, onto the pixel grid. See `ToPhysicalPixels`.
+    const DlIRect view_rect = DlIRect::Round(params.finalBoundingRect());
+    const UnderlayGeometry geometry = {
+        .x = view_rect.GetX(),
+        .y = view_rect.GetY(),
+        .width = view_rect.GetWidth(),
+        .height = view_rect.GetHeight(),
+        .view_width =
+            ToPhysicalPixels(params.sizePoints().width, device_pixel_ratio_),
+        .view_height =
+            ToPhysicalPixels(params.sizePoints().height, device_pixel_ratio_),
+    };
+
+    // Until the platform view has produced a frame there is nothing to show
+    // through a hole, so Flutter keeps painting over it.
+    if (underlays.IsReady(view_id) && geometry.view_width > 0 &&
+        geometry.view_height > 0) {
+      PunchPlatformViewHole(canvas, params, view_rect);
+      placements.push_back({
+          .view_id = view_id,
+          .x = static_cast<float>(geometry.x),
+          .y = static_cast<float>(geometry.y),
+          .scale_x = static_cast<float>(geometry.width) / geometry.view_width,
+          .scale_y = static_cast<float>(geometry.height) / geometry.view_height,
+      });
+    }
+
+    // Everything Flutter painted above this platform view goes into the same
+    // frame, on top of the hole.
+    auto& slice = slices_.at(view_id);
+    slice->end_recording();
+    slice->render_into(canvas);
+
+    auto last = underlay_geometry_.find(view_id);
+    if (last == underlay_geometry_.end() || last->second != geometry) {
+      underlay_geometry_[view_id] = geometry;
+      notifications.push_back({view_id, geometry, params.mutatorsStack()});
+    }
+  }
+
+  // The swapchain asks for its transaction while the frame is submitted; the
+  // placements must be in place before that.
+  underlays.SetFramePlacements(std::move(placements));
+  frame->Submit();
+  jni_facade_->sealFrameTransactions();
+
+  std::vector<int64_t> hidden;
+  for (int64_t view_id : views_visible_last_frame_) {
+    if (std::find(composition_order_.begin(), composition_order_.end(),
+                  view_id) == composition_order_.end()) {
+      hidden.push_back(view_id);
+      underlay_geometry_.erase(view_id);
+    }
+  }
+  views_visible_last_frame_.clear();
+  views_visible_last_frame_.insert(composition_order_.begin(),
+                                   composition_order_.end());
+
+  if (notifications.empty() && hidden.empty()) {
+    return;
+  }
+  // Nothing on screen depends on this task: it only keeps the Java side's
+  // idea of the layout (size of the platform view's window, input routing,
+  // accessibility) up to date.
+  task_runners_.GetPlatformTaskRunner()->PostTask(fml::MakeCopyable(
+      [jni_facade = jni_facade_, notifications = std::move(notifications),
+       hidden = std::move(hidden)]() {
+        for (const Notification& n : notifications) {
+          jni_facade->onDisplayPlatformView2(
+              n.view_id, n.geometry.x, n.geometry.y, n.geometry.width,
+              n.geometry.height, n.geometry.view_width, n.geometry.view_height,
+              n.mutators);
+        }
+        for (int64_t view_id : hidden) {
+          jni_facade->hidePlatformView2(view_id);
+        }
+      }));
 }
 
 // |ExternalViewEmbedder|

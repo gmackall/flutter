@@ -14,6 +14,7 @@
 #include "flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h"
 #include "flutter/shell/gpu/gpu_surface_vulkan_impeller.h"
 #include "flutter/vulkan/vulkan_native_surface_android.h"
+#include "flutter/shell/platform/android/surface/platform_view_underlays.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h"
 #include "impeller/toolkit/android/surface_transaction.h"
 
@@ -87,6 +88,19 @@ bool AndroidSurfaceVKImpeller::SetNativeWindow(
 
   impeller::CreateTransactionCB cb = [jni_facade = jni_facade]() {
     FML_CHECK(jni_facade) << "JNI was nullptr";
+    if (PlatformViewUnderlays::IsEnabled()) {
+      // Experimental: platform views are underlays whose geometry rides in the
+      // transaction that presents this frame. The transaction is applied
+      // directly from the raster thread (once the swapchain has added the
+      // frame buffer) rather than being handed to Java.
+      if (ASurfaceTransaction* underlay_tx =
+              PlatformViewUnderlays::GetInstance().CreateFrameTransaction()) {
+        return impeller::android::SurfaceTransaction(
+            underlay_tx, [underlay_tx]() {
+              PlatformViewUnderlays::ApplyAndDelete(underlay_tx);
+            });
+      }
+    }
     std::function<void()> publish_callback;
     ASurfaceTransaction* tx = jni_facade->createTransaction(publish_callback);
     if (tx == nullptr) {

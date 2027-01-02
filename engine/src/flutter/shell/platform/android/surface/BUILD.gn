@@ -11,6 +11,8 @@ source_set("surface") {
     "android_surface.h",
     "deferred_root_surface.cc",
     "deferred_root_surface.h",
+    "platform_view_underlays.cc",
+    "platform_view_underlays.h",
     "snapshot_surface_producer.cc",
     "snapshot_surface_producer.h",
   ]

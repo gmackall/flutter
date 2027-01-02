@@ -1951,4 +1951,31 @@ public class FlutterJNI {
   }
 
   private native boolean nativeIsSurfaceControlEnabled(long nativeShellHolderId);
+
+  // ----- Start experimental platform view underlays ("Pattern U") -----
+
+  /**
+   * Whether platform views are presented in their own {@code SurfaceControl} underneath the Flutter
+   * surface. Experimental; switched on with {@code adb shell setprop debug.flutter.pv_underlay 1}.
+   */
+  public boolean isPlatformViewUnderlayEnabled() {
+    return nativeIsPlatformViewUnderlayEnabled();
+  }
+
+  /** Hands the {@code SurfaceControl} showing a platform view's contents to the raster thread. */
+  public void registerPlatformViewUnderlay(int viewId, @NonNull SurfaceControl surfaceControl) {
+    nativeRegisterPlatformViewUnderlay(viewId, surfaceControl);
+  }
+
+  public void unregisterPlatformViewUnderlay(int viewId) {
+    nativeUnregisterPlatformViewUnderlay(viewId);
+  }
+
+  private native boolean nativeIsPlatformViewUnderlayEnabled();
+
+  private native void nativeRegisterPlatformViewUnderlay(int viewId, SurfaceControl surfaceControl);
+
+  private native void nativeUnregisterPlatformViewUnderlay(int viewId);
+
+  // ----- End experimental platform view underlays -----
 }
