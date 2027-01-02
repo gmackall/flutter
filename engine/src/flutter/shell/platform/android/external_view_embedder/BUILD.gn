@@ -52,6 +52,7 @@ executable("android_external_view_embedder_unittests") {
   sources = [
     "../surface/deferred_root_surface_unittests.cc",
     "external_view_embedder_unittests.cc",
+    "pattern_f_classifier_unittests.cc",
     "surface_pool_unittests.cc",
   ]
 
