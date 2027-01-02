@@ -1062,14 +1062,9 @@ public class AccessibilityBridge extends AccessibilityNodeProvider {
           message.put("nodeId", semanticsNode.id);
           accessibilityChannel.channel.send(message);
 
+          // TalkBack reads the focused node's value. For adjustable nodes, reserve
+          // TYPE_VIEW_SELECTED for adjustments so focus isn't announced twice.
           sendAccessibilityEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
-
-          if (semanticsNode.hasAction(Action.INCREASE)
-              || semanticsNode.hasAction(Action.DECREASE)) {
-            // SeekBars only announce themselves after this event.
-            sendAccessibilityEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_SELECTED);
-          }
-
           return true;
         }
       case ACTION_SHOW_ON_SCREEN:
