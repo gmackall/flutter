@@ -466,8 +466,8 @@ public class FlutterRenderer implements TextureRegistry {
 
   // Keep a queue of ImageReaders.
   // Each ImageReader holds acquired Images.
-  // When we acquire the next image, close any ImageReaders that don't have any
-  // more pending images.
+  // When a newer ImageReader produces a frame, drop any unconsumed frames in older readers, and
+  // prune superseded older readers once they no longer hold the last dequeued image.
   @Keep
   final class ImageReaderSurfaceProducer
       implements TextureRegistry.SurfaceProducer,
@@ -546,6 +546,7 @@ public class FlutterRenderer implements TextureRegistry {
       public final ImageReader reader;
       private final ArrayDeque<PerImage> imageQueue = new ArrayDeque<>();
       private boolean closed = false;
+      private boolean hasProducedImage = false;
 
       public PerImageReader(ImageReader reader) {
         this.reader = reader;
@@ -574,6 +575,7 @@ public class FlutterRenderer implements TextureRegistry {
         if (closed) {
           return null;
         }
+        hasProducedImage = true;
         PerImage perImage = new PerImage(image, System.nanoTime());
         imageQueue.add(perImage);
         // If we fall too far behind we will skip some frames.
@@ -585,6 +587,16 @@ public class FlutterRenderer implements TextureRegistry {
           r.image.close();
         }
         return perImage;
+      }
+
+      void clearImageQueue() {
+        while (!imageQueue.isEmpty()) {
+          PerImage r = imageQueue.removeFirst();
+          if (VERBOSE_LOGS) {
+            Log.i(TAG, reader.hashCode() + " dropped stale image=" + r.image.hashCode());
+          }
+          r.image.close();
+        }
       }
 
       PerImage dequeueImage() {
@@ -636,18 +648,33 @@ public class FlutterRenderer implements TextureRegistry {
     }
 
     void pruneImageReaderQueue() {
-      boolean change = false;
-      // Prune nodes from the head of the ImageReader queue.
-      while (imageReaderQueue.size() > 1) {
-        PerImageReader r = imageReaderQueue.peekFirst();
-        if (r == null || !r.canPrune()) {
-          // No more ImageReaders can be pruned this round.
+      PerImageReader newestProduced = null;
+      Iterator<PerImageReader> descending = imageReaderQueue.descendingIterator();
+      while (descending.hasNext()) {
+        PerImageReader candidate = descending.next();
+        if (candidate.hasProducedImage) {
+          newestProduced = candidate;
           break;
         }
-        imageReaderQueue.removeFirst();
-        perImageReaders.remove(r.reader);
-        r.close();
-        change = true;
+      }
+      if (newestProduced == null) {
+        return;
+      }
+      boolean change = false;
+      // Only prune readers strictly older than the newest reader that has produced an image, so
+      // newer in-flight readers whose frames have not yet arrived are never closed prematurely.
+      Iterator<PerImageReader> it = imageReaderQueue.iterator();
+      while (it.hasNext()) {
+        PerImageReader r = it.next();
+        if (r == newestProduced) {
+          break;
+        }
+        if (r.canPrune()) {
+          it.remove();
+          perImageReaders.remove(r.reader);
+          r.close();
+          change = true;
+        }
       }
       if (change && VERBOSE_LOGS) {
         Log.i(TAG, "Pruned image reader queue length=" + imageReaderQueue.size());
@@ -657,12 +684,40 @@ public class FlutterRenderer implements TextureRegistry {
     void onImage(ImageReader reader, Image image) {
       PerImage queuedImage;
       synchronized (lock) {
-        PerImageReader perReader = getOrCreatePerImageReader(reader);
+        PerImageReader perReader = perImageReaders.get(reader);
+        if (released || perReader == null) {
+          // The producer was released or this reader was already pruned/closed; do not resurrect
+          // it or leak the acquired image.
+          image.close();
+          return;
+        }
+        // If a newer reader has already produced a frame, drop this late frame from the superseded
+        // older reader without queuing or scheduling a frame.
+        boolean seenPerReader = false;
+        for (PerImageReader candidate : imageReaderQueue) {
+          if (candidate == perReader) {
+            seenPerReader = true;
+          } else if (seenPerReader && candidate.hasProducedImage) {
+            image.close();
+            return;
+          }
+        }
         queuedImage = perReader.queueImage(image);
-      }
-      if (queuedImage == null) {
-        // We got a late image.
-        return;
+        if (queuedImage == null) {
+          // We got a late image on a closed reader; avoid leaking it.
+          image.close();
+          return;
+        }
+        // Once this reader has produced a frame, any unconsumed frames in strictly older readers
+        // are stale (e.g. from resizes while hidden under another route). Drop them and prune
+        // older readers that are no longer referenced by lastReaderDequeuedFrom.
+        for (PerImageReader older : imageReaderQueue) {
+          if (older == perReader) {
+            break;
+          }
+          older.clearImageQueue();
+        }
+        pruneImageReaderQueue();
       }
       if (VERBOSE_LOGS) {
         if (lastQueueTime != 0) {
