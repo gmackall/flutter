@@ -69,6 +69,7 @@ import io.flutter.plugin.editing.SpellCheckPlugin;
 import io.flutter.plugin.editing.TextInputPlugin;
 import io.flutter.plugin.localization.LocalizationPlugin;
 import io.flutter.plugin.mouse.MouseCursorPlugin;
+import io.flutter.plugin.platform.PatternFHostView;
 import io.flutter.plugin.platform.PlatformViewsController;
 import io.flutter.util.ViewUtils;
 import io.flutter.view.AccessibilityBridge;
@@ -122,6 +123,11 @@ public class FlutterView extends FrameLayout
 
   // Internal view hierarchy references.
   @Nullable private FlutterSurfaceView flutterSurfaceView;
+
+  @Nullable
+  public FlutterSurfaceView getFlutterSurfaceView() {
+    return flutterSurfaceView;
+  }
   @Nullable private FlutterTextureView flutterTextureView;
   @Nullable private FlutterImageView flutterImageView;
 
@@ -411,6 +417,9 @@ public class FlutterView extends FrameLayout
 
     if (flutterSurfaceView != null) {
       Log.v(TAG, "Internally using a FlutterSurfaceView.");
+      if (Build.VERSION.SDK_INT >= API_LEVELS.API_34 && PatternFHostView.isPatternFEnabled()) {
+        flutterSurfaceView.enablePatternFTranslucent();
+      }
       addView(flutterSurfaceView);
     } else if (flutterTextureView != null) {
       Log.v(TAG, "Internally using a FlutterTextureView.");
@@ -1189,6 +1198,11 @@ public class FlutterView extends FrameLayout
     this.flutterEngine = flutterEngine;
 
     // Instruct our FlutterRenderer that we are now its designated RenderSurface.
+    if (flutterSurfaceView != null
+        && Build.VERSION.SDK_INT >= API_LEVELS.API_34
+        && PatternFHostView.isPatternFEnabled()) {
+      flutterSurfaceView.enablePatternFTranslucent();
+    }
     FlutterRenderer flutterRenderer = this.flutterEngine.getRenderer();
     isFlutterUiDisplayed = flutterRenderer.isDisplayingFlutterUi();
     renderSurface.attachToRenderer(flutterRenderer);

@@ -4,6 +4,7 @@
 
 #include "flutter/fml/platform/android/jni_util.h"
 #include "flutter/shell/platform/android/android_image_generator.h"
+#include "flutter/shell/platform/android/external_view_embedder/pattern_f_registry.h"
 #include "flutter/shell/platform/android/flutter_main.h"
 #include "flutter/shell/platform/android/platform_view_android.h"
 #include "flutter/shell/platform/android/vsync_waiter_android.h"
@@ -31,6 +32,11 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
   // Register AndroidImageDecoder.
   result = flutter::AndroidImageGenerator::Register(env);
   FML_CHECK(result);
+
+  // Register experimental Pattern F host view (non-fatal if omitted from jar).
+  if (!flutter::PatternFRegistry::Register(env)) {
+    FML_LOG(WARNING) << "PatternFHostView JNI registration skipped.";
+  }
 
   return JNI_VERSION_1_4;
 }

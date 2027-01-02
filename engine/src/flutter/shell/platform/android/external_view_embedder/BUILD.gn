@@ -13,6 +13,10 @@ source_set("external_view_embedder") {
     "external_view_embedder_2.h",
     "external_view_embedder_wrapper.cc",
     "external_view_embedder_wrapper.h",
+    "pattern_f_classifier.cc",
+    "pattern_f_classifier.h",
+    "pattern_f_registry.cc",
+    "pattern_f_registry.h",
     "surface_pool.cc",
     "surface_pool.h",
   ]
@@ -23,6 +27,7 @@ source_set("external_view_embedder") {
     "//flutter/common",
     "//flutter/flow",
     "//flutter/fml",
+    "//flutter/impeller/display_list",
     "//flutter/impeller/renderer/backend/vulkan",
     "//flutter/shell/platform/android/context",
     "//flutter/shell/platform/android/jni",
@@ -31,6 +36,10 @@ source_set("external_view_embedder") {
   ]
 
   public_deps = [ "//third_party/abseil-cpp/absl/container:flat_hash_set" ]
+
+  if (is_android) {
+    deps += [ "//flutter/impeller/toolkit/android" ]
+  }
 }
 
 test_fixtures("external_view_embedder_fixtures") {

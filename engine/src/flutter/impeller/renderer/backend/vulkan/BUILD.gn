@@ -73,6 +73,7 @@ impeller_component("vulkan") {
     "command_pool_vk.h",
     "command_queue_vk.cc",
     "command_queue_vk.h",
+    "external_frame_sync_vk.h",
     "compute_pass_vk.cc",
     "compute_pass_vk.h",
     "compute_pipeline_vk.cc",

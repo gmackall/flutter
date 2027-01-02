@@ -7,6 +7,8 @@
 
 #include <functional>
 #include <map>
+#include <optional>
+#include <vector>
 
 #include "flutter/fml/unique_fd.h"
 #include "flutter/fml/unique_object.h"
@@ -67,6 +69,10 @@ class SurfaceTransaction {
 
   SurfaceTransaction& operator=(const SurfaceTransaction&) = delete;
 
+  SurfaceTransaction(SurfaceTransaction&&) = default;
+
+  SurfaceTransaction& operator=(SurfaceTransaction&&) = default;
+
   //----------------------------------------------------------------------------
   /// @brief      Wraps a transaction borrowed from Java.
   ///
@@ -80,6 +86,12 @@ class SurfaceTransaction {
                      std::function<void()> publish_callback);
 
   bool IsValid() const;
+
+  ASurfaceTransaction* GetNativeHandle() const { return transaction_.get().tx; }
+
+  void SetNextContentsTransparency(bool opaque) {
+    next_contents_opaque_ = opaque;
+  }
 
   //----------------------------------------------------------------------------
   /// @brief      Encodes that the updated contents of a surface control are
@@ -116,6 +128,8 @@ class SurfaceTransaction {
                                         const Color& color);
 
   using OnCompleteCallback = std::function<void(ASurfaceTransactionStats*)>;
+
+  void AddOnCompleteCallback(OnCompleteCallback callback);
 
   //----------------------------------------------------------------------------
   /// @brief      Applies the updated encoded in the transaction and invokes the
@@ -165,6 +179,8 @@ class SurfaceTransaction {
 
   fml::UniqueObject<WrappedSurfaceTransaction, UniqueASurfaceTransactionTraits>
       transaction_;
+  std::vector<OnCompleteCallback> extra_callbacks_;
+  std::optional<bool> next_contents_opaque_;
 };
 
 }  // namespace impeller::android

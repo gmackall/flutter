@@ -28,7 +28,14 @@ bool SurfaceTransaction::IsValid() const {
 
 struct TransactionInFlightData {
   SurfaceTransaction::OnCompleteCallback callback;
+  std::vector<SurfaceTransaction::OnCompleteCallback> extra_callbacks;
 };
+
+void SurfaceTransaction::AddOnCompleteCallback(OnCompleteCallback callback) {
+  if (callback) {
+    extra_callbacks_.push_back(std::move(callback));
+  }
+}
 
 bool SurfaceTransaction::Apply(OnCompleteCallback callback) {
   if (!IsValid()) {
@@ -43,12 +50,17 @@ bool SurfaceTransaction::Apply(OnCompleteCallback callback) {
 
   auto data = std::make_unique<TransactionInFlightData>();
   data->callback = callback;
+  data->extra_callbacks = std::move(extra_callbacks_);
+  extra_callbacks_.clear();
   proc_table.ASurfaceTransaction_setOnComplete(
       transaction_.get().tx,  //
       data.release(),         //
       [](void* context, ASurfaceTransactionStats* stats) -> void {
         auto data = reinterpret_cast<TransactionInFlightData*>(context);
         data->callback(stats);
+        for (const auto& extra : data->extra_callbacks) {
+          extra(stats);
+        }
         delete data;
       });
   // If the transaction was created in Java, then it must be applied in
@@ -85,6 +97,15 @@ bool SurfaceTransaction::SetContents(const SurfaceControl* control,
       buffer->GetHandle(),                                     //
       acquire_fence.is_valid() ? acquire_fence.release() : -1  //
   );
+  if (next_contents_opaque_.has_value() &&
+      GetProcTable().ASurfaceTransaction_setBufferTransparency) {
+    GetProcTable().ASurfaceTransaction_setBufferTransparency(
+        transaction_.get().tx, control->GetHandle(),
+        *next_contents_opaque_
+            ? ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE
+            : ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
+    next_contents_opaque_.reset();
+  }
   return true;
 }
 

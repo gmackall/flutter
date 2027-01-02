@@ -36,6 +36,7 @@ public class FlutterSurfaceView extends SurfaceView implements RenderSurface {
   private static final String TAG = "FlutterSurfaceView";
 
   private final boolean renderTransparently;
+  private boolean patternFTranslucent = false;
   private boolean isSurfaceAvailableForRendering = false;
   private boolean isPaused = false;
   @Nullable private FlutterRenderer flutterRenderer;
@@ -123,6 +124,18 @@ public class FlutterSurfaceView extends SurfaceView implements RenderSurface {
     // Grab a reference to our underlying Surface and register callbacks with that Surface so we
     // can monitor changes and forward those changes on to native Flutter code.
     getHolder().addCallback(surfaceHolderCallbackCompat);
+  }
+
+  /**
+   * Configures the underlying {@link SurfaceView} with {@link PixelFormat#TRANSPARENT} without
+   * moving it above the host window, allowing Pattern F underlay {@link android.view.SurfaceControl}s
+   * parented behind this surface to show through hole-punched pixels.
+   */
+  public void enablePatternFTranslucent() {
+    if (!patternFTranslucent) {
+      patternFTranslucent = true;
+      getHolder().setFormat(PixelFormat.TRANSPARENT);
+    }
   }
 
   @Override

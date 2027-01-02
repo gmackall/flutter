@@ -543,9 +543,19 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
           "The Android view returned from PlatformView#getView() was already added to a parent"
               + " view.");
     }
-    final FlutterMutatorView parentView =
-        new FlutterMutatorView(
-            context, context.getResources().getDisplayMetrics().density, androidTouchProcessor);
+    final float density = context.getResources().getDisplayMetrics().density;
+    final FlutterMutatorView parentView;
+    if (Build.VERSION.SDK_INT >= API_LEVELS.API_34 && PatternFHostView.isPatternFEnabled()) {
+      parentView =
+          new PatternFHostView(
+              context,
+              density,
+              androidTouchProcessor,
+              viewId,
+              flutterView != null ? flutterView.getFlutterSurfaceView() : null);
+    } else {
+      parentView = new FlutterMutatorView(context, density, androidTouchProcessor);
+    }
 
     parentView.setOnDescendantFocusChangeListener(
         (view, hasFocus) -> {
@@ -599,6 +609,11 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
       int viewWidth,
       int viewHeight,
       @NonNull FlutterMutatorsStack mutatorsStack) {
+    if (PatternFHostView.isPatternFEnabled()) {
+      applyDisplayPlatformView(
+          viewId, x, y, width, height, viewWidth, viewHeight, mutatorsStack);
+      return;
+    }
     flushCompletedTraversalIfNeeded();
     if (frameStagedForTraversal) {
       pendingViewOps.add(
@@ -625,6 +640,13 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
     }
 
     final FlutterMutatorView parentView = platformViewParent.get(viewId);
+    if (parentView instanceof PatternFHostView) {
+      PatternFHostView pf = (PatternFHostView) parentView;
+      pf.setVisibility(View.VISIBLE);
+      pf.ensureSizeAndAttach(viewWidth, viewHeight);
+      pf.syncSettledPosition(x, y);
+      return;
+    }
     parentView.readyToDisplay(mutatorsStack, x, y, width, height);
     parentView.setVisibility(View.VISIBLE);
     parentView.bringToFront();
@@ -760,6 +782,10 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
 
   public void hidePlatformView(int viewId) {
     if (Build.VERSION.SDK_INT >= API_LEVELS.API_34) {
+      if (PatternFHostView.isPatternFEnabled()) {
+        applyHidePlatformView(viewId);
+        return;
+      }
       flushCompletedTraversalIfNeeded();
     }
     if (frameStagedForTraversal) {
@@ -1224,6 +1250,10 @@ public class PlatformViewsController2 implements PlatformViewsAccessibilityDeleg
           // The platform view is displayed using a PlatformViewLayer.
           final FlutterMutatorView parentView = platformViewParent.get(viewId);
           if (parentView != null) {
+            if (Build.VERSION.SDK_INT >= API_LEVELS.API_34
+                && parentView instanceof PatternFHostView) {
+              ((PatternFHostView) parentView).release();
+            }
             parentView.removeAllViews();
             parentView.unsetOnDescendantFocusChangeListener();
 

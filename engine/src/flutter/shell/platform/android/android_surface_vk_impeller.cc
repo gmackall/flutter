@@ -13,6 +13,7 @@
 #include "flutter/impeller/renderer/backend/vulkan/context_vk.h"
 #include "flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h"
 #include "flutter/shell/gpu/gpu_surface_vulkan_impeller.h"
+#include "flutter/shell/platform/android/external_view_embedder/pattern_f_registry.h"
 #include "flutter/vulkan/vulkan_native_surface_android.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h"
 #include "impeller/toolkit/android/surface_transaction.h"
@@ -85,8 +86,16 @@ bool AndroidSurfaceVKImpeller::SetNativeWindow(
     return false;
   }
 
+  if (PatternFRegistry::Get().IsEnabled() && surface_context_vk_->GetParent()) {
+    PatternFRegistry::Get().InitFromVulkanContext(
+        *surface_context_vk_->GetParent());
+  }
+
   impeller::CreateTransactionCB cb = [jni_facade = jni_facade]() {
     FML_CHECK(jni_facade) << "JNI was nullptr";
+    if (PatternFRegistry::Get().IsEnabled()) {
+      return PatternFRegistry::Get().TakeOrCreateFrameTransaction();
+    }
     std::function<void()> publish_callback;
     ASurfaceTransaction* tx = jni_facade->createTransaction(publish_callback);
     if (tx == nullptr) {

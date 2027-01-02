@@ -7,6 +7,7 @@
 #include "fml/closure.h"
 #include "impeller/base/validation.h"
 #include "impeller/renderer/backend/vulkan/command_buffer_vk.h"
+#include "impeller/renderer/backend/vulkan/external_frame_sync_vk.h"
 #include "impeller/renderer/backend/vulkan/gpu_tracer_vk.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_formats.h"
 #include "impeller/renderer/backend/vulkan/swapchain/ahb/external_semaphore_vk.h"
@@ -281,21 +282,48 @@ AHBSwapchainImplVK::SubmitSignalForPresentReady(
   }
   sync->present_ready = present_ready;
 
+  const auto& context_vk = ContextVK::Cast(*context);
+
   vk::SubmitInfo submit_info;
-  vk::PipelineStageFlags wait_stage =
-      vk::PipelineStageFlagBits::eColorAttachmentOutput;
+  std::vector<vk::Semaphore> wait_semaphores;
+  std::vector<vk::PipelineStageFlags> wait_stages;
+  std::vector<std::shared_ptr<void>> retained_resources;
   if (sync->render_ready) {
-    submit_info.setPWaitSemaphores(&sync->render_ready.get());
-    submit_info.setWaitSemaphoreCount(1);
-    submit_info.setWaitDstStageMask(wait_stage);
+    wait_semaphores.push_back(sync->render_ready.get());
+    wait_stages.push_back(vk::PipelineStageFlagBits::eColorAttachmentOutput);
+  }
+  if (ExternalFrameSyncVK::HasAny()) {
+    std::vector<fml::UniqueFD> ext_fds;
+    ExternalFrameSyncVK::Take(&context_vk, ext_fds, retained_resources);
+    auto ext_sems = std::make_shared<std::vector<vk::UniqueSemaphore>>();
+    for (auto& fd : ext_fds) {
+      if (!fd.is_valid()) {
+        continue;
+      }
+      auto fd_ptr = std::make_shared<fml::UniqueFD>(std::move(fd));
+      auto sem = CreateRenderReadySemaphore(fd_ptr);
+      if (sem) {
+        wait_semaphores.push_back(*sem);
+        wait_stages.push_back(vk::PipelineStageFlagBits::eFragmentShader |
+                              vk::PipelineStageFlagBits::eTransfer);
+        ext_sems->push_back(std::move(sem));
+      }
+    }
+    if (!ext_sems->empty()) {
+      retained_resources.push_back(std::move(ext_sems));
+    }
+  }
+  if (!wait_semaphores.empty()) {
+    submit_info.setWaitSemaphores(wait_semaphores);
+    submit_info.setWaitDstStageMask(wait_stages);
   }
   submit_info.setCommandBuffers(command_encoder_vk);
   submit_info.setPSignalSemaphores(&sync->present_ready->GetHandle());
   submit_info.setSignalSemaphoreCount(1);
 
-  const auto& context_vk = ContextVK::Cast(*context);
   auto completion_event = SubmitSwapchainCommandBuffer(
-      context_vk, submit_info, std::move(sync->pending_submission));
+      context_vk, submit_info, std::move(sync->pending_submission),
+      std::move(retained_resources));
   if (!completion_event) {
     return nullptr;
   }

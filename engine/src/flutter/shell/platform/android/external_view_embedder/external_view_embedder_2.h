@@ -151,6 +151,16 @@ class AndroidExternalViewEmbedder2 final : public ExternalViewEmbedder {
   // The set of platform views that were visible in the last frame.
   absl::flat_hash_set<int64_t> views_visible_last_frame_;
 
+  // Pattern F: last physical (width, height) sent to PlatformViewsController2
+  // so scroll-only frames avoid per-frame platform-thread round-trips.
+  std::unordered_map<int64_t, std::pair<int32_t, int32_t>>
+      views_last_sent_size_;
+
+  void SubmitPatternFFrame(
+      int64_t flutter_view_id,
+      const std::shared_ptr<impeller::AiksContext>& aiks_context,
+      std::unique_ptr<SurfaceFrame> frame);
+
   // Destroys the surfaces created from the surface factory.
   // This method schedules a task on the platform thread, and waits for
   // the task until it completes.

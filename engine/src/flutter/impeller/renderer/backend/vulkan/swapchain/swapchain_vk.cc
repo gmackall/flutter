@@ -93,7 +93,8 @@ SwapchainVK::~SwapchainVK() = default;
 std::shared_ptr<fml::ManualResetWaitableEvent> SubmitSwapchainCommandBuffer(
     const ContextVK& context,
     const vk::SubmitInfo& submit_info,
-    PendingGpuSubmission submission) {
+    PendingGpuSubmission submission,
+    std::vector<std::shared_ptr<void>> retained_resources) {
   auto fence_result = context.GetDevice().createFenceUnique({});
   if (fence_result.result != vk::Result::eSuccess) {
     VALIDATION_LOG << "Could not create swapchain fence: "
@@ -102,10 +103,12 @@ std::shared_ptr<fml::ManualResetWaitableEvent> SubmitSwapchainCommandBuffer(
   }
   struct SwapchainSubmissionState {
     PendingGpuSubmission submission;
+    std::vector<std::shared_ptr<void>> retained_resources;
     fml::ManualResetWaitableEvent event;
   };
   auto state = std::make_shared<SwapchainSubmissionState>();
   state->submission = std::move(submission);
+  state->retained_resources = std::move(retained_resources);
   auto submit_callback = [&context, &submit_info](vk::Fence fence) {
     auto status = context.GetGraphicsQueue()->Submit(submit_info, fence);
     if (status != vk::Result::eSuccess) {
@@ -118,6 +121,7 @@ std::shared_ptr<fml::ManualResetWaitableEvent> SubmitSwapchainCommandBuffer(
   };
   auto status = context.GetFenceWaiter()->AddFence(
       std::move(fence_result.value), submit_callback, [state]() {
+        state->retained_resources.clear();
         state->submission.Complete();
         state->event.Signal();
       });

@@ -40,6 +40,7 @@
 #endif
 #include "flutter/shell/platform/android/context/android_context.h"
 #include "flutter/shell/platform/android/external_view_embedder/external_view_embedder_wrapper.h"
+#include "flutter/shell/platform/android/external_view_embedder/pattern_f_registry.h"
 #include "flutter/shell/platform/android/jni/platform_view_android_jni.h"
 #include "flutter/shell/platform/android/platform_message_response_android.h"
 #include "flutter/shell/platform/android/surface/android_surface.h"
@@ -467,6 +468,16 @@ std::unique_ptr<Surface> PlatformViewAndroid::CreateRenderingSurface() {
 // |PlatformView|
 std::shared_ptr<ExternalViewEmbedder>
 PlatformViewAndroid::CreateExternalViewEmbedder() {
+  if (PatternFRegistry::Get().IsEnabled()) {
+    PatternFRegistry::Get().SetScheduleFrameCallback(
+        [weak = GetWeakPtr(), runner = task_runners_.GetPlatformTaskRunner()]() {
+          runner->PostTask([weak]() {
+            if (weak) {
+              weak->ScheduleFrame();
+            }
+          });
+        });
+  }
   return std::make_shared<AndroidExternalViewEmbedderWrapper>(
       android_meets_hcpp_criteria_, *android_context_, jni_facade_,
       surface_factory_, task_runners_);

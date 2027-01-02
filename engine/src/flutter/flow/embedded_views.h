@@ -381,6 +381,7 @@ class EmbedderViewSlice {
   }
 
   virtual void render_into(DlCanvas* canvas) = 0;
+  virtual bool has_backdrop_filter() const { return false; }
 };
 
 class DisplayListEmbedderViewSlice : public EmbedderViewSlice {
@@ -393,6 +394,9 @@ class DisplayListEmbedderViewSlice : public EmbedderViewSlice {
   const DlRegion& getRegion() const override;
 
   void render_into(DlCanvas* canvas) override;
+  bool has_backdrop_filter() const override {
+    return display_list_ && display_list_->root_has_backdrop_filter();
+  }
   void dispatch(DlOpReceiver& receiver);
   bool is_empty();
   bool recording_ended();

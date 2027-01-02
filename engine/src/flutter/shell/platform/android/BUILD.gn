@@ -381,6 +381,7 @@ android_java_sources = [
   "io/flutter/plugin/mouse/MouseCursorPlugin.java",
   "io/flutter/plugin/platform/AccessibilityEventsDelegate.java",
   "io/flutter/plugin/platform/ImageReaderPlatformViewRenderTarget.java",
+  "io/flutter/plugin/platform/PatternFHostView.java",
   "io/flutter/plugin/platform/PlatformOverlayView.java",
   "io/flutter/plugin/platform/PlatformPlugin.java",
   "io/flutter/plugin/platform/PlatformView.java",
