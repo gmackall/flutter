@@ -378,7 +378,17 @@ public class TextInputChannel {
     this.textInputMethodHandler = textInputMethodHandler;
   }
 
+  /** Notifies the currently attached text input handler before its Dart isolate restarts. */
+  public void onPreEngineRestart() {
+    if (textInputMethodHandler != null) {
+      textInputMethodHandler.onPreEngineRestart();
+    }
+  }
+
   public interface TextInputMethodHandler {
+    /** Discards the outgoing isolate's input client before a hot restart. */
+    default void onPreEngineRestart() {}
+
     /**
      * Requests that the software keyboard (IME) be displayed on screen for the active text input
      * client.

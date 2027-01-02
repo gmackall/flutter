@@ -146,6 +146,7 @@ public class FlutterEngine implements ViewUtils.DisplayUpdater {
             lifecycleListener.onPreEngineRestart();
           }
 
+          textInputChannel.onPreEngineRestart();
           platformViewsController.onPreEngineRestart();
           platformViewsController2.onPreEngineRestart();
           restorationChannel.clearData();

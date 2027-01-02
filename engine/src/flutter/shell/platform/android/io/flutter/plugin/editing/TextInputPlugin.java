@@ -110,6 +110,11 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
     textInputChannel.setTextInputMethodHandler(
         new TextInputChannel.TextInputMethodHandler() {
           @Override
+          public void onPreEngineRestart() {
+            resetInputForRestart();
+          }
+
+          @Override
           public void show() {
             showTextInput(mView);
           }
@@ -618,17 +623,41 @@ public class TextInputPlugin implements ListenableEditingState.EditingStateWatch
       // notified before focus nodes that gained focus as part of the same focus event.
       return;
     }
-    mEditable.removeEditingStateListener(this);
-    notifyViewExited();
-    configuration = null;
-    updateAutofillConfigurationIfNeeded(null);
-    inputTarget = new InputTarget(InputTarget.Type.NO_TARGET, 0);
-    unlockPlatformViewInputConnection();
-    lastClientRect = null;
+    clearClientState();
     // When the IME is hidden, we need to restart the input method manager to accomodate
     // some keyboards like the Samsung keyboard that may be caching old state.
     WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(mView);
     if (insets != null && !insets.isVisible(WindowInsetsCompat.Type.ime())) {
+      mImm.restartInput(mView);
+    }
+  }
+
+  private void clearClientState() {
+    mEditable.removeEditingStateListener(this);
+    notifyViewExited();
+    configuration = null;
+    updateAutofillConfigurationIfNeeded(null);
+    unlockPlatformViewInputConnection();
+    inputTarget = new InputTarget(InputTarget.Type.NO_TARGET, 0);
+    lastClientRect = null;
+  }
+
+  private void resetInputForRestart() {
+    // FlutterView owns the framework connection and proxies virtual display connections.
+    // Views on the physical display manage their own connections until they are disposed.
+    if (inputTarget.type != InputTarget.Type.FRAMEWORK_CLIENT
+        && inputTarget.type != InputTarget.Type.VIRTUAL_DISPLAY_PLATFORM_VIEW) {
+      return;
+    }
+    clearClientState();
+    lastInputConnection = null;
+    mLastKnownFrameworkTextEditingState = null;
+    mRestartInputPending = false;
+    if (mView.isFocused()) {
+      if (mView.hasWindowFocus()) {
+        hideTextInput(mView);
+      }
+      // Invalidate the old connection even if there is no IME animation callback.
       mImm.restartInput(mView);
     }
   }
