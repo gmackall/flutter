@@ -161,6 +161,8 @@ TEST(DriverInfoVKTest, DriverParsingMali) {
 
 TEST(DriverInfoVKTest, DriverParsingAdreno) {
   EXPECT_EQ(GetAdrenoVersion("Adreno (TM) 540"), AdrenoGPU::kAdreno540);
+  EXPECT_EQ(GetAdrenoVersion("Adreno (TM) 643"), AdrenoGPU::kAdreno643);
+  EXPECT_EQ(GetAdrenoVersion("Adreno (TM) 643L"), AdrenoGPU::kAdreno643L);
   EXPECT_EQ(GetAdrenoVersion("Foo Bar"), AdrenoGPU::kUnknown);
 }
 
@@ -176,6 +178,8 @@ TEST(DriverInfoVKTest, DisabledDevices) {
   EXPECT_TRUE(IsBadVersionTest("Adreno (TM) 620"));
   EXPECT_TRUE(IsBadVersionTest("Adreno (TM) 630"));
   EXPECT_TRUE(IsBadVersionTest("Adreno (TM) 640"));
+  EXPECT_TRUE(IsBadVersionTest("Adreno (TM) 643"));
+  EXPECT_TRUE(IsBadVersionTest("Adreno (TM) 643L"));
   EXPECT_TRUE(IsBadVersionTest("Adreno (TM) 650"));
 }
 
